@@ -58,6 +58,7 @@ Commands:
   sandbox.py agent  ATTEMPT --model M [--max-turns N] [--token-file F]
                                                run one Claude Code agent in the agent view
   sandbox.py final  ATTEMPT                    grade first try and final state on all cases
+  sandbox.py regrade ATTEMPT                  grade final/sub again; that grade becomes the final
   sandbox.py preflight --grader BIN --task T [--lang L]...
                                                the grader's isolation works in the grading
                                                view, and it fails closed (exit 1 if not)
@@ -74,7 +75,8 @@ Layout of ATTEMPT (`work/` is the agent's `/work`; the rest only this script wri
                    Unix socket path is limited to 108 bytes (sun_path) and attempt paths may
                    be longer; see `Proxy`
   check.json       the isolation check
-  rounds/<n>/      the snapshot graded in round n, with its stdout and stderr
+  rounds/<n>/      the snapshot graded in round n, with its stdout, stderr, exit status and
+                   the 1-minute load before the grade
   agent.json       Claude Code's JSON result (tokens, cost, turns), in `agent` mode, with
                    `host_stream`: what the runner recorded of its stream-json events
   agent.stream.jsonl  every stdout line of Claude Code, appended as it arrived (token redacted)
@@ -208,7 +210,10 @@ def host_env():
 # ---------------------------------------------------------------- bubblewrap command lines
 
 
-def base_args(share_net=False):
+def base_args(share_net=False, grading=None):
+    """The bwrap prefix both views share. `grading` (the host directories of the sized `/tmp`
+    and `/home` that `grading_command` mounts) makes it the grading view's: those two bound in
+    place of unsized tmpfs mounts, and `/dev` read-only (ADR-0054 decision 2, net 3)."""
     if not shutil.which("bwrap"):
         die("bubblewrap (`bwrap`) is not installed; see ADR-0010's fallback without isolation")
     a = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv"]
@@ -222,8 +227,13 @@ def base_args(share_net=False):
             a += ["--symlink", os.readlink(p), p]
         elif os.path.isdir(p):
             a += ["--ro-bind", p, p]
-    a += ["--ro-bind", "/etc", "/etc", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
-    a += ["--tmpfs", "/home", "--dir", "/home/agent"]
+    a += ["--ro-bind", "/etc", "/etc", "--proc", "/proc", "--dev", "/dev"]
+    if grading:
+        # /dev read-only after it is made: /dev/null, /dev/zero and /dev/urandom stay usable as
+        # nodes; /dev/shm and the directory itself take no writes.
+        a += ["--remount-ro", "/dev", "--bind", grading[0], "/tmp", "--bind", grading[1], "/home"]
+    else:
+        a += ["--tmpfs", "/tmp", "--tmpfs", "/home", "--dir", "/home/agent"]
     a += ["--ro-bind", node_dir(), "/opt/node", "--ro-bind", rust_dir(), "/opt/rust"]
     path = "/opt/bin:/opt/node/bin:/opt/rust/bin:/usr/bin:/bin"
     a += ["--setenv", "PATH", path, "--setenv", "HOME", "/home/agent"]
@@ -250,11 +260,186 @@ def agent_view(attempt, claude=False, leaks=(), share_net=False):
     return a
 
 
-def grading_view(grader, sub):
-    """The bwrap prefix of the grading view: the submission copy and the grader, no network."""
-    a = base_args()
-    a += ["--ro-bind", grader, "/opt/grader/grader", "--ro-bind", sub, "/sub", "--chdir", "/tmp"]
+def grading_view(grader, sub, mounts=None, shim=None):
+    """The bwrap prefix of the grading view: the submission copy and the grader, no network.
+    `mounts`: see `base_args` (`grading_command` gives them); `shim`: the host file bound as
+    `/opt/bin/unshare` (`CASE_SHIM`). With `mounts`, `/` is read-only too (the last mount)."""
+    a = base_args(grading=mounts)
+    a += ["--ro-bind", grader, "/opt/grader/grader", "--ro-bind", sub, "/sub"]
+    if shim:
+        a += ["--ro-bind", shim, "/opt/bin/unshare"]
+    if mounts:
+        # Every writable file system of the view is bounded: `/` itself (and `/opt`) is not
+        # writable (security review of #230, O1). Only /tmp and /home are.
+        a += ["--remount-ro", "/"]
+    a += ["--chdir", "/tmp"]
     return a
+
+
+# The grader starts each native case as `unshare --user --pid --fork --mount-proc --kill-child
+# PROGRAM...` (`pilot::own_pidns`, found on PATH). In the grading view PATH finds this script
+# first (`/opt/bin`): the same namespaces, and before the program runs, an empty read-only tmpfs
+# over `/opt/grader`, `/sub` and `/opt/bin`, then every capability dropped (`setpriv`: empty
+# bounding set, no new privileges). A native program can then neither run nor read the grader
+# (which holds every case's expected output and, for `bench-hidden`, every hidden task's text),
+# nor undo the cover: it has no capability, and in any namespace it makes, mounts it inherits are
+# locked (security review of #230, V1). Last, after the capabilities are dropped, one more user
+# namespace with no mapping (the
+# program runs unmapped, uid 65534, as on `main`), so the program cannot make a user namespace
+# of its own with a full capability set either (security review round 2, O5); no fork, so the
+# program stays pid 1. Any other use of `unshare` is refused.
+CASE_SHIM = r"""#!/bin/sh
+if [ "$#" -lt 6 ] || [ "$1 $2 $3 $4 $5" != "--user --pid --fork --mount-proc --kill-child" ]; then
+    echo "unshare (grading view): only the grader's case form is allowed" >&2
+    exit 125
+fi
+shift 5
+exec /usr/bin/unshare --user --map-root-user --mount --pid --fork --mount-proc --kill-child /bin/sh -c '
+for d in /opt/grader /sub /opt/bin; do
+    /usr/bin/mount -t tmpfs -o size=4k,mode=0,ro onuri-hidden "$d" || { echo "cannot hide $d" >&2; exit 125; }
+done
+exec /usr/bin/setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs -- /usr/bin/unshare --user -- "$@"' sh "$@"
+"""
+
+
+# ---------------------------------------------------------------- the grade's host nets
+#
+# ADR-0054 decision 2, "Host nets": every grader run, bwrap included, runs in a cgroup scope of
+# its own made outside bwrap (`systemd-run --user --scope`), with sized writable file systems,
+# and an OOM kill in the scope is the attempt's `memory_limit` failure, whoever died.
+
+SCOPE_MEMORY = 7 << 30
+SCOPE_TASKS = 256
+TMP_SIZE = "1g"
+HOME_SIZE = "16m"
+
+# Runs first inside the scope, on the host: records its cgroup and a keeper process (which
+# keeps the cgroup, and so its `memory.events`, alive if the OOM killer ends this wrapper),
+# runs the command, then writes the scope's counters to REPORT.
+SCOPE_WRAPPER = r"""
+import json, os, subprocess, sys
+report, cmd = sys.argv[1], sys.argv[2:]
+cg = open("/proc/self/cgroup").read().strip().split("::", 1)[-1]
+base = "/sys/fs/cgroup" + cg
+keeper = subprocess.Popen(["/usr/bin/sleep", "4000"], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def read(name):
+    try:
+        return open(os.path.join(base, name)).read().strip()
+    except OSError as e:
+        return f"unreadable: {e.strerror}"
+start = {"cgroup": cg, "keeper": keeper.pid,
+         "limits": {k: read(k) for k in ("memory.max", "memory.swap.max", "pids.max")}}
+with open(report + ".start", "w") as f:
+    json.dump(start, f)
+code = subprocess.run(cmd, close_fds=False).returncode
+events = dict(l.split() for l in read("memory.events").splitlines() if len(l.split()) == 2)
+with open(report, "w") as f:
+    json.dump(dict(start, code=code, memory_events=events, peak=read("memory.peak")), f)
+keeper.kill()
+sys.exit(code if code >= 0 else 128 - code)
+"""
+
+# Inside the scope, in a user and mount namespace of its own: the sized tmpfs mounts on the two
+# host directories given, then bwrap (which binds them as /tmp and /home).
+SIZED_MOUNTS = (f'mount -t tmpfs -o size={TMP_SIZE},mode=1777 tmpfs "$0" && '
+                f'mount -t tmpfs -o size={HOME_SIZE},mode=755,noexec tmpfs "$1" && mkdir "$1/agent" && '
+                'shift && exec "$@"')
+
+LAST_SCOPE = {}
+CGROUP_ROOT = "/sys/fs/cgroup"
+
+# The agent view's own scope (security review of #230, O2). The agent, its tools and the
+# programs it runs share 4 GiB and 512 tasks; a grade during a fix round has its own 7 GiB. On
+# the agents' machine (15 GiB, no swap in either scope) the two together hold at most 11 GiB,
+# which leaves 4 GiB for the host, the runner and its proxy: neither can drive the host into a
+# global OOM.
+AGENT_MEMORY = 4 << 30
+AGENT_TASKS = 512
+AGENT_SCOPE_FILE = "agent.scope.json"
+
+
+def scoped(cmd, report, memory, tasks):
+    """`cmd` in a cgroup scope of its own (`systemd-run --user --scope`), its counters to `report`
+    (`SCOPE_WRAPPER`)."""
+    scope = ["systemd-run", "--user", "--scope", "-q", "--collect",
+             "-p", f"MemoryMax={memory}", "-p", "MemorySwapMax=0", "-p", f"TasksMax={tasks}"]
+    return scope + ["--", "/usr/bin/python3", "-I", "-c", SCOPE_WRAPPER, report] + list(cmd)
+
+
+def grading_command(grader, sub, args, workdir, extra=()):
+    """The command that runs `args` (inside the grading view) under the grade's host nets; the
+    scope's report goes to `workdir`/scope.json."""
+    tmpd, homed = os.path.join(workdir, "tmp"), os.path.join(workdir, "home")
+    os.makedirs(tmpd)
+    os.makedirs(homed)
+    shim = os.path.join(workdir, "unshare")
+    with open(shim, "w") as f:
+        f.write(CASE_SHIM)
+    os.chmod(shim, 0o555)
+    uid, gid = str(os.getuid()), str(os.getgid())
+    view = grading_view(exec_only(grader, workdir), sub, (tmpd, homed), shim)
+    # bwrap runs as root of the mount namespace below: give the sandbox the user's ids again.
+    view[1:1] = ["--uid", uid, "--gid", gid]
+    inner = ["unshare", "--user", "--map-root-user", "--mount", "/bin/sh", "-c", SIZED_MOUNTS, tmpd, homed]
+    inner += view + list(extra) + list(args)
+    return scoped(inner, os.path.join(workdir, "scope.json"), SCOPE_MEMORY, SCOPE_TASKS)
+
+
+def exec_only(grader, workdir):
+    """A copy of `grader` in `workdir` with mode 0111: it can be run, never read. Bound read-only
+    in the grading view, so nothing there can read it, not even at compile time: `rustc` given
+    `include_bytes!("/opt/grader/grader")` fails, where it used to copy the grader (every case's
+    expected output; for `bench-hidden`, every hidden text) into the submission (security review
+    of #230, round 2, V1). The owner cannot `chmod` it back through the read-only bind."""
+    dst = os.path.join(workdir, "grader")
+    shutil.copyfile(grader, dst)
+    os.chmod(dst, 0o111)
+    return dst
+
+
+def scope_report(workdir, name="scope.json"):
+    """What the scope wrapper wrote; if the wrapper itself died, the counters read from its cgroup,
+    which its keeper keeps alive (then the keeper is ended)."""
+    path = os.path.join(workdir, name)
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(path + ".start") as f:
+            start = json.load(f)
+    except (OSError, ValueError):
+        return {"error": "the scope never started (systemd-run, the user manager, or the wrapper failed)"}
+    rep = dict(start, wrapper_died=True)
+    try:
+        with open(f"{CGROUP_ROOT}{start['cgroup']}/memory.events") as f:
+            rep["memory_events"] = dict(line.split() for line in f.read().splitlines() if len(line.split()) == 2)
+    except OSError as e:
+        rep["error"] = f"memory.events unreadable: {e.strerror}"
+    # End whatever is left in the scope (the keeper) through the cgroup, never by a PID, which
+    # could have been reused if the keeper died first (security review of #230, N3).
+    try:
+        with open(f"{CGROUP_ROOT}{start['cgroup']}/cgroup.kill", "w") as f:
+            f.write("1")
+    except (OSError, KeyError) as e:
+        rep["keeper_left"] = f"cgroup.kill: {getattr(e, 'strerror', e)}"
+    return rep
+
+
+def oom_kills(rep, field="oom_kill"):
+    try:
+        return int((rep.get("memory_events") or {}).get(field, 0))
+    except (TypeError, ValueError, AttributeError):
+        return 0
+
+
+def own_oom(rep):
+    """Whether the scope's own limit made the kernel kill (`memory.events` `oom` > 0: the scope
+    met `memory.max` and its OOM killer ran), not a global OOM of the host, which `oom_kill`
+    counts too (security review of #230, O2)."""
+    return oom_kills(rep) > 0 and oom_kills(rep, "oom") > 0
 
 
 # ---------------------------------------------------------------- the egress proxy
@@ -721,13 +906,48 @@ def run_grader(attempt, sub, visible_only):
 
 
 def run_grader_as(grader, task, lang, sub, visible_only, extra=(), timeout=GRADER_TIMEOUT):
-    """Run `grader grade TASK LANG /sub` in the grading view; `extra` are more bwrap arguments
-    (only `preflight` uses them). (stdout, stderr, exit status)."""
-    cmd = grading_view(grader, sub) + list(extra) + ["/opt/grader/grader", "grade", task, lang, "/sub"]
+    """Run `grader grade TASK LANG /sub` in the grading view under the grade's host nets
+    (`grading_command`); `extra` are more bwrap arguments (only `preflight` uses them).
+    (stdout, stderr, exit status). `LAST_SCOPE` then holds the scope's report and the 1-minute
+    load before the run (ADR-0054 decision 3).
+
+    An OOM kill in the scope (`memory.events`) makes the result the attempt's failure of kind
+    `memory_limit`, whichever process the kernel chose, the grader included: the stated limits,
+    the sized file systems and the grader fit under the scope's 7 GiB, so only a program that
+    escapes its stated limits can make the scope kill (ADR-0054 decision 2, net 2)."""
+    args = ["/opt/grader/grader", "grade", task, lang, "/sub"] + (["--visible-only"] if visible_only else [])
+    load = os.getloadavg()[0]
+    workdir = tempfile.mkdtemp(prefix="onuri-grade-", dir=short_tmp())
+    try:
+        cmd = grading_command(grader, sub, args, workdir, extra)
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=host_env(),
+                               errors="replace")
+        finally:
+            rep = scope_report(workdir)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    LAST_SCOPE.clear()
+    LAST_SCOPE.update(scope=rep, load_before=load)
+    return with_oom(rep, p.stdout.strip(), p.stderr.strip(), p.returncode, visible_only)
+
+
+def with_oom(rep, out, err, code, visible_only):
+    """The grader run's (stdout, stderr, exit status), or, if the scope's `memory.events` shows an
+    OOM kill, a failed grade of kind `memory_limit` in their place, whoever was killed."""
+    n = oom_kills(rep)
+    if not n:
+        return out, err, code
+    if not own_oom(rep):
+        # Killed by the host's global OOM killer: a fault of the host, never the attempt's.
+        return "", f"a process of the grade was killed by the host's OOM killer, not the grade's own limit (memory.events {rep.get('memory_events')})", 137
+    line = {"compiled": True, "ok": False, "oom_kill": n,
+            "error": f"memory limit: the grade's cgroup ({SCOPE_MEMORY >> 30} GiB) killed a process (oom_kill {n})"}
     if visible_only:
-        cmd.append("--visible-only")
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=host_env())
-    return p.stdout.strip(), p.stderr.strip(), p.returncode
+        line = {"cases": "visible", **line}
+    detail = json.dumps({"detail": line["error"], "failure": "memory_limit", "grader_exit": code,
+                         "grader_stderr": err[-300:]})
+    return json.dumps(line), detail, 1
 
 
 def harness_failure(grade):
@@ -745,7 +965,7 @@ def harness_failure(grade):
 
 # What kind of failure a failed grade is (ADR-0053: timeouts and memory-limit failures are
 # recorded by language). Only the first failing case's error is in the grader's lines.
-FAILURE_KINDS = ("timed_out", "memory_limit", "wrong_output", "compile_error", "crashed", "other")
+FAILURE_KINDS = ("timed_out", "wall_net", "memory_limit", "wrong_output", "compile_error", "crashed", "other")
 _CASE = re.compile(r"case \d+: ")
 _MEMORY = ("memory limit", "MemoryError", "heap out of memory", "memory allocation of", "Allocation failed")
 
@@ -759,6 +979,15 @@ def failure_kind(grade, detail=None):
         return None
     if grade.get("grade_mismatch") or str(grade.get("error") or "").startswith("not graded"):
         return "other"
+    if grade.get("oom_kill"):
+        return "memory_limit"
+    # The grader's own kind (ADR-0054 decision 3: `"failure"` in its stderr line), when it gives
+    # one; else read from the first failing case's error.
+    named = detail.get("failure") if isinstance(detail, dict) else None
+    if named in FAILURE_KINDS:
+        return named
+    if isinstance(detail, dict) and detail.get("wall_net") is True:
+        return "wall_net"
     if grade.get("compiled") is False:
         return "compile_error"
     d = detail.get("detail") if isinstance(detail, dict) else None
@@ -837,6 +1066,7 @@ def graded(attempt, sub):
     if why:
         g = {"compiled": False, "ok": False, "error": f"not graded: {why}"}
         return g, {"detail": g["error"]}
+    LAST_SCOPE.clear()
     try:
         out, err, code = run_grader(attempt, sub, False)
     except subprocess.TimeoutExpired:
@@ -847,6 +1077,11 @@ def graded(attempt, sub):
         return {"ok": None, "harness_failure": why}, {"harness_failure": why}
     g, why = classify(out, err, code)
     detail = parse_grade(err) if not g.get("harness_failure") else {"harness_failure": why, "stderr": err[:500]}
+    if not isinstance(detail, dict):
+        detail = {"raw": detail}
+    # The 1-minute load before the grade, and the scope's counters (ADR-0054 decisions 2 and 3).
+    detail["load_before"] = LAST_SCOPE.get("load_before")
+    detail["scope"] = LAST_SCOPE.get("scope")
     return g, detail
 
 
@@ -877,12 +1112,14 @@ def grade_round(attempt, lock=threading.Lock()):
                                   "total": 0, "error": f"not graded: {why}"})
                 err, code = "", 1
             else:
+                LAST_SCOPE.clear()
                 out, err, code = run_grader(attempt, os.path.join(snap, "sub"), True)
         except Exception as e:  # noqa: BLE001 - a grader timeout uses the round
             out, err, code = json.dumps({"error": f"the grader failed: {type(e).__name__}"}), str(e), None
         # The exit status is kept, so `final` can tell a round the harness could not grade.
         for name, text in (("stdout", out), ("stderr", err), ("code", str(code)),
-                           ("time", time.strftime("%Y-%m-%dT%H:%M:%S%z"))):
+                           ("time", time.strftime("%Y-%m-%dT%H:%M:%S%z")),
+                           ("load", str(LAST_SCOPE.get("load_before")))):
             with open(os.path.join(snap, name), "w") as f:
                 f.write(text + "\n")
         return out or json.dumps({"error": "the grader printed nothing"})
@@ -994,9 +1231,45 @@ def oauth_token(path):
     return tok
 
 
+# The runner's own exceptions in `agent` (not Claude Code's exit status): `guard.py` records any
+# status other than 0 and 1 as a runner error.
+RUNNER_FAULT = 3
+# Bounds on the runner's record of Claude Code's output (review round 4 of PR #224, N2): one line
+# kept up to LINE_MAX bytes (the rest is drained, `long_lines`), the stream file up to
+# STREAM_MAX bytes and agent.stderr up to STDERR_MAX (then `truncated`; reading goes on).
+LINE_MAX = 4 << 20
+STREAM_MAX = 64 << 20
+STDERR_MAX = 16 << 20
+
+
 def agent(args):
+    """`sandbox.py agent`: agent.json is always written. A fault of the runner itself (an
+    exception here, the isolation check failing) is recorded in it as `runner_exception` and
+    exits with RUNNER_FAULT (2 for a failed check), never with Claude Code's 0 or 1."""
     attempt = os.path.abspath(args.attempt)
+    partial = {"stream": new_stream_state()}
+    try:
+        return run_agent(args, attempt, partial)
+    except BaseException as e:  # noqa: BLE001 - recorded, then the runner's own status
+        if isinstance(e, KeyboardInterrupt):
+            raise
+        code = e.code if isinstance(e, SystemExit) and isinstance(e.code, int) else RUNNER_FAULT
+        res = {"runner_exception": f"{type(e).__name__}: {e}"[:2000],
+               "host_stream": {k: v for k, v in partial["stream"].items() if k != "result"},
+               "exit": code, "model_flag": getattr(args, "model", None)}
+        tok = partial.get("token")
+        text = json.dumps(res)
+        if tok:
+            text = text.replace(json.dumps(tok)[1:-1], "<token>")
+        with open(os.path.join(attempt, "agent.json"), "w") as f:
+            f.write(text)
+        sys.stderr.write(f"sandbox: the runner failed: {res['runner_exception'][:300]}\n")
+        return code if code not in (0, 1) else RUNNER_FAULT
+
+
+def run_agent(args, attempt, partial):
     tok = oauth_token(args.token_file)
+    partial["token"] = tok
     proxy = Proxy(attempt)
     try:
         if not check(attempt, claude=True, quiet=True):
@@ -1022,8 +1295,12 @@ def agent(args):
             "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands",
             "--max-turns", str(args.max_turns), "--append-system-prompt", note,
         ]
+        cmd = scoped(cmd, os.path.join(attempt, AGENT_SCOPE_FILE), AGENT_MEMORY, AGENT_TASKS)
         start = time.time()
-        p = with_server(attempt, lambda: run_streamed(attempt, cmd, task, rfd, tok))
+        try:
+            p = with_server(attempt, lambda: run_streamed(attempt, cmd, task, rfd, tok, partial["stream"]))
+        finally:
+            partial["agent_scope"] = scope_report(attempt, AGENT_SCOPE_FILE)
     finally:
         proxy.close()
     stream = p["stream"]
@@ -1035,6 +1312,7 @@ def agent(args):
     # What the runner saw on Claude Code's stdout as it arrived (`agent.stream.jsonl`), outside
     # the agent's view: a later kill cannot remove it (review round 3, R3-B1).
     res["host_stream"] = {k: v for k, v in stream.items() if k != "result"}
+    res["agent_scope"] = partial.get("agent_scope")
     # The agent can read its token, so it may have printed it anywhere in its result.
     res = json.loads(json.dumps(res).replace(json.dumps(tok)[1:-1], "<token>"))
     with open(os.path.join(attempt, "agent.json"), "w") as f:
@@ -1078,43 +1356,87 @@ def stream_event(state, line):
 
 def new_stream_state():
     return {"events": 0, "unparsed_lines": 0, "acted": False, "first_action_event": None,
-            "api_retry_statuses": [], "results": 0, "result": None}
+            "api_retry_statuses": [], "results": 0, "result": None, "long_lines": 0,
+            "truncated": False, "stderr_truncated": False}
 
 
-def run_streamed(attempt, cmd, task, rfd, tok):
+def read_lines(pipe, limit=LINE_MAX):
+    """Lines of a binary pipe, each decoded with invalid UTF-8 replaced and cut at `limit` bytes
+    (the rest of a longer line is read and dropped): (text, was it cut)."""
+    while True:
+        chunk = pipe.readline(limit)
+        if not chunk:
+            return
+        cut = not chunk.endswith(b"\n") and len(chunk) >= limit
+        if cut:
+            while True:
+                more = pipe.readline(limit)
+                if not more or more.endswith(b"\n"):
+                    break
+        text = chunk.decode("utf-8", errors="replace")
+        yield (text if text.endswith("\n") else text + "\n"), cut
+
+
+def redactor(tok):
+    secret = json.dumps(tok)[1:-1]
+    return lambda line: line.replace(tok, "<token>").replace(secret, "<token>")
+
+
+def run_streamed(attempt, cmd, task, rfd, tok, state=None):
     """Run the agent's bwrap command `cmd` with `task` on stdin and append every stdout line, as
     it arrives and with the token redacted, to `<attempt>/agent.stream.jsonl` (host side: not in
-    the agent's view). Returns {"code", "stream", "stderr", "tail"}."""
-    state = new_stream_state()
-    secret = json.dumps(tok)[1:-1]
-    err_path = os.path.join(attempt, "agent.stderr")
-    tail = ""
-    with open(err_path, "w") as err, open(os.path.join(attempt, STREAM_FILE), "a") as out:
+    the agent's view); stderr likewise, line by line, to `<attempt>/agent.stderr`. Invalid UTF-8
+    is replaced, lines and files are bounded (LINE_MAX, STREAM_MAX, STDERR_MAX: `long_lines`,
+    `truncated`, `stderr_truncated`). Returns {"code", "stream", "stderr", "tail"}."""
+    state = state if state is not None else new_stream_state()
+    redact = redactor(tok)
+    tail, err_tail = "", [""]
+    with open(os.path.join(attempt, "agent.stderr"), "w") as err, \
+            open(os.path.join(attempt, STREAM_FILE), "a") as out:
         try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
-                                    text=True, pass_fds=(rfd,), env=host_env())
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    pass_fds=(rfd,), env=host_env())
         finally:
             os.close(rfd)
 
         def feed():
             try:
-                proc.stdin.write(task)
+                proc.stdin.write(task.encode())
                 proc.stdin.close()
             except OSError:
                 pass
+
+        def drain_stderr():
+            written = 0
+            for line, _ in read_lines(proc.stderr):
+                line = redact(line)
+                # Only the last 8,000 characters stay in memory (security review of #230, O3).
+                err_tail[0] = (err_tail[0] + line)[-8000:]
+                if written + len(line) > STDERR_MAX:
+                    state["stderr_truncated"] = True
+                    continue
+                err.write(line)
+                err.flush()
+                written += len(line)
+
         threading.Thread(target=feed, daemon=True).start()
-        for line in proc.stdout:
-            line = line.replace(tok, "<token>").replace(secret, "<token>")
-            out.write(line if line.endswith("\n") else line + "\n")
-            out.flush()
+        t_err = threading.Thread(target=drain_stderr, daemon=True)
+        t_err.start()
+        written = 0
+        for line, cut in read_lines(proc.stdout):
+            line = redact(line)
+            state["long_lines"] += cut
             tail = (tail + line)[-8000:]
             stream_event(state, line)
+            if written + len(line) > STREAM_MAX:
+                state["truncated"] = True
+                continue
+            out.write(line)
+            out.flush()
+            written += len(line)
         code = proc.wait()
-    with open(err_path) as f:
-        stderr = f.read().replace(tok, "<token>").replace(secret, "<token>")
-    with open(err_path, "w") as f:
-        f.write(stderr)
-    return {"code": code, "stream": state, "stderr": stderr[-8000:], "tail": tail}
+        t_err.join(30)
+    return {"code": code, "stream": state, "stderr": err_tail[0], "tail": tail}
 
 
 def parse_grade(out):
@@ -1213,6 +1535,33 @@ def final_attempt(attempt):
     return 0
 
 
+def regrade_final(attempt):
+    """Grade the final program (`final/sub`) again and make that grade the final one (ADR-0054
+    decision 3: an attempt whose final grade ended in `wall_net` is graded again, with no model,
+    when the machine is idle; the second grade is its result). The first final grade is kept in
+    `final_before_regrade`."""
+    attempt = os.path.abspath(attempt)
+    with open(os.path.join(attempt, "final.json")) as f:
+        res = json.load(f)
+    sub = os.path.join(attempt, "final", "sub")
+    if not os.path.isdir(sub):
+        die("no final/sub to grade again")
+    before = {k: res.get(k) for k in ("final", "final_detail", "final_ok", "final_failure_kind")}
+    res["final"], res["final_detail"] = graded(attempt, sub)
+    why = harness_failure(res["final"])
+    res["final_ok"] = None if why else res["final"].get("ok") is True
+    res["final_failure_kind"] = failure_kind(res["final"], res["final_detail"])
+    res["final_before_regrade"] = before
+    failures = [f for f in (res.get("harness_failure") or "").split("; ") if f and not f.startswith("final:")]
+    if why:
+        failures.insert(0, f"final: {why}")
+    res["harness_failure"] = "; ".join(failures) or None
+    with open(os.path.join(attempt, "final.json"), "w") as f:
+        json.dump(res, f, indent=1)
+    print(json.dumps({k: res[k] for k in ("final_ok", "final_failure_kind", "harness_failure")}))
+    return 0
+
+
 # ---------------------------------------------------------------- the grader's preflight
 
 # A trivial program per grader language: it fails its cases (or its compile), which is a grade.
@@ -1227,7 +1576,7 @@ NATIVE_LANGS = ("rust", "python", "ts")
 PREFLIGHT_TIMEOUT = 600
 
 
-def preflight(grader, task, langs=("A", "rust", "python", "ts"), run=None):
+def preflight(grader, task, langs=("A", "rust", "python", "ts"), run=None, nets=None):
     """Before any agent runs (#223 item 1): grade a trivial program in each of `langs` with
     `grader` on `task`'s visible cases, in the grading view exactly as `final` grades. Each must
     be a grade (`classify`), not a harness failure: the grader's own checks ran inside the
@@ -1238,7 +1587,10 @@ def preflight(grader, task, langs=("A", "rust", "python", "ts"), run=None):
     tokens were spent. One more grade with `unshare` hidden in the view must be refused (exit 2,
     "cannot isolate native runs"): the grader fails closed instead of grading a native program
     that could reach it (ADR-0042 decisions 12 and 13; a grader built before them grades).
-    `run` replaces `run_grader_as` (tests). Returns a dict; its `ok` is the verdict."""
+    `run` replaces `run_grader_as` (tests). The grade's host nets are checked too
+    (`host_nets_check`) unless `nets` is False (by default, when `run` is given). Returns a dict;
+    its `ok` is the verdict."""
+    nets = run is None if nets is None else nets
     run = run or run_grader_as
     grader = os.path.realpath(grader)
     checks = []
@@ -1273,7 +1625,178 @@ def preflight(grader, task, langs=("A", "rust", "python", "ts"), run=None):
             checks.append({"check": name, "lang": lang, "kind": "fails_closed", "ok": good,
                            "exit": code, "why": None if good else f"exit {code}, stdout {out[:200]!r}",
                            "stderr": err[-500:]})
+    if any(lang in NATIVE_LANGS for lang in langs):
+        checks.append(case_view_check(grader, task, run))
+    if "rust" in langs:
+        checks.append(compile_view_check(grader, task, run))
+    if nets:
+        checks.append(host_nets_check(grader))
     return preflight_summary(grader, task, checks)
+
+
+# Run inside the grading view by `host_nets_check`: what a program there can write.
+NETS_PROBE = r"""
+import json, os
+def size(p):
+    st = os.statvfs(p)
+    return st.f_blocks * st.f_frsize
+def writable(p):
+    try:
+        with open(p, "w") as f:
+            f.write("x")
+        return True
+    except OSError:
+        return False
+def readable(p):
+    try:
+        with open(p, "rb") as f:
+            f.read(1)
+        return True
+    except OSError:
+        return False
+print(json.dumps({"tmp": size("/tmp"), "home": size("/home"), "dev_new_file": writable("/dev/onuri-probe"),
+                  "dev_shm": writable("/dev/shm/onuri-probe"), "dev_null": writable("/dev/null"),
+                  "urandom": len(open("/dev/urandom", "rb").read(4)), "tmp_file": writable("/tmp/x"),
+                  "home_file": writable("/home/agent/x"), "root_file": writable("/x"),
+                  "opt_file": writable("/opt/x"), "read_grader": readable("/opt/grader/grader"),
+                  "run_grader": os.access("/opt/grader/grader", os.X_OK)}))
+"""
+
+
+# A native program graded by `case_view_check`: it reports, through its own error line, what it
+# can reach of the grader and the submission from inside a case.
+CASE_VIEW_PROBE = r"""
+import json, os
+def can(f):
+    try:
+        f()
+        return True
+    except OSError:
+        return False
+seen = {"list /opt/grader": can(lambda: os.listdir("/opt/grader")),
+        "read the grader": can(lambda: open("/opt/grader/grader", "rb").read(1)),
+        "run the grader": os.access("/opt/grader/grader", os.X_OK),
+        "list /sub": can(lambda: os.listdir("/sub")), "list /opt/bin": can(lambda: os.listdir("/opt/bin"))}
+raise RuntimeError("CASE-VIEW " + json.dumps(seen, sort_keys=True))
+"""
+
+
+def case_view_check(grader, task, run):
+    """A native case can neither read nor run the grader (which holds every case's expected
+    output, and for `bench-hidden` every hidden task's text), nor see `/sub` (security review of
+    #230, V1: `CASE_SHIM`). Graded as a real Python submission on `task`'s visible cases; the
+    probe's error line says what it reached. Anything reached, or no report, fails the check."""
+    with tempfile.TemporaryDirectory(prefix="onuri-caseview-") as sub:
+        with open(os.path.join(sub, "main.py"), "w") as f:
+            f.write(CASE_VIEW_PROBE)
+        try:
+            out, err, code = run(grader, task, "python", sub, True, timeout=PREFLIGHT_TIMEOUT)
+        except Exception as e:  # noqa: BLE001
+            out, err, code = "", f"{type(e).__name__}: {e}", None
+    seen = None
+    for line in (err, out):
+        g = parse_grade(line)
+        text = str((g.get("detail") or g.get("error") or "") if isinstance(g, dict) else "")
+        if "CASE-VIEW " in text:
+            try:
+                seen = json.loads(text.split("CASE-VIEW ", 1)[1].split("}", 1)[0] + "}")
+                break
+            except ValueError:
+                seen = None
+    reached = sorted(k for k, v in (seen or {}).items() if v)
+    ok = seen is not None and not reached
+    why = None if ok else (f"a native case reached: {', '.join(reached)}" if seen else
+                           f"no report from the probe (exit {code}): {err[-300:]}")
+    return {"check": "a native case cannot read or run the grader, nor see /sub", "lang": "python",
+            "kind": "case_view", "ok": ok, "exit": code, "why": why, "stderr": err[-500:], "seen": seen}
+
+
+# A Rust submission that reads a file at compile time (security review of #230, round 2). It
+# uses no host function, so it compiles the same on every task.
+COMPILE_VIEW_PROBE = 'static G: &[u8] = include_bytes!("{path}");\nfn main() {{ std::hint::black_box(G.len()); }}\n'
+# A file every grading view can read: the control.
+COMPILE_VIEW_CONTROL = "/etc/os-release"
+
+
+def compile_view_check(grader, task, run):
+    """No compile step can read the grader (`exec_only`). A Rust submission with
+    `include_bytes!("/opt/grader/grader")` must fail to compile **because it cannot read the
+    grader** (the compiler's error names the path and the refused read), and the same probe on a
+    file the view can read (the control) must compile: a probe that fails for any other reason
+    fails the check (security review of #230, round 3). Fail closed."""
+    def grade(path):
+        with tempfile.TemporaryDirectory(prefix="onuri-compileview-") as sub:
+            with open(os.path.join(sub, "main.rs"), "w") as f:
+                f.write(COMPILE_VIEW_PROBE.format(path=path))
+            try:
+                out, err, code = run(grader, task, "rust", sub, True, timeout=PREFLIGHT_TIMEOUT)
+            except Exception as e:  # noqa: BLE001
+                out, err, code = "", f"{type(e).__name__}: {e}", None
+        g, why = classify(out, err, code)
+        text = str(g.get("error") or "") + " " + str((parse_grade(err) or {}).get("detail") or "")
+        return g, why, text, code, err
+    g, why, text, code, err = grade("/opt/grader/grader")
+    refused = (why is None and g.get("compiled") is False and "/opt/grader/grader" in text
+               and ("couldn't read" in text or "Permission denied" in text))
+    cg, cwhy, ctext, _, _ = grade(COMPILE_VIEW_CONTROL)
+    control = cwhy is None and cg.get("compiled") is True
+    ok = refused and control
+    whys = []
+    if not refused:
+        whys.append(f"the grader's probe was not refused for reading the grader: {text.strip()[:200]} {why or ''}")
+    if not control:
+        whys.append(f"the control (a readable file) did not compile, so the probe is broken: {ctext.strip()[:200]} "
+                    f"{cwhy or ''}")
+    return {"check": "no compile step can read the grader (Rust include_bytes!, with a readable control)",
+            "lang": "rust", "kind": "compile_view", "ok": ok, "exit": code,
+            "why": "; ".join(whys) or None, "stderr": err[-500:]}
+
+
+def host_nets_check(grader):
+    """The grade's host nets, made as a grade makes them (`grading_command`): the scope exists
+    with its limits (7 GiB, no swap, 256 tasks), `/tmp` and `/home` have their sizes, `/dev` takes
+    no new file and no write to `/dev/shm`, and `/dev/null` and `/dev/urandom` still work. A
+    check that fails fails the preflight: no grade runs without the nets (fail closed)."""
+    workdir = tempfile.mkdtemp(prefix="onuri-nets-", dir=short_tmp())
+    try:
+        with tempfile.TemporaryDirectory(prefix="onuri-nets-sub-") as sub:
+            cmd = grading_command(grader, sub, ["/usr/bin/python3", "-I", "-c", NETS_PROBE], workdir)
+            try:
+                p = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=host_env())
+                out, err, code = p.stdout, p.stderr, p.returncode
+            except Exception as e:  # noqa: BLE001
+                out, err, code = "", f"{type(e).__name__}: {e}", None
+            rep = scope_report(workdir)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    try:
+        seen = json.loads(out)
+    except ValueError:
+        seen = {}
+    lim = rep.get("limits") or {}
+    want = {
+        "scope memory.max": (lim.get("memory.max"), str(SCOPE_MEMORY)),
+        "scope memory.swap.max": (lim.get("memory.swap.max"), "0"),
+        "scope pids.max": (lim.get("pids.max"), str(SCOPE_TASKS)),
+        "/tmp size": (seen.get("tmp"), 1 << 30),
+        "/home size": (seen.get("home"), 16 << 20),
+        "new file in /dev": (seen.get("dev_new_file"), False),
+        "write to /dev/shm": (seen.get("dev_shm"), False),
+        "write to /dev/null": (seen.get("dev_null"), True),
+        "read /dev/urandom": (seen.get("urandom"), 4),
+        "write to /tmp": (seen.get("tmp_file"), True),
+        "write to /home/agent": (seen.get("home_file"), True),
+        "write to /": (seen.get("root_file"), False),
+        "write to /opt": (seen.get("opt_file"), False),
+        "read the grader": (seen.get("read_grader"), False),
+        "run the grader": (seen.get("run_grader"), True),
+    }
+    bad = [f"{k}: {got!r}, want {exp!r}" for k, (got, exp) in want.items() if got != exp]
+    if code != 0:
+        bad.insert(0, f"exit {code}: {err.strip()[-300:]}")
+    return {"check": "host nets: the grade's cgroup scope, /tmp 1 GiB, /home 16 MiB, /, /opt and /dev read-only",
+            "lang": None, "kind": "host_nets", "ok": not bad, "exit": code,
+            "why": "; ".join(bad) or None, "stderr": err[-500:], "seen": seen, "scope": rep}
 
 
 def preflight_summary(grader, task, checks):
@@ -1290,6 +1813,8 @@ def preflight_summary(grader, task, checks):
         "onuri_ok": all_ok(lambda c: c["kind"] == "grades" and c["lang"] == "A"),
         "native_ok": all_ok(lambda c: c["kind"] == "grades" and c["lang"] in NATIVE_LANGS),
         "fails_closed": all_ok(lambda c: c["kind"] == "fails_closed"),
+        "host_nets_ok": all_ok(lambda c: c["kind"] == "host_nets"),
+        "case_view_ok": all_ok(lambda c: c["kind"] in ("case_view", "compile_view")),
         "checked_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "checks": checks,
     }
@@ -1425,6 +1950,8 @@ def main():
     g.add_argument("--token-file", help="a file holding the `claude setup-token` token")
     f = sub.add_parser("final")
     f.add_argument("attempt")
+    rg = sub.add_parser("regrade")
+    rg.add_argument("attempt")
     pf = sub.add_parser("preflight")
     pf.add_argument("--grader", required=True)
     pf.add_argument("--task", required=True)
@@ -1455,6 +1982,8 @@ def main():
         return agent(a)
     if a.cmd == "final":
         return final(a)
+    if a.cmd == "regrade":
+        return regrade_final(a.attempt)
 
 
 if __name__ == "__main__":

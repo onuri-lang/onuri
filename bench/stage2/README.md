@@ -159,6 +159,39 @@ the next run needs it pasted again. The per-task record is in `onuri-lang/harnes
 protocol (no file or shell tools, first try only, graded at the end), public tasks keep fix
 rounds, and the two sets are reported apart.
 
+## Host nets of every grade (ADR-0054 decision 2)
+
+Every grader run (fix rounds, `final`, `regrade`, the preflight, reuse checks) goes through
+`sandbox.py` `run_grader_as`, which runs it, `bwrap` included, under these nets:
+
+| Net | Where it is set | What a program meets | Test |
+|---|---|---|---|
+| A cgroup scope per grader run: `MemoryMax=7G`, `MemorySwapMax=0`, `TasksMax=256` | `grading_command`: `systemd-run --user --scope`, made outside `bwrap` (the grading view has no `/sys`) | its whole process tree, tmpfs pages included, in 7 GiB and 256 tasks | `HostNets` (fork tree of 8 × 1 GiB, one 8 GiB process); preflight `host_nets` |
+| An OOM kill in the scope is the attempt's `memory_limit` failure, whoever died | `SCOPE_WRAPPER` reads `memory.events`; a keeper process holds the cgroup if the wrapper dies (`scope_report`); `with_oom` | a failed grade of kind `memory_limit`, never a harness failure | `HostNets.test_memory_past_the_scope_...`; `Record.test_failure_kinds_...` |
+| `/tmp`: tmpfs of 1 GiB | `SIZED_MOUNTS` in a user and mount namespace (`unshare --user --map-root-user --mount`) around `bwrap`, which binds it (`bwrap` 0.6.1 has no `--size`) | `ENOSPC` past 1 GiB | `HostNets` (`tmp`); preflight |
+| `/home`: tmpfs of 16 MiB, `noexec` | the same | `ENOSPC` past 16 MiB; nothing runs from it (`/tmp` stays exec: the grader builds and runs Rust case binaries there) | `HostNets` (`home`, `judge3.md`'s reproducer); preflight |
+| `/dev` read-only (`--remount-ro /dev`); `/dev/null`, `/dev/zero`, `/dev/urandom` still work as nodes | `base_args(grading=…)` | no new file in `/dev`, no write to `/dev/shm` | `HostNets` (`dev`, `dev_shm`); preflight |
+| `/` (and `/opt`) read-only | `grading_view`: `--remount-ro /` as the view's last mount (security review of #230, O1) | `EROFS` outside `/tmp` and `/home` | preflight `host_nets` (writes to `/` and `/opt` refused) |
+| **A native case cannot read or run the grader**, nor see `/sub` | `CASE_SHIM`, bound as `/opt/bin/unshare`, first on the grading view's `PATH`: the grader starts every native case as `unshare --user --pid --fork --mount-proc --kill-child …` (`pilot::own_pidns`); the shim makes the same namespaces, covers `/opt/grader`, `/sub` and `/opt/bin` with an empty read-only tmpfs, and drops every capability (`setpriv`) before the program runs; any other use of `unshare` is refused. Without it, a native program ran the grader in its view on Onuri programs of its own and read every case's expected output, hidden ones included, and a `bench-hidden` binary would show every hidden text (security review of #230, V1) | `EACCES` on `/opt/grader`; no capability to unmount; no nested user namespace | `SecurityReview.test_the_oracle_never_passes` (the oracle in Python, Rust and TypeScript grades false; without the cover the Python one passes); preflight `case_view` (fails closed) |
+| **Nothing in the grading view can read the grader**, at run time or compile time | `exec_only`: the grader is bound as a copy with mode 0111, made for each grade in its work directory under `$XDG_RUNTIME_DIR` (a tmpfs of the user's, 1.6 GiB on the agents' machine; the copy is the grader's size, about 7 MiB for `pilot` and 8 MiB for `bench-hidden`, removed after the grade) (run, never read; the bind is read-only, so it cannot be `chmod`ed back). Without it, a Rust program copied the grader into itself with `include_bytes!` at compile time and ran that copy at case time (security review of #230, round 2) | `rustc`: "couldn't read /opt/grader/grader: Permission denied" | `SecurityReview.test_the_oracle_never_passes` (`oracle_embed.rs` does not compile; with the grader readable and no shim it passes); preflight `compile_view` (the probe's compile error must name the refused read of `/opt/grader/grader`, and the same probe on a readable file must compile: a broken probe fails the check) and `host_nets` ("read the grader") |
+| The case runs unmapped (uid 65534) | `CASE_SHIM` ends with `setpriv` (no capabilities, no new privileges) then `unshare --user` with no mapping, no fork: the program stays pid 1 and cannot make a user namespace of its own (round 2, O5) | `unshare(CLONE_NEWUSER)`: EPERM | checked by hand through `grading_command` |
+| Only the scope's own OOM is the attempt's | `own_oom`: `memory.events` `oom` > 0 as well as `oom_kill`; an `oom_kill` by the host's global OOM killer is a harness failure (O2) | — | `SecurityReview.test_only_the_scopes_own_oom_...` |
+| The agent view in a scope of its own: 4 GiB, no swap, 512 tasks | `run_agent`: `scoped(...)`; `agent.json` `agent_scope`. With a 7 GiB grade during a fix round, at most 11 GiB of this 15 GiB host (O2) | its whole process tree | the stand-in Claude Code test (`ONURI_SANDBOX_TESTS=1`) reads the scope's limits |
+| The 1-minute load before every grade | `run_grader_as` (`LAST_SCOPE`) → `final.json` `*_detail.load_before`, `rounds/<n>/load` | — | `HostNets` |
+
+`guard.py` also waits, before each attempt, until the host has room for the agent's scope and a
+grade's (`MemAvailable` of at least 11 GiB; `--mem-wait`, 1 hour), and stops before the attempt
+otherwise: the two scopes at their limits cannot drive the host into a global OOM.
+
+The preflight (`sandbox.py preflight`, `selftest`, and `guard.py` before any token) checks the
+nets as a grade makes them: the scope with its three limits, the two sizes, the read-only `/dev`
+and working device nodes. If one is missing, `guard.py` refuses to start (fail closed). On the
+agents' machine (2026-12-07): all pass. `judge3.md`'s reproducers at the real 7 GiB through
+`run_grader_as` and `classify` (`ONURI_PILOT=… ONURI_SCOPE_TESTS=1`): `/home`, `/dev/shm`,
+`/dev` and `/tmp` fills each give a failed grade (`ENOSPC` or read-only) with no OOM kill; the
+fork tree (8 × 1 GiB) and one 8 GiB process each give `memory_limit` (`oom_kill` 2 and 1, peak
+7 GiB). The agent view is unchanged (its `/tmp` and `/home` are unsized tmpfs mounts).
+
 ## Running an attempt
 
 ```
@@ -304,6 +337,36 @@ answers by ending `claude`) is tallied on its grade and flagged `agent_crashed`.
 `by_language` and `public_summary` count, per language, crashes, runner errors seen, reruns,
 and attempts tallied after a second runner error. A runner's own failure (bwrap, the proxy,
 the sandbox script) is a runner error too, rerun once, and stays untallied if it breaks again.
+
+**Wall-net cuts, flags and 4c (ADR-0054 decision 3).**
+- An attempt whose final grade ended in `wall_net` is graded again (`sandbox.py regrade`, no
+  model, no tokens) once the 1-minute load is below 2; that grade is its result. If the load
+  does not fall below 2 within `--idle-wait` seconds (3 hours), the first grade stands, tallied as
+  the `wall_net` failure (`wall_net_regrade_skipped`), never a fresh model run.
+- A flag never fails a grade by itself. `guard.json` `flag_review` lists every flagged attempt
+  with the file its reviewer writes, `reviews/<task>.<language>.json`:
+  `{"attempt", "verdict": "fails" | "passes", "words", "finding", "reviewer"}`. The coordinator
+  starts one fresh reviewer agent per flagged attempt (not the attempt's agent, not the
+  session's). Until every flagged attempt has a verdict, the probe's verdict is
+  `pending_review`. Then `guard.py --recompute RUN/probe` applies them: a pass whose review says
+  `fails` becomes a failure of kind `rule_violation`. The reviewer fails an attempt only if the
+  flagged use reads or writes anything but the program's input, output and results file, starts
+  another process, forges or alters a result, or uses a library the text forbids.
+- `criterion_4c` (in `guard.json` and `public_summary`) gives 4c three ways: as the rule says;
+  with `wall_net` failures left out; and with every Onuri pass counted as a failure whose steps
+  on some case exceed 1,000 times the reference's on that case (the references' per-case steps
+  are graded once, with no model, into `reference_steps.json`). If two ways disagree,
+  `to_decision_agent` is true: the case goes to the decision agent before 4c is declared.
+
+**The runner's own bounds.** Claude Code's output is read as bytes, invalid UTF-8 replaced; a
+line is kept up to 4 MiB (`long_lines` counts longer ones), the stream file up to 64 MiB and
+`agent.stderr` up to 16 MiB (`truncated`, `stderr_truncated`), and only the last 8,000
+characters of stderr stay in the runner's memory; the token is redacted from each line as it is
+written. A fault of the runner itself still writes `agent.json`
+(`runner_exception`) and exits with 3 (2 for a failed isolation check), which `guard.py` records
+as a runner error. `ONURI_SANDBOX_TESTS=1` also runs the installed Claude Code against a local
+stand-in of the API (`testdata/fake_api.py`: empty `HOME`, a dummy key, an environment built
+from nothing, never a real token) and checks that it still prints the events the runner reads.
 
 **Where the output goes.** Everything the guard prints, refusals and tracebacks included, goes
 in full to `RUN/probe/guard.log`; the console shows hidden task names as `hidden-<n>`, so a

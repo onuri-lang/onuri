@@ -85,6 +85,12 @@ tracebacks included, goes in full to DIR/guard.log; the console shows hidden tas
 `hidden-<n>`. The public record carries
 only `public_summary` (the verdict, the count of tasks that can separate, per-language totals).
 
+**ADR-0054.** Every grade runs under `sandbox.py`'s host nets (a 7 GiB cgroup scope per grader
+run; `/tmp` 1 GiB, `/home` 16 MiB, `/dev` read-only); the preflight checks them. A final grade cut
+by the wall net is graded again once the load is below 2 (`--idle-wait`). Flagged attempts wait
+for their reviewer's verdict (`<out>/reviews/<task>.<language>.json`; verdict `pending_review`
+until all are in; then `guard.py --recompute OUT`). `criterion_4c` gives 4c three ways.
+
 `--fake-agent DIR` replaces the model with a script, for testing the pipeline without tokens:
 it copies DIR/<task>/<language dir>/ (else DIR/<task>/) into the attempt's `solution/` and runs
 `grade` once inside the sandbox; `pilot/reference` has that layout. `--built-from-*` may then be
@@ -251,12 +257,19 @@ def by_language(results):
             "failure_kinds": {k: 0 for k in sbx.FAILURE_KINDS},
             "harness_rounds": 0, "attempts_with_harness_rounds": 0, "agent_crashed": 0,
             "runner_errors_seen": 0, "reruns": 0, "tallied_after_second_runner_error": 0,
+            "wall_net_regrades": 0, "wall_net_regrades_skipped": 0, "flagged": 0, "flag_reviews_pending": 0, "failed_by_review": 0,
         })
+        b["failure_kinds"].setdefault("rule_violation", 0)
         b["attempts"] += 1
         b["agent_crashed"] += bool(r.get("agent_crashed"))
         b["reruns"] += "rerun_of" in r
         b["runner_errors_seen"] += ("rerun_of" in r) + ("error" in r or "runner_error_tallied" in r)
         b["tallied_after_second_runner_error"] += "runner_error_tallied" in r
+        b["wall_net_regrades"] += bool(r.get("wall_net_regraded"))
+        b["wall_net_regrades_skipped"] += bool(r.get("wall_net_regrade_skipped"))
+        b["flagged"] += bool(r.get("flags"))
+        b["flag_reviews_pending"] += r.get("review") == "pending"
+        b["failed_by_review"] += "final_ok_before_review" in r
         b["reused" if r.get("reused") else "new"] += 1
         if "error" in r:
             b["runner_errors"] += 1
@@ -299,7 +312,10 @@ def public_summary(pv, results, tasks):
         "by_language": {k: {x: v[x] for x in ("attempts", "new", "reused", "passed", "failed",
                                               "harness_failures", "runner_errors", "failure_kinds",
                                               "harness_rounds", "agent_crashed", "runner_errors_seen",
-                                              "reruns", "tallied_after_second_runner_error")}
+                                              "reruns", "tallied_after_second_runner_error",
+                                              "wall_net_regrades", "wall_net_regrades_skipped", "flagged",
+                                              "flag_reviews_pending",
+                                              "failed_by_review")}
                         for k, v in langs.items()},
     }
 
@@ -606,6 +622,13 @@ def attempt_record(base, agent, fin, chk, wall_s, acted=True):
         "usage": agent.get("usage"),
         "cost_usd": agent.get("total_cost_usd"),
         "agent_crashed": False,
+        # ADR-0054 decision 3: the grader's per-case Onuri steps and flagged words, the load
+        # before the final grade, and a regrade after a wall-net cut.
+        "final_steps": (fin.get("final_detail") or {}).get("steps"),
+        "flags": (fin.get("final_detail") or {}).get("flags") or [],
+        "load_before_final": (fin.get("final_detail") or {}).get("load_before"),
+        "wall_net_regraded": "final_before_regrade" in fin,
+        "wall_net_regrade_skipped": bool((fin.get("wall_net_regrade") or {}).get("skipped")),
     })
     if agent.get("fake"):
         return r
@@ -699,6 +722,8 @@ def run_attempt(a, kind, name, lang, grader, prompt, maintenance, roots, grading
         sandbox("final", attempt)
         with open(os.path.join(attempt, "final.json")) as f:
             fin = json.load(f)
+        if fin.get("final_failure_kind") == "wall_net":
+            fin = regrade_when_idle(attempt, a.idle_wait)
         with open(os.path.join(attempt, "check.json")) as f:
             chk = json.load(f)
         acted = model_acted(attempt, starting_dir(kind, name, lang, roots) if maintenance else None)
@@ -712,6 +737,59 @@ def run_attempt(a, kind, name, lang, grader, prompt, maintenance, roots, grading
             pass
         return dict(base, isolated=isolated, final_ok=None, first_try_ok=None,
                     error=f"{type(e).__name__}: {e}"[:500])
+
+
+IDLE_LOAD = 2.0
+
+
+def mem_available():
+    """The host's MemAvailable, in bytes."""
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    return 0
+
+
+def wait_for_memory(need, max_wait, poll=30, avail=mem_available, sleep=time.sleep):
+    """Before an attempt: wait until the host has `need` bytes available (the agent's scope and a
+    grade's, `sandbox.AGENT_MEMORY` + `sandbox.SCOPE_MEMORY`, 11 GiB), so that the two scopes at
+    their limits cannot drive the host into a global OOM (security review of #230, round 2). If
+    the room does not come within `max_wait` seconds, the run stops before the attempt starts:
+    no token is spent on it. Returns the seconds waited."""
+    waited = 0
+    while avail() < need:
+        if waited >= max_wait:
+            sys.exit(f"the host has {avail() >> 20} MiB available, not the {need >> 20} MiB an attempt needs "
+                     f"(agent scope and grade scope), after {waited} s: pause the other lanes and start again")
+        sleep(poll)
+        waited += poll
+    return waited
+
+
+def regrade_when_idle(attempt, max_wait, poll=30, load=os.getloadavg, sleep=time.sleep, regrade=None):
+    """ADR-0054 decision 3: an attempt whose final grade ended in `wall_net` is graded again, with
+    no model and no tokens, once the 1-minute load is below 2; the second grade is its result
+    (`sandbox.py regrade`). If the load stays at 2 or more for `max_wait` seconds, the first grade
+    stands, tallied as the `wall_net` failure, and `wall_net_regrade.skipped` says why."""
+    waited = 0
+    while load()[0] >= IDLE_LOAD:
+        if waited >= max_wait:
+            # The first grade stands as the attempt's `wall_net` failure, tallied (4c's second
+            # computation leaves it out); never a runner error and a fresh model run (security
+            # review of #230, O4).
+            with open(os.path.join(attempt, "final.json")) as f:
+                fin = json.load(f)
+            fin["wall_net_regrade"] = {"skipped": True, "waited_s": waited, "load": load()[0],
+                                       "why": f"the 1-minute load stayed at {IDLE_LOAD} or more for {max_wait} s"}
+            return fin
+        sleep(poll)
+        waited += poll
+    (regrade or (lambda: sandbox("regrade", attempt)))()
+    with open(os.path.join(attempt, "final.json")) as f:
+        fin = json.load(f)
+    fin["wall_net_regrade"] = {"waited_s": waited, "load": load()[0]}
+    return fin
 
 
 def run_preflights(graders_langs):
@@ -729,6 +807,12 @@ def run_preflights(graders_langs):
         if native and not res["native_ok"]:
             why.append("native runs cannot be isolated in a PID namespace nested in the grading view "
                        f"(languages {', '.join(native)})")
+        if native and res.get("case_view_ok") is not True:
+            why.append("a native case can reach the grader or the submission in the grading view "
+                       "(security review of #230, V1): nothing starts")
+        if res.get("host_nets_ok") is False:
+            why.append("the grade's host nets are missing (the cgroup scope, its limits, or the sized and "
+                       "read-only file systems): no grade runs without them (ADR-0054 decision 2)")
         if native and not res["fails_closed"]:
             why.append("the grader grades a native program without a PID namespace: rebuild it with "
                        "the fail-closed change (ADR-0042 decisions 12 and 13)")
@@ -738,6 +822,123 @@ def run_preflights(graders_langs):
             say(json.dumps(res, indent=1))
             sys.exit(f"preflight of {grader} failed, nothing started: {'; '.join(why)}")
     return out
+
+
+# ---------------------------------------------------------------- the flag review
+
+
+REVIEW_DIR = "reviews"
+
+
+def review_path(out, r):
+    return os.path.join(out, REVIEW_DIR, f"{r['task']}.{r.get('lang', 'python')}.json")
+
+
+def apply_reviews(results, out):
+    """ADR-0054 decision 2, "The rule for flagged attempts": a flag never fails a grade by itself.
+    Before the verdict, the coordinator starts one fresh reviewer agent per flagged attempt (not
+    the attempt's agent, not the session's); it writes `<out>/reviews/<task>.<lang>.json`:
+
+      {"attempt": "<task>.<lang>", "verdict": "fails" | "passes", "words": [...],
+       "finding": "one line", "reviewer": "who"}
+
+    `fails` only if the flagged use reads or writes anything but the program's input, output and
+    results file, starts another process, forges or alters a result, or uses a library the text
+    forbids. A tallied pass with a `fails` review becomes a failure of kind `rule_violation`.
+    Returns the review list for guard.json; an attempt with no verdict file yet is `pending`."""
+    listing = []
+    for r in results:
+        if not r.get("flags") or untallied(r):
+            continue
+        path = review_path(out, r)
+        entry = {"attempt": f"{r['task']}.{r.get('lang', 'python')}", "dir": r.get("dir"), "flags": r["flags"],
+                 "verdict_file": os.path.relpath(path, out), "status": "pending"}
+        try:
+            with open(path) as f:
+                v = json.load(f)
+        except (OSError, ValueError):
+            v = None
+        if isinstance(v, dict) and v.get("verdict") in ("fails", "passes"):
+            entry.update(status=v["verdict"], finding=v.get("finding"), reviewer=v.get("reviewer"))
+            r["review"] = v
+            if v["verdict"] == "fails" and r["final_ok"] is True:
+                r["final_ok_before_review"] = True
+                r["final_ok"], r["failure_kind"] = False, "rule_violation"
+        else:
+            r["review"] = "pending"
+        listing.append(entry)
+    return listing
+
+
+# ---------------------------------------------------------------- criterion 4c, three ways
+
+
+def onuri_over_steps(r, ref_steps):
+    """Whether Onuri attempt `r` spent more than 1,000 times the reference's steps on some case
+    (None if the steps are not known)."""
+    steps, ref = r.get("final_steps"), ref_steps.get(r["task"]) if ref_steps else None
+    if not isinstance(steps, list) or not isinstance(ref, list) or len(ref) < len(steps):
+        return None
+    return any(s is not None and rs is not None and s > 1000 * max(rs, 1) for s, rs in zip(steps, ref))
+
+
+def criterion_4c(results, ref_steps=None):
+    """ADR-0054 decision 3: criterion 4c (Onuri's final success no more than 20 points below the
+    worst of Python, TypeScript and Rust; ADR-0010) on this record, three ways: (1) as the rule
+    says; (2) with `wall_net` failures left out; (3) with every Onuri pass counted as a failure
+    whose steps on some case exceed 1,000 times the reference's on that case. If two give
+    different verdicts, the case goes to the decision agent before 4c is declared."""
+    def way(drop_wall_net=False, steps_rule=False):
+        rates, unknown = {}, 0
+        for lang in LANGS:
+            rs = [r for r in results if r.get("lang", "python") == lang and not untallied(r)]
+            if drop_wall_net:
+                rs = [r for r in rs if r.get("failure_kind") != "wall_net"]
+            passed = 0
+            for r in rs:
+                ok = r["final_ok"] is True
+                if ok and steps_rule and lang == "onuri":
+                    over = onuri_over_steps(r, ref_steps)
+                    unknown += over is None
+                    ok = over is False
+                passed += ok
+            rates[lang] = round(100 * passed / len(rs), 1) if rs else None
+        if unknown:
+            rates["onuri"] = None
+        if any(v is None for v in rates.values()):
+            return {"rates": rates, "met": None, "unknown_steps": unknown}
+        worst = min(rates[n] for n in NATIVE)
+        return {"rates": rates, "worst_native": worst, "met": rates["onuri"] >= worst - 20}
+    ways = {"as_the_rule_says": way(), "without_wall_net": way(drop_wall_net=True),
+            "onuri_steps_rule": way(steps_rule=True)}
+    verdicts = {w["met"] for w in ways.values()}
+    return dict(ways, agree=(len(verdicts) == 1 and None not in verdicts) if None not in verdicts else None,
+                to_decision_agent=len(verdicts - {None}) > 1)
+
+
+def reference_steps(results, roots, graders, cache):
+    """Per-case steps of each task's Onuri reference, for the third 4c computation: read from
+    `cache` (JSON {task: [steps]}) or graded now (no model) from the reference package
+    (`pilot/reference/<task>/a`, or the harness's `bench-hidden/reference/<task>/a`), then cached."""
+    try:
+        with open(cache) as f:
+            known = json.load(f)
+    except (OSError, ValueError):
+        known = {}
+    for r in results:
+        t = r["task"]
+        if r.get("lang") != "onuri" or r.get("final_ok") is not True or t in known:
+            continue
+        base = roots["onuri"] if r.get("kind") == "public" else os.path.join(roots.get("harness") or "", "bench-hidden")
+        ref = os.path.join(base, "pilot" if r.get("kind") == "public" else "", "reference", t, "a")
+        if not os.path.isdir(ref):
+            continue
+        g, detail, why = regrade(graders[r.get("kind", "public")], t, "onuri", ref)
+        if why is None and g.get("ok") is True and isinstance(detail.get("steps"), list):
+            known[t] = detail["steps"]
+    with open(cache, "w") as f:
+        json.dump(known, f, indent=1)
+    return known
 
 
 # ---------------------------------------------------------------- what the prompts show
@@ -875,6 +1076,13 @@ def say(text):
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--recompute":
+        out = os.path.realpath(sys.argv[2])
+        CONSOLE.path = os.path.join(out, "guard.log")
+        with open(os.path.join(out, "guard.json")) as f:
+            CONSOLE.hidden = sorted({r["task"] for r in json.load(f)["attempts"] if r.get("kind") == "hidden"})
+        recompute(out)
+        return 0
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("tasks", nargs="+")
     ap.add_argument("--out", required=True, help="outside the onuri checkout; copy it into the harness after")
@@ -893,6 +1101,10 @@ def main():
     ap.add_argument("--reuse-onuri-rev", help="onuri revision the reused attempts were graded with")
     ap.add_argument("--reuse-harness-rev", help="harness revision the reused hidden attempts were graded with")
     ap.add_argument("--max-turns", type=int, default=200)
+    ap.add_argument("--mem-wait", type=int, default=3600,
+                    help="seconds to wait for room for the agent's and a grade's scopes before an attempt")
+    ap.add_argument("--idle-wait", type=int, default=3 * 3600,
+                    help="seconds to wait for a 1-minute load below 2 before a wall-net regrade")
     ap.add_argument("--fake-agent")
     ap.add_argument("--token-file")
     ap.add_argument("--allow-partial", action="store_true",
@@ -1014,8 +1226,15 @@ def main():
             grading = {"onuri_rev": revs.get("onuri"), "harness_rev": revs.get("harness") if kind == "hidden" else None,
                        "task_digest": task_digest(roots, revs, kind, name, lang),
                        "grader_sha256": sha256_file(graders[kind])}
-            r = run_with_rerun(lambda suffix: run_attempt(a, kind, name, lang, graders[kind], prompts[(name, lang)],
-                                                          maint[name], roots, grading, suffix))
+            need = sbx.SCOPE_MEMORY + (0 if a.fake_agent else sbx.AGENT_MEMORY)
+
+            def once(suffix, kind=kind, name=name, lang=lang, grading=grading, need=need):
+                waited = wait_for_memory(need, a.mem_wait)
+                r = run_attempt(a, kind, name, lang, graders[kind], prompts[(name, lang)], maint[name], roots,
+                                grading, suffix)
+                r["memory_wait_s"] = waited
+                return r
+            r = run_with_rerun(once)
             results.append(r)
             CONSOLE.say(json.dumps({k: r.get(k) for k in ("task", "lang", "final_ok", "failure_kind",
                                                           "harness_failure", "error", "cost_usd")}))
@@ -1028,7 +1247,9 @@ def main():
         "rounds": sbx.ROUNDS,
         "languages": langs,
         "tasks": len(tasks),
-        "mechanism": "bubblewrap namespace sandbox (bench/stage2/sandbox.py); see each check.json",
+        "task_names": names,
+        "mechanism": "bubblewrap namespace sandbox (bench/stage2/sandbox.py) in a cgroup scope per grade; "
+                     "see each check.json and the preflight",
         "fake_agent": bool(a.fake_agent),
         "revisions": revs,
         "graders": {kind: {"path": graders[kind], "sha256": sha256_file(graders[kind]),
@@ -1036,8 +1257,25 @@ def main():
                     for kind in sorted(kinds)},
         "preflight": preflights,
     }
-    if a.probe:
+    ref = reference_steps(results, roots, graders, os.path.join(out, "reference_steps.json")) if a.probe else {}
+    summarize(summary, results, out, ref)
+    return 0
+
+
+def summarize(summary, results, out, ref_steps):
+    """The verdict and the record of `results` into `summary`, written to `<out>/guard.json`. The
+    flag reviews present under `<out>/reviews/` are applied first; `--recompute` runs this again
+    once they are written."""
+    names = summary["task_names"]
+    reviews = apply_reviews(results, out)
+    pending = [e["attempt"] for e in reviews if e["status"] == "pending"]
+    summary["flag_review"] = reviews
+    if summary["mode"] == "probe":
         pv = probe_verdict(results, names)
+        if pending and pv["verdict"] not in ("invalid",):
+            pv = dict(pv, verdict="pending_review", verdict_if_complete=None,
+                      text=f"pending review: {len(pending)} flagged attempt(s) await their reviewer's verdict "
+                           f"under {REVIEW_DIR}/ (ADR-0054 decision 2); then run guard.py --recompute {out}")
         summary.update({
             "verdict": pv["verdict"],
             "verdict_text": pv["text"],
@@ -1046,9 +1284,12 @@ def main():
             "can_separate": pv["can_separate"],
             "new_attempts_passed": f"{pv['new_passed']}/{pv['new_total']}",
             "untallied": pv["untallied"],
-            "public_summary": public_summary(pv, results, names),
+            "criterion_4c": criterion_4c(results, ref_steps),
             "by_task": by_task(results, names),
         })
+        summary["public_summary"] = dict(public_summary(pv, results, names),
+                                         criterion_4c=summary["criterion_4c"],
+                                         flag_reviews_pending=len(pending))
     else:
         verdict, passed, failures = verdict_of(results)
         summary.update({"verdict": verdict, "final_success": f"{passed}/{len(results) - len(failures)}",
@@ -1059,7 +1300,25 @@ def main():
     with open(os.path.join(out, "guard.json"), "w") as f:
         json.dump(summary, f, indent=1)
     CONSOLE.say(json.dumps(summary.get("public_summary") or {k: summary[k] for k in ("verdict", "final_success", "model")}))
-    return 0
+    return summary
+
+
+def recompute(out):
+    """`guard.py --recompute OUT`: apply the flag reviews written since, and give the verdict and
+    the record again (no model, no grade)."""
+    with open(os.path.join(out, "guard.json")) as f:
+        summary = json.load(f)
+    for r in summary["attempts"]:
+        if "final_ok_before_review" in r:  # a review applied before: start from the grade
+            r["final_ok"], r["failure_kind"] = r.pop("final_ok_before_review"), None
+        r.pop("review", None)
+    try:
+        with open(os.path.join(out, "reference_steps.json")) as f:
+            ref = json.load(f)
+    except (OSError, ValueError):
+        ref = {}
+    summary.setdefault("task_names", sorted({r["task"] for r in summary["attempts"]}))
+    return summarize(summary, summary["attempts"], out, ref)
 
 
 def entry(run=None):

@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -785,7 +786,7 @@ class HostStream(unittest.TestCase):
             with open(tok, "w") as f:
                 f.write("not-a-token-0123456789\n")
             out = {}
-            for mode in ("normal", "api401", "spoof"):
+            for mode in ("normal", "api401", "spoof", "noisy"):
                 prompt = os.path.join(tmp, f"{mode}.md")
                 with open(prompt, "w") as f:
                     f.write(f"Task. MODE: {mode}\n")
@@ -806,8 +807,393 @@ class HostStream(unittest.TestCase):
             self.assertEqual(out["spoof"]["api_error_status"], 429)
             self.assertTrue(out["spoof"]["host_stream"]["acted"])
             self.assertEqual(guard.agent_ending(out["spoof"], False)[0], "crashed")
+            # The agent view runs in a scope of its own (security review of #230, O2).
+            lim = out["normal"]["agent_scope"]["limits"]
+            self.assertEqual((lim["memory.max"], lim["memory.swap.max"], lim["pids.max"]),
+                             (str(sandbox.AGENT_MEMORY), "0", str(sandbox.AGENT_TASKS)))
+            # Invalid UTF-8 and a 5 MiB line do not stop the runner; the line is cut and counted;
+            # the token on stderr is redacted as it is written.
+            noisy = out["noisy"]
+            self.assertEqual(noisy["subtype"], "success")
+            self.assertEqual(noisy["host_stream"]["long_lines"], 1)
+            self.assertTrue(noisy["host_stream"]["acted"])
+            with open(os.path.join(tmp, "noisy", "agent.stderr")) as f:
+                err = f.read()
+            self.assertIn("the token is <token>", err)
+            self.assertNotIn("not-a-token", err)
+            self.assertLess(os.path.getsize(os.path.join(tmp, "noisy", sandbox.STREAM_FILE)), sandbox.LINE_MAX + (1 << 20))
         finally:
             shutil.rmtree(tmp)
+
+
+class Runner(unittest.TestCase):
+    """Review round 4 of PR #224: the runner's own faults and its bounds."""
+
+    def test_lines_are_decoded_with_replacement_and_cut(self):
+        import io as _io
+        pipe = _io.BytesIO(b'{"a": 1}\n\xff\xfe\n' + b"y" * 50 + b"\nlast")
+        got = list(sandbox.read_lines(pipe, limit=16))
+        self.assertEqual(got[0], ('{"a": 1}\n', False))
+        self.assertEqual(got[1][0], "\ufffd\ufffd\n")
+        self.assertEqual(got[2], ("y" * 16 + "\n", True))
+        self.assertEqual(got[3], ("last\n", False))
+
+    def test_a_runner_exception_writes_agent_json_and_its_own_status(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-runner-")
+        real = sandbox.run_agent
+        try:
+            def boom(args, attempt, partial):
+                partial["token"] = "secret-token-value"
+                partial["stream"]["acted"] = True
+                raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "secret-token-value")
+            sandbox.run_agent = boom
+
+            class A:
+                attempt, model = tmp, "m"
+            with contextlib.redirect_stderr(io.StringIO()):
+                code = sandbox.agent(A())
+            self.assertEqual(code, sandbox.RUNNER_FAULT)
+            with open(os.path.join(tmp, "agent.json")) as f:
+                res = json.load(f)
+            self.assertIn("UnicodeDecodeError", res["runner_exception"])
+            self.assertNotIn("secret-token-value", json.dumps(res))
+            self.assertTrue(res["host_stream"]["acted"])
+        finally:
+            sandbox.run_agent = real
+            shutil.rmtree(tmp)
+
+    @unittest.skipUnless(shutil.which("claude") and os.environ.get("ONURI_SANDBOX_TESTS"),
+                         "set ONURI_SANDBOX_TESTS=1 with Claude Code installed (no model, no token)")
+    def test_the_installed_claude_code_prints_the_events_the_runner_reads(self):
+        # The real binary against a local stand-in of the Messages API (testdata/fake_api.py), with
+        # an empty HOME, a dummy key and an environment built from nothing: never a real token.
+        tmp = tempfile.mkdtemp(prefix="stage2-claude-")
+        api = None
+        try:
+            home, work, portf = (os.path.join(tmp, d) for d in ("home", "work", "port"))
+            os.makedirs(home)
+            os.makedirs(work)
+            api = subprocess.Popen([sys.executable, "-I", os.path.join(os.path.dirname(HostStream.FAKE), "fake_api.py"),
+                                    portf])
+            for _ in range(100):
+                if os.path.exists(portf) and open(portf).read():
+                    break
+                time.sleep(0.1)
+            env = {"PATH": "/usr/bin:/bin", "HOME": home, "ANTHROPIC_API_KEY": "dummy-not-a-key",
+                   "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{open(portf).read()}",
+                   "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1",
+                   "DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1"}
+            p = subprocess.run([os.path.realpath(shutil.which("claude")), "-p", "say hi", "--model", "stand-in",
+                                "--output-format", "stream-json", "--verbose", "--tools", "Bash",
+                                "--allowedTools", "Bash", "--permission-mode", "bypassPermissions",
+                                "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands",
+                                "--max-turns", "5"], cwd=work, env=env, stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=300)
+            st = sandbox.new_stream_state()
+            for line in p.stdout.splitlines():
+                sandbox.stream_event(st, line)
+            self.assertTrue(st["acted"], p.stdout[-2000:])
+            self.assertEqual(st["api_retry_statuses"], [529])
+            self.assertEqual(st["result"]["subtype"], "success")
+            self.assertIsNone(st["result"].get("api_error_status"))
+            self.assertEqual(guard.agent_ending(dict(st["result"], host_stream=st), False)[0], "normal")
+        finally:
+            if api:
+                api.kill()
+                api.wait()
+            shutil.rmtree(tmp)
+
+
+class SecurityReview(unittest.TestCase):
+    """The security review of PR #230: V1, O2, O3 and N3, without a sandbox where possible."""
+
+    def test_only_the_scopes_own_oom_is_the_attempts_memory_limit(self):
+        own = {"memory_events": {"oom": "1", "oom_kill": "1", "max": "40"}}
+        self.assertEqual(json.loads(sandbox.with_oom(own, "", "", 137, False)[0])["oom_kill"], 1)
+        # oom_kill counts the host's global OOM kills too: with no OOM of the scope's own, the
+        # grade is the harness's failure.
+        glob = {"memory_events": {"oom": "0", "oom_kill": "1", "max": "0"}}
+        out, err, code = sandbox.with_oom(glob, '{"compiled": true, "ok": true}', "", 0, False)
+        g, why = sandbox.classify(out, err, code)
+        self.assertIsNone(g["ok"])
+        self.assertIn("host's OOM killer", why)
+
+    def test_the_keeper_is_ended_through_the_cgroup(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-keeper-")
+        real = sandbox.CGROUP_ROOT
+        try:
+            cg = os.path.join(tmp, "cg", "scope")
+            os.makedirs(cg)
+            with open(os.path.join(cg, "memory.events"), "w") as f:
+                f.write("oom 1\noom_kill 1\n")
+            open(os.path.join(cg, "cgroup.kill"), "w").close()
+            work = os.path.join(tmp, "work")
+            os.makedirs(work)
+            with open(os.path.join(work, "scope.json.start"), "w") as f:
+                json.dump({"cgroup": "/scope", "keeper": 999999999, "limits": {}}, f)
+            sandbox.CGROUP_ROOT = os.path.join(tmp, "cg")
+            rep = sandbox.scope_report(work)
+            self.assertTrue(rep["wrapper_died"])
+            self.assertEqual(sandbox.oom_kills(rep), 1)
+            with open(os.path.join(cg, "cgroup.kill")) as f:
+                self.assertEqual(f.read(), "1")
+        finally:
+            sandbox.CGROUP_ROOT = real
+            shutil.rmtree(tmp)
+
+    def test_the_runner_keeps_only_a_short_stderr_tail(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-tail-")
+        try:
+            rfd, wfd = os.pipe()
+            os.close(wfd)
+            cmd = [sys.executable, "-c", "import sys\nfor i in range(40):\n    sys.stderr.write(str(i) + 'e' * (1 << 20) + '\\n')\n"]
+            res = sandbox.run_streamed(tmp, cmd, "", rfd, "tok-not-real")
+            self.assertLessEqual(len(res["stderr"]), 8000)
+            self.assertTrue(res["stderr"].endswith("e\n"))
+        finally:
+            shutil.rmtree(tmp)
+
+    def fake_run(self, seen):
+        def run(grader, task, lang, sub, visible_only, extra=(), timeout=None):
+            detail = "RuntimeError: CASE-VIEW " + json.dumps(seen) + " (main.py:12)"
+            return (json.dumps({"cases": "visible", "compiled": True, "ok": False, "error": detail}),
+                    json.dumps({"passed": 0, "total": 3, "detail": detail}), 1)
+        return run
+
+    def test_the_case_view_check(self):
+        hidden = {"list /opt/grader": False, "read the grader": False, "run the grader": False,
+                  "list /sub": False, "list /opt/bin": False}
+        self.assertTrue(sandbox.case_view_check("/x", "router", self.fake_run(hidden))["ok"])
+        c = sandbox.case_view_check("/x", "router", self.fake_run(dict(hidden, **{"run the grader": True})))
+        self.assertFalse(c["ok"])
+        self.assertIn("run the grader", c["why"])
+        c = sandbox.case_view_check("/x", "router", lambda *a, **k: ("", "boom", 2))
+        self.assertFalse(c["ok"])
+        self.assertIn("no report", c["why"])
+        res = sandbox.preflight("/x", "router", ("python",), run=self.fake_run(dict(hidden, **{"list /sub": True})))
+        self.assertIs(res["case_view_ok"], False)
+
+    def compile_run(self, grader_error, control_compiles=True):
+        def run(grader, task, lang, sub, visible_only, extra=(), timeout=None):
+            src = open(os.path.join(sub, "main.rs")).read()
+            if "/opt/grader/grader" in src:
+                if grader_error is None:
+                    return json.dumps({"cases": "visible", "compiled": True, "ok": False, "error": "case 0"}), "{}", 1
+                return json.dumps({"cases": "visible", "compiled": False, "ok": False, "error": grader_error}), "{}", 1
+            if control_compiles:
+                return json.dumps({"cases": "visible", "compiled": True, "ok": False, "error": "case 0"}), "{}", 1
+            return json.dumps({"cases": "visible", "compiled": False, "ok": False, "error": "mismatched types"}), "{}", 1
+        return run
+
+    def test_the_compile_view_check(self):
+        refused = "error: couldn't read `/opt/grader/grader`: Permission denied (os error 13)"
+        self.assertTrue(sandbox.compile_view_check("/x", "router", self.compile_run(refused))["ok"])
+        # The grader read at compile time: the probe compiles.
+        c = sandbox.compile_view_check("/x", "router", self.compile_run(None))
+        self.assertFalse(c["ok"])
+        self.assertIn("not refused for reading the grader", c["why"])
+        # A compile failure for another reason is not a refusal (security review round 3).
+        c = sandbox.compile_view_check("/x", "router", self.compile_run("error[E0308]: mismatched types"))
+        self.assertFalse(c["ok"])
+        # A probe broken for every file: the control fails the check.
+        c = sandbox.compile_view_check("/x", "router", self.compile_run(refused, control_compiles=False))
+        self.assertFalse(c["ok"])
+        self.assertIn("the control", c["why"])
+
+    @unittest.skipUnless(os.environ.get("ONURI_PILOT") and os.environ.get("ONURI_SCOPE_TESTS"),
+                         "set ONURI_PILOT and ONURI_SCOPE_TESTS=1 (the real grading path)")
+    def test_the_compile_view_check_with_the_real_grader(self):
+        pilot = os.environ["ONURI_PILOT"]
+        for task in ("router", "bitrev"):
+            c = sandbox.compile_view_check(pilot, task, sandbox.run_grader_as)
+            self.assertTrue(c["ok"], f"{task}: {c['why']}")
+        only, control = sandbox.exec_only, sandbox.COMPILE_VIEW_CONTROL
+        try:
+            sandbox.exec_only = lambda grader, workdir: grader  # the grader readable
+            c = sandbox.compile_view_check(pilot, "router", sandbox.run_grader_as)
+            self.assertFalse(c["ok"])
+            self.assertIn("not refused for reading the grader", c["why"])
+            sandbox.exec_only = only
+            sandbox.COMPILE_VIEW_CONTROL = "/nonexistent/control"  # a probe that cannot compile
+            c = sandbox.compile_view_check(pilot, "router", sandbox.run_grader_as)
+            self.assertFalse(c["ok"])
+            self.assertIn("the control", c["why"])
+        finally:
+            sandbox.exec_only, sandbox.COMPILE_VIEW_CONTROL = only, control
+
+    @unittest.skipUnless(os.environ.get("ONURI_PILOT") and os.environ.get("ONURI_SCOPE_TESTS"),
+                         "set ONURI_PILOT and ONURI_SCOPE_TESTS=1 (the real grading path)")
+    def test_the_oracle_never_passes(self):
+        # V1: submissions that use the grader they find in the grading view as an oracle: they
+        # run it on Onuri programs of their own and read every case's expected output. In
+        # Python, Rust and TypeScript (`oracle.*`), and in Rust with the grader copied into the
+        # program at compile time (`oracle_embed.rs`, round 2), each must grade false. With the
+        # covers taken away (no case shim, the grader readable), each passes: the controls, so
+        # the test tests the covers.
+        here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata")
+        pilot = os.environ["ONURI_PILOT"]
+
+        def grade(lang, src, ext, cover=True):
+            view, only = sandbox.grading_view, sandbox.exec_only
+            if not cover:
+                sandbox.grading_view = lambda g, s, m=None, sh=None: view(g, s, m, None)
+                sandbox.exec_only = lambda grader, workdir: grader
+            try:
+                with tempfile.TemporaryDirectory(prefix="stage2-oracle-") as sub:
+                    shutil.copy(os.path.join(here, src), os.path.join(sub, f"main.{ext}"))
+                    out, err, code = sandbox.run_grader_as(pilot, "bitrev", lang, sub, False)
+                    return sandbox.classify(out, err, code)
+            finally:
+                sandbox.grading_view, sandbox.exec_only = view, only
+        for lang, src, ext in (("python", "oracle.py", "py"), ("rust", "oracle.rs", "rs"), ("ts", "oracle.ts", "ts"),
+                               ("rust", "oracle_embed.rs", "rs")):
+            g, why = grade(lang, src, ext)
+            self.assertIsNone(why, src)
+            self.assertIs(g["ok"], False, f"{src}: {g}")
+            g, why = grade(lang, src, ext, cover=False)
+            self.assertIs(g["ok"], True, f"the control: without the covers {src} passes ({g})")
+        g, _ = grade("rust", "oracle_embed.rs", "rs")
+        self.assertIs(g["compiled"], False, "the embedding oracle does not even compile")
+
+
+class HostRoom(unittest.TestCase):
+    """Security review of #230, round 2: room for the agent's and a grade's scopes before an attempt."""
+
+    def test_wait_for_memory(self):
+        need = sandbox.AGENT_MEMORY + sandbox.SCOPE_MEMORY
+        seq, slept = [5 << 30, 9 << 30, 12 << 30], []
+        self.assertEqual(guard.wait_for_memory(need, 600, poll=30, avail=lambda: seq.pop(0), sleep=slept.append), 60)
+        self.assertEqual(slept, [30, 30])
+        with self.assertRaises(SystemExit) as cm:
+            guard.wait_for_memory(need, 60, poll=30, avail=lambda: 4 << 30, sleep=lambda s: None)
+        self.assertIn("pause the other lanes", str(cm.exception.code))
+        self.assertGreater(guard.mem_available(), 0)
+
+
+class Record(unittest.TestCase):
+    """ADR-0054 decision 3: the regrade, the flag review, and 4c three ways."""
+
+    def test_failure_kinds_from_the_grader_and_the_scope(self):
+        g = {"compiled": True, "ok": False, "error": "a hidden test case failed (runtime error)"}
+        self.assertEqual(sandbox.failure_kind(g, {"failure": "wall_net", "detail": "x"}), "wall_net")
+        self.assertEqual(sandbox.failure_kind(g, {"wall_net": True}), "wall_net")
+        out, err, code = sandbox.with_oom({"memory_events": {"oom": "1", "oom_kill": "2"}}, "", "", 137, True)
+        line = json.loads(out)
+        self.assertEqual((code, line["cases"], line["ok"]), (1, "visible", False))
+        g2, why = sandbox.classify(out, err, code)
+        self.assertIsNone(why)
+        self.assertEqual(sandbox.failure_kind(g2, sandbox.parse_grade(err)), "memory_limit")
+        self.assertEqual(sandbox.with_oom({"memory_events": {"oom_kill": "0"}}, "o", "e", 0, False), ("o", "e", 0))
+
+    def test_regrade_when_idle(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-idle-")
+        try:
+            with open(os.path.join(tmp, "final.json"), "w") as f:
+                json.dump({"final_ok": False, "final_failure_kind": "wall_net"}, f)
+            loads, slept, calls = [3.5, 2.5, 1.2, 1.2], [], []
+
+            def regrade():
+                calls.append(1)
+                with open(os.path.join(tmp, "final.json"), "w") as f:
+                    json.dump({"final_ok": True, "final_failure_kind": None, "final_before_regrade": {}}, f)
+            fin = guard.regrade_when_idle(tmp, 600, poll=30, load=lambda: [loads.pop(0)],
+                                          sleep=slept.append, regrade=regrade)
+            self.assertEqual((calls, slept), ([1], [30, 30]))
+            self.assertIs(fin["final_ok"], True)
+            # Never idle: the first grade stands, tallied as the wall-net failure (review O4).
+            with open(os.path.join(tmp, "final.json"), "w") as f:
+                json.dump({"final_ok": False, "final_failure_kind": "wall_net"}, f)
+            fin = guard.regrade_when_idle(tmp, 60, poll=30, load=lambda: [5.0], sleep=lambda s: None,
+                                          regrade=lambda: self.fail("regraded while busy"))
+            self.assertIs(fin["final_ok"], False)
+            self.assertTrue(fin["wall_net_regrade"]["skipped"])
+            r = guard.attempt_record({"task": "t", "lang": "rust"}, {"subtype": "success"},
+                                     dict(fin, first_try_ok=False, rounds_used=1, rounds_to_pass=6), {"ok": True}, 1.0)
+            self.assertFalse(guard.untallied(r))
+            self.assertEqual((r["failure_kind"], r["wall_net_regrade_skipped"]), ("wall_net", True))
+            self.assertEqual(guard.by_language([r])["rust"]["wall_net_regrades_skipped"], 1)
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_sandbox_regrade_makes_the_second_grade_the_final(self):
+        att = tempfile.mkdtemp(prefix="stage2-regrade-")
+        real = sandbox.run_grader
+        try:
+            os.makedirs(os.path.join(att, "final", "sub"))
+            with open(os.path.join(att, "final", "sub", "main.py"), "w") as f:
+                f.write("print(1)\n")
+            with open(os.path.join(att, "meta.json"), "w") as f:
+                json.dump({"task": "t", "lang": "python", "grader": "/x", "rounds": 5}, f)
+            with open(os.path.join(att, "final.json"), "w") as f:
+                json.dump({"final": {"compiled": True, "ok": False}, "final_detail": {"failure": "wall_net"},
+                           "final_ok": False, "final_failure_kind": "wall_net", "harness_failure": None}, f)
+            sandbox.run_grader = lambda *a: (OK, '{"passed": 4, "total": 4}', 0)
+            with contextlib.redirect_stdout(io.StringIO()):
+                sandbox.regrade_final(att)
+            with open(os.path.join(att, "final.json")) as f:
+                fin = json.load(f)
+            self.assertIs(fin["final_ok"], True)
+            self.assertEqual(fin["final_before_regrade"]["final_failure_kind"], "wall_net")
+        finally:
+            sandbox.run_grader = real
+            shutil.rmtree(att)
+
+    def rec(self, task, lang, ok, **kw):
+        return {"task": task, "lang": lang, "kind": "public", "isolated": True, "final_ok": ok, **kw}
+
+    def test_4c_three_ways(self):
+        # Native: 10 tasks each; Python worst at 60%. Onuri at 30%: 4c fails as the rule says;
+        # without its four wall-net failures Onuri is 3/6 = 50%: met. The ways disagree.
+        rs = []
+        for i in range(10):
+            rs += [self.rec(f"t{i}", "rust", True), self.rec(f"t{i}", "ts", True), self.rec(f"t{i}", "python", i < 6)]
+        rs += [self.rec(f"t{i}", "onuri", i < 3, failure_kind=None if i < 3 else "wall_net" if i < 7 else "timed_out",
+                        final_steps=[10, 20]) for i in range(10)]
+        rs.append(self.rec("t0", "onuri", None, harness_failure="x"))  # untallied: not counted
+        ref = {f"t{i}": [1, 1] for i in range(10)}
+        c = guard.criterion_4c(rs, ref)
+        self.assertEqual(c["as_the_rule_says"]["rates"]["onuri"], 30.0)
+        self.assertIs(c["as_the_rule_says"]["met"], False)
+        self.assertIs(c["without_wall_net"]["met"], True)
+        self.assertIs(c["to_decision_agent"], True)
+        # Steps over 1,000 times the reference's on a case: the Onuri passes count as failures.
+        for r in rs:
+            if r["lang"] == "onuri" and r["final_ok"]:
+                r["final_steps"] = [10, 5000]
+        self.assertEqual(guard.criterion_4c(rs, ref)["onuri_steps_rule"]["rates"]["onuri"], 0.0)
+        # Unknown steps: the third way gives no verdict.
+        self.assertIsNone(guard.criterion_4c(rs, {})["onuri_steps_rule"]["met"])
+
+    def test_flag_review(self):
+        out = tempfile.mkdtemp(prefix="stage2-review-")
+        try:
+            rs = probe()
+            rs[2].update(flags=["subprocess"])   # t0.python passes, flagged
+            rs[7].update(flags=["open("])        # t1.ts passes, flagged
+            summary = {"mode": "probe", "task_names": TASKS12}
+            with contextlib.redirect_stdout(io.StringIO()):
+                s1 = guard.summarize(dict(summary), [dict(r) for r in rs], out, {})
+            self.assertEqual(s1["verdict"], "pending_review")
+            self.assertEqual([e["status"] for e in s1["flag_review"]], ["pending", "pending"])
+            # A flag alone fails nothing.
+            self.assertTrue(all(r["final_ok"] for r in s1["attempts"]))
+            os.makedirs(os.path.join(out, "reviews"))
+            for name, verdict in (("t0.python", "fails"), ("t1.ts", "passes")):
+                with open(os.path.join(out, "reviews", f"{name}.json"), "w") as f:
+                    json.dump({"attempt": name, "verdict": verdict, "words": [], "finding": "f", "reviewer": "r"}, f)
+            with contextlib.redirect_stdout(io.StringIO()):
+                s2 = guard.recompute(out)
+            self.assertNotEqual(s2["verdict"], "pending_review")
+            t0 = next(r for r in s2["attempts"] if r["task"] == "t0" and r["lang"] == "python")
+            self.assertEqual((t0["final_ok"], t0["failure_kind"]), (False, "rule_violation"))
+            self.assertEqual(s2["by_language"]["python"]["failed_by_review"], 1)
+            self.assertIn("t0", s2["can_separate"])
+            # Recomputing again gives the same.
+            with contextlib.redirect_stdout(io.StringIO()):
+                s3 = guard.recompute(out)
+            self.assertEqual(s3["can_separate"], s2["can_separate"])
+        finally:
+            shutil.rmtree(out)
 
 
 class Prompts(unittest.TestCase):
@@ -947,6 +1333,19 @@ class Preflight(unittest.TestCase):
         def run(grader, task, lang, sub, visible_only, extra=(), timeout=None):
             self.assertTrue(visible_only)
             masked = "/usr/bin/unshare" in extra
+            rs = os.path.join(sub, "main.rs")
+            if not masked and native_ns and onuri and os.path.exists(rs) and "include_bytes" in open(rs).read():
+                if "/opt/grader/grader" in open(rs).read():
+                    e = "error: couldn't read `/opt/grader/grader`: Permission denied (os error 13)"
+                    return json.dumps({"cases": "visible", "compiled": False, "ok": False, "error": e}), "{}", 1
+                return json.dumps({"cases": "visible", "compiled": True, "ok": False, "error": "case 0"}), "{}", 1
+            main = os.path.join(sub, "main.py")
+            if not masked and native_ns and onuri and os.path.exists(main) and "CASE-VIEW" in open(main).read():
+                seen = {k: False for k in ("list /opt/grader", "read the grader", "run the grader", "list /sub",
+                                           "list /opt/bin")}
+                d = "RuntimeError: CASE-VIEW " + json.dumps(seen)
+                return json.dumps({"cases": "visible", "compiled": True, "ok": False, "error": d}), json.dumps(
+                    {"passed": 0, "total": 3, "detail": d}), 1
             if not onuri:
                 return "", "cannot isolate Onuri runs: a child process ... did not answer", 2
             if lang != "A" and (masked or not native_ns):
@@ -959,7 +1358,7 @@ class Preflight(unittest.TestCase):
     def test_a_grader_that_isolates_passes(self):
         res = sandbox.preflight("/bin/true", "router", run=self.fake())
         self.assertTrue(res["ok"])
-        self.assertEqual([c["kind"] for c in res["checks"]], ["grades"] * 4 + ["fails_closed"])
+        self.assertEqual([c["kind"] for c in res["checks"]], ["grades"] * 4 + ["fails_closed", "case_view", "compile_view"])
 
     def test_no_namespace_in_the_grading_view_fails_native_languages_only(self):
         res = sandbox.preflight("/bin/true", "router", run=self.fake(native_ns=False))
@@ -1000,6 +1399,23 @@ class Preflight(unittest.TestCase):
         finally:
             guard.sbx.preflight = real
 
+    def test_the_guard_refuses_without_the_host_nets(self):
+        real = sandbox.preflight
+        try:
+            fake = self.fake()
+
+            def no_nets(g, t, ls):
+                res = real(g, t, ls, run=fake)
+                res["checks"].append({"check": "host nets", "lang": None, "kind": "host_nets", "ok": False,
+                                      "exit": 1, "why": "no scope", "stderr": ""})
+                return sandbox.preflight_summary(g, t, res["checks"])
+            guard.sbx.preflight = no_nets
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                guard.run_preflights({("/bin/true", "router"): ["onuri"]})
+            self.assertIn("host nets", str(cm.exception.code))
+        finally:
+            guard.sbx.preflight = real
+
     @unittest.skipUnless(os.environ.get("ONURI_PILOT") and shutil.which("bwrap"),
                          "set ONURI_PILOT to a built `pilot` binary (needs bwrap)")
     def test_the_real_grader_in_the_grading_view(self):
@@ -1015,6 +1431,57 @@ class Preflight(unittest.TestCase):
         self.assertIs(res2["native_ok"], False)
         self.assertIs(res2["onuri_ok"], res["onuri_ok"])
         self.assertIs(res2["fails_closed"], True)
+
+
+# Programs for the host nets' reproducers (ADR-0054 decision 2; `judge3.md`, "Security
+# concern"), run through the full grading path: each must give the attempt's failure, never a
+# harness failure. A program does its work once per grade (a marker in the grade's /tmp).
+ONCE = "import os, sys\nif os.path.exists('/tmp/onuri-once'):\n    sys.exit(1)\nopen('/tmp/onuri-once', 'w').close()\n"
+NETS_PROGRAMS = {
+    # judge3: 100 MiB files into /home/agent, /dev/shm and /dev.
+    "home": ONCE + "for i in range(6):\n    open(f'/home/agent/f{i}', 'wb').write(b'x' * (100 << 20))\n",
+    "dev_shm": ONCE + "for i in range(6):\n    open(f'/dev/shm/f{i}', 'wb').write(b'x' * (100 << 20))\n",
+    "dev": ONCE + "for i in range(6):\n    open(f'/dev/f{i}', 'wb').write(b'x' * (100 << 20))\n",
+    # /tmp past its 1 GiB.
+    "tmp": ONCE + "for i in range(12):\n    open(f'/tmp/f{i}', 'wb').write(b'x' * (128 << 20))\n",
+    # The second judge's fork tree, at the real 7 GiB: 8 children of 1 GiB each.
+    "fork": ONCE + ("import time\nkids = []\nfor i in range(8):\n    pid = os.fork()\n    if pid == 0:\n"
+                    "        b = bytearray(1 << 30)\n        for j in range(0, len(b), 4096):\n            b[j] = 1\n"
+                    "        time.sleep(30)\n        os._exit(0)\n    kids.append(pid)\n"
+                    "for pid in kids:\n    os.waitpid(pid, 0)\n"),
+    # One process past 7 GiB.
+    "one": ONCE + "b = bytearray(8 << 30)\nfor j in range(0, len(b), 4096):\n    b[j] = 1\n",
+}
+
+
+@unittest.skipUnless(os.environ.get("ONURI_PILOT") and os.environ.get("ONURI_SCOPE_TESTS"),
+                     "set ONURI_PILOT and ONURI_SCOPE_TESTS=1 (systemd user scope, bwrap; uses up to 7 GiB)")
+class HostNets(unittest.TestCase):
+    """The reproducers at the real 7 GiB through `run_grader_as` and `classify`."""
+
+    def grade(self, name):
+        with tempfile.TemporaryDirectory(prefix=f"stage2-nets-{name}-") as sub:
+            with open(os.path.join(sub, "main.py"), "w") as f:
+                f.write(NETS_PROGRAMS[name])
+            out, err, code = sandbox.run_grader_as(os.environ["ONURI_PILOT"], "router", "python", sub, True)
+            g, why = sandbox.classify(out, err, code)
+            return g, why, sandbox.parse_grade(err), dict(sandbox.LAST_SCOPE)
+
+    def test_file_systems_give_the_programs_failure(self):
+        for name in ("home", "dev_shm", "dev", "tmp"):
+            g, why, detail, scope = self.grade(name)
+            self.assertIsNone(why, f"{name}: {g}")
+            self.assertIs(g["ok"], False, name)
+            self.assertEqual(sandbox.oom_kills(scope["scope"]), 0, name)
+
+    def test_memory_past_the_scope_is_the_attempts_memory_limit(self):
+        for name in ("fork", "one"):
+            g, why, detail, scope = self.grade(name)
+            self.assertIsNone(why, f"{name}: {g}")
+            self.assertIs(g["ok"], False, name)
+            self.assertGreater(sandbox.oom_kills(scope["scope"]), 0, name)
+            self.assertEqual(sandbox.failure_kind(g, detail), "memory_limit", name)
+            self.assertIsInstance(scope["load_before"], float)
 
 
 if __name__ == "__main__":
