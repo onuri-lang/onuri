@@ -5,6 +5,8 @@ replaced, so they run anywhere (`python3 -m unittest bench/stage2/test_stage2.py
 A grade the harness could not finish (the grader killed at `GRADER_TIMEOUT`, or past its own
 deadline: `grade_timed_out`) is never a failure of the language (ADR-0042 decision 12)."""
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -28,6 +30,8 @@ class Final(unittest.TestCase):
         os.makedirs(os.path.join(self.attempt, "work", "solution"))
         with open(os.path.join(self.attempt, "work", "solution", "main.py"), "w") as f:
             f.write("print(1)\n")
+        with open(os.path.join(self.attempt, "meta.json"), "w") as f:
+            json.dump({"task": "t", "lang": "python", "grader": "/nonexistent", "rounds": 5}, f)
         self.real = sandbox.run_grader
 
     def tearDown(self):
@@ -37,6 +41,8 @@ class Final(unittest.TestCase):
     def round(self, n, stdout, code=None):
         d = os.path.join(self.attempt, "rounds", str(n))
         os.makedirs(os.path.join(d, "sub"))
+        with open(os.path.join(d, "sub", "main.py"), "w") as f:
+            f.write("print(1)\n")
         with open(os.path.join(d, "stdout"), "w") as f:
             f.write(stdout + "\n")
         if code is not None:
@@ -153,6 +159,84 @@ class Final(unittest.TestCase):
         self.assertIsNone(fin["harness_failure"])
         self.assertEqual(fin["rounds_to_pass"], 6)
 
+    def test_the_failure_kind_is_recorded(self):
+        fin = self.final({"final": (FAILED, '{"passed": 3, "total": 9, "detail": "timed out"}', 1)})
+        self.assertEqual(fin["final_failure_kind"], "timed_out")
+        self.assertIsNone(self.final({"final": OK})["final_failure_kind"])
+        self.assertIsNone(self.final({"final": ("", "", -9)})["final_failure_kind"])
+
+    def test_a_program_the_grader_cannot_read_is_a_failure_not_a_harness_failure(self):
+        # `pilot grade` exits with 2 on a directory without a source file of the language.
+        os.unlink(os.path.join(self.attempt, "work", "solution", "main.py"))
+        fin = self.final({"final": ("", "/sub: no `.py` files", 2)})
+        self.assertIs(fin["final_ok"], False)
+        self.assertIsNone(fin["harness_failure"])
+        self.assertEqual(fin["final_failure_kind"], "other")
+        with open(os.path.join(self.attempt, "work", "solution", "main.py"), "wb") as f:
+            f.write(b"\xff\xfe")
+        fin = self.final({"final": ("", "main.py: stream did not contain valid UTF-8", 2)})
+        self.assertIs(fin["final_ok"], False)
+        self.assertIn("not UTF-8", fin["final"]["error"])
+
+    def test_a_file_named_only_by_its_extension_is_no_program(self):
+        # `pilot::load_submission` (Rust's `Path::extension()`) finds no `.py` file in `.py`.
+        os.rename(os.path.join(self.attempt, "work", "solution", "main.py"),
+                  os.path.join(self.attempt, "work", "solution", ".py"))
+        fin = self.final({"final": ("", "/sub: no `.py` files", 2)})
+        self.assertIs(fin["final_ok"], False)
+        self.assertIsNone(fin["harness_failure"])
+
+    def test_a_round_on_an_unreadable_program_is_not_a_harness_round(self):
+        os.unlink(os.path.join(self.attempt, "work", "solution", "main.py"))
+        called = []
+        sandbox.run_grader = lambda *a: called.append(a) or ("", "/sub: no `.py` files", 2)
+        reply = json.loads(sandbox.grade_round(self.attempt))
+        self.assertIs(reply["ok"], False)
+        self.assertIn("not graded", reply["error"])
+        self.assertEqual(called, [])
+        fin = self.final({"final": OK})
+        self.assertEqual(fin["harness_rounds"], [])
+        self.assertEqual(fin["rounds_used"], 1)
+
+    def test_a_host_fault_copying_the_program_is_a_harness_failure(self):
+        import errno
+        real = sandbox.copy_tree
+        try:
+            sandbox.copy_tree = lambda *a, **k: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left"))
+            fin = self.final({"final": OK})
+            self.assertIsNone(fin["final_ok"])
+            self.assertIn("No space left", fin["harness_failure"])
+            # A link the agent left (ELOOP) is the program's failure.
+            sandbox.copy_tree = lambda *a, **k: (_ for _ in ()).throw(OSError(errno.ELOOP, "link"))
+            fin = self.final({"final": OK})
+            self.assertIs(fin["final_ok"], False)
+            self.assertIsNone(fin["harness_failure"])
+        finally:
+            sandbox.copy_tree = real
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads mode-000 files")
+    def test_a_file_the_program_made_unreadable_is_its_failure(self):
+        # Review round 2, R2-B2: a mode-000 file or directory in solution/ (EACCES).
+        sol = os.path.join(self.attempt, "work", "solution")
+        for make in ("file", "dir"):
+            p = os.path.join(sol, "locked.py" if make == "file" else "locked")
+            if make == "file":
+                open(p, "w").close()
+            else:
+                os.mkdir(p)
+            os.chmod(p, 0)
+            try:
+                fin = self.final({"final": OK})
+                self.assertIs(fin["final_ok"], False, make)
+                self.assertIsNone(fin["harness_failure"])
+                self.assertIn("PermissionError", fin["final"]["error"])
+                os.makedirs(os.path.join(self.attempt, "rounds"), exist_ok=True)
+                reply = json.loads(sandbox.grade_round(self.attempt))
+                self.assertIn("not graded (no round used): PermissionError", reply["error"])
+            finally:
+                os.chmod(p, 0o755)
+                (os.unlink if make == "file" else os.rmdir)(p)
+
     def test_first_try_and_rounds_the_harness_could_not_grade(self):
         self.round(1, '{"error": "the grader failed: TimeoutExpired"}')
         self.round(2, '{"cases": "visible", "compiled": true, "ok": true, "passed": 4, "total": 4, "error": null}')
@@ -188,6 +272,749 @@ class Verdict(unittest.TestCase):
         # A first try the harness could not grade does not hold up the verdict.
         rs = [self.attempt("a", True, harness_failure="first_try: killed"), self.attempt("b", False)]
         self.assertEqual(guard.verdict_of(rs)[0], "proceed to the pilot")
+
+
+class FailureKind(unittest.TestCase):
+    """`sandbox.failure_kind` from the grader's two lines (ADR-0053: timeouts and memory-limit
+    failures by language)."""
+
+    def kind(self, detail, compiled=True, error="e", **kw):
+        return sandbox.failure_kind({"compiled": compiled, "ok": False, "error": error, **kw},
+                                    {"passed": 0, "total": 9, "detail": detail})
+
+    def test_kinds(self):
+        self.assertEqual(self.kind("timed out"), "timed_out")
+        self.assertEqual(self.kind("not run: an earlier case timed out"), "timed_out")
+        self.assertEqual(self.kind('{"error": "runtime", "msg": "timed out: the step budget"}'), "timed_out")
+        self.assertEqual(self.kind('{"error": "runtime", "msg": "memory limit: an object of 9 slot(s)"}'),
+                         "memory_limit")
+        self.assertEqual(self.kind("MemoryError"), "memory_limit")
+        self.assertEqual(self.kind("case 4: output [1], expected [2]"), "wrong_output")
+        self.assertEqual(self.kind("case 4: outputs, opens, sends and closes came in the wrong order (trace [])"),
+                         "wrong_output")
+        self.assertEqual(self.kind("expected an item", compiled=False), "compile_error")
+        self.assertEqual(self.kind("crashed (for example, the stack overflowed, or the process passed "
+                                   "its memory limit of 4096 MiB)"), "crashed")
+        self.assertEqual(self.kind("ZeroDivisionError: division by zero"), "crashed")
+        self.assertEqual(self.kind('{"error": "runtime", "msg": "index out of bounds"}'), "crashed")
+        # Without the stderr line, a hidden case's stdout error says only which of two.
+        self.assertEqual(sandbox.failure_kind({"compiled": True, "ok": False,
+                                               "error": "a hidden test case failed (wrong result)"}), "wrong_output")
+        self.assertEqual(sandbox.failure_kind({"compiled": True, "ok": False,
+                                               "error": "a hidden test case failed (runtime error)"}), "crashed")
+        self.assertEqual(self.kind("x", grade_mismatch="two lines"), "other")
+
+    def test_no_kind_for_a_pass_or_a_harness_failure(self):
+        self.assertIsNone(sandbox.failure_kind({"compiled": True, "ok": True, "error": None}))
+        self.assertIsNone(sandbox.failure_kind({"ok": None, "harness_failure": "killed"}))
+        self.assertIsNone(self.kind("timed out", grade_timed_out=True))
+
+
+TASKS12 = [f"t{i}" for i in range(12)]
+LANGS4 = ["onuri", "rust", "python", "ts"]
+
+
+def rec(task, lang, final_ok, **kw):
+    return {"task": task, "lang": lang, "isolated": True, "final_ok": final_ok, **kw}
+
+
+def probe(fail=(), null=(), error=(), reused_python=False, fail_all_new=False):
+    """12 tasks x 4 languages, every attempt passing except: `fail` (task, lang) failed, `null`
+    final_ok null, `error` a runner error; `reused_python` marks the Python attempts of the first
+    8 tasks reused; `fail_all_new` fails every attempt that is not reused."""
+    rs = []
+    for t in TASKS12:
+        for lang in LANGS4:
+            reused = reused_python and lang == "python" and t in TASKS12[:8]
+            ok = not ((t, lang) in fail or (fail_all_new and not reused))
+            r = rec(t, lang, ok, reused=reused, failure_kind=None if ok else "wrong_output")
+            if (t, lang) in null:
+                r.update(final_ok=None, harness_failure="final: killed")
+            if (t, lang) in error:
+                r.update(final_ok=None, error="boom")
+            rs.append(r)
+    return rs
+
+
+class ProbeVerdict(unittest.TestCase):
+    """ADR-0053 decision 1: a task can separate if one of its attempts fails final success;
+    ceiling below 6 of 12; floor if no new attempt passes; otherwise the set stands."""
+
+    def v(self, rs):
+        return guard.probe_verdict(rs, TASKS12)
+
+    def test_all_pass_is_a_ceiling(self):
+        pv = self.v(probe())
+        self.assertEqual(pv["verdict"], "ceiling")
+        self.assertEqual(pv["can_separate"], [])
+        self.assertEqual((pv["new_passed"], pv["new_total"]), (48, 48))
+
+    def test_six_tasks_stand_five_are_a_ceiling(self):
+        six = [(t, "onuri") for t in TASKS12[:6]]
+        self.assertEqual(self.v(probe(fail=six))["verdict"], "stands")
+        self.assertEqual(len(self.v(probe(fail=six))["can_separate"]), 6)
+        self.assertEqual(self.v(probe(fail=six[:5]))["verdict"], "ceiling")
+        # Two failures of one task count once.
+        self.assertEqual(self.v(probe(fail=six[:5] + [("t0", "rust")]))["verdict"], "ceiling")
+
+    def test_floor_counts_new_attempts_only(self):
+        # The 8 reused Python attempts pass, the 40 new ones fail: a floor.
+        pv = self.v(probe(reused_python=True, fail_all_new=True))
+        self.assertEqual(pv["verdict"], "floor")
+        self.assertEqual((pv["new_passed"], pv["new_total"]), (0, 40))
+        # One new pass: not a floor (and 12 tasks can separate: the set stands).
+        rs = probe(reused_python=True, fail_all_new=True)
+        next(r for r in rs if not r["reused"]).update(final_ok=True)
+        self.assertEqual(self.v(rs)["verdict"], "stands")
+
+    def test_a_harness_failure_is_not_tallied_and_makes_it_incomplete(self):
+        # t0's only non-pass is null: it does not make t0 a task that can separate.
+        six = [(t, "onuri") for t in TASKS12[1:6]]
+        pv = self.v(probe(fail=six, null=[("t0", "ts")]))
+        self.assertEqual(pv["verdict"], "incomplete")
+        self.assertEqual(pv["untallied"], ["t0.ts"])
+        self.assertNotIn("t0", pv["can_separate"])
+        self.assertEqual(len(pv["can_separate"]), 5)
+        # Whether t0.ts passes or fails decides ceiling or stands: nothing is settled.
+        self.assertIsNone(pv["verdict_if_complete"])
+
+    def test_a_runner_error_is_not_tallied_either(self):
+        pv = self.v(probe(error=[("t3", "rust")]))
+        self.assertEqual(pv["verdict"], "incomplete")
+        self.assertEqual(pv["untallied"], ["t3.rust"])
+        # 0 tasks separate; one more cannot reach 6: the ceiling is settled.
+        self.assertEqual(pv["verdict_if_complete"], "ceiling")
+
+    def test_what_the_untallied_cannot_change(self):
+        six = [(t, "onuri") for t in TASKS12[:6]]
+        pv = self.v(probe(fail=six, null=[("t9", "ts")]))
+        self.assertEqual((pv["verdict"], pv["verdict_if_complete"]), ("incomplete", "stands"))
+        # A floor holds only if the untallied new attempt fails too: not settled.
+        pv = self.v(probe(reused_python=True, fail_all_new=True, null=[("t9", "ts")]))
+        self.assertEqual((pv["verdict"], pv["verdict_if_complete"]), ("incomplete", None))
+
+    def test_an_attempt_not_isolated_makes_it_invalid(self):
+        rs = probe()
+        rs[5]["isolated"] = False
+        self.assertEqual(self.v(rs)["verdict"], "invalid")
+
+
+class Breakdown(unittest.TestCase):
+    def test_per_language(self):
+        rs = probe(fail=[("t0", "onuri"), ("t1", "onuri"), ("t2", "rust")], null=[("t3", "ts")],
+                   error=[("t4", "ts")], reused_python=True)
+        rs[0].update(failure_kind="timed_out", harness_rounds=[2, 3])  # t0.onuri
+        rs[4].update(failure_kind="memory_limit")  # t1.onuri
+        b = guard.by_language(rs)
+        self.assertEqual(set(b), set(LANGS4))
+        o = b["onuri"]
+        self.assertEqual((o["attempts"], o["passed"], o["failed"], o["harness_failures"], o["runner_errors"]),
+                         (12, 10, 2, 0, 0))
+        self.assertEqual(o["failure_kinds"]["timed_out"], 1)
+        self.assertEqual(o["failure_kinds"]["memory_limit"], 1)
+        self.assertEqual((o["harness_rounds"], o["attempts_with_harness_rounds"]), (2, 1))
+        self.assertEqual(b["rust"]["failure_kinds"]["wrong_output"], 1)
+        t = b["ts"]
+        self.assertEqual((t["passed"], t["failed"], t["harness_failures"], t["runner_errors"]), (10, 0, 1, 1))
+        self.assertEqual((b["python"]["new"], b["python"]["reused"]), (4, 8))
+
+    def test_the_public_summary_names_no_task(self):
+        rs = probe(fail=[(t, "onuri") for t in TASKS12[:7]], null=[("t9", "ts")])
+        for r in rs:
+            r["task"] = "secret" + r["task"]
+        names = ["secret" + t for t in TASKS12]
+        pub = guard.public_summary(guard.probe_verdict(rs, names), rs, names)
+        self.assertNotIn("secret", json.dumps(pub))
+        self.assertEqual(pub["tasks_that_can_separate"], "7/12")
+        self.assertEqual(pub["verdict"], "incomplete")
+        self.assertEqual(pub["by_language"]["ts"]["harness_failures"], 1)
+        self.assertEqual(guard.by_task(rs, names)["secrett0"], {
+            "attempts": {"onuri": False, "rust": True, "python": True, "ts": True}, "can_separate": True})
+
+
+def git(root, *args):
+    subprocess.run(["git", "-C", root, *args], check=True, capture_output=True,
+                   env=dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+                            GIT_COMMITTER_EMAIL="t@t"))
+    return subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+
+class Reuse(unittest.TestCase):
+    """Reuse of earlier attempts (ADR-0053 decision 1): only when the grading version recorded
+    there matches the current one, and the program graded again gets the recorded result."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="stage2-reuse-")
+        self.onuri = os.path.join(self.tmp, "onuri")
+        for path, text in (("pilot/tasks/t.md", "text\n"), ("interp/src/stage2/t.rs", "model\n"),
+                           ("pilot/python/prelude.py", "prelude\n"), ("pilot/rust/prelude.rs", "rs\n"),
+                           ("interp/src/pilot.rs", "runner\n")):
+            os.makedirs(os.path.dirname(os.path.join(self.onuri, path)), exist_ok=True)
+            with open(os.path.join(self.onuri, path), "w") as f:
+                f.write(text)
+        subprocess.run(["git", "init", "-q", self.onuri], check=True)
+        git(self.onuri, "add", ".")
+        self.rev_then = git(self.onuri, "commit", "-qm", "then")
+        # An earlier guard as the 2026-12-03 one wrote it: Python, no language, no grading record.
+        self.earlier = os.path.join(self.tmp, "earlier")
+        os.makedirs(os.path.join(self.earlier, "t", "solution"))
+        with open(os.path.join(self.earlier, "t", "solution", "main.py"), "w") as f:
+            f.write("print(1)\n")
+        with open(os.path.join(self.earlier, "t", "meta.json"), "w") as f:
+            json.dump({"task": "t", "lang": "python", "grader": "/x/pilot", "rounds": 5}, f)
+        with open(os.path.join(self.earlier, "t", "final.json"), "w") as f:
+            json.dump({"final": {"compiled": True, "ok": True, "error": None},
+                       "final_detail": {"passed": 45, "total": 45, "detail": None}, "final_ok": True}, f)
+        self.guard_json([{"task": "t", "kind": "public", "isolated": True, "final_ok": True,
+                          "first_try_ok": True, "rounds_used": 1, "rounds_to_pass": 1}])
+        self.out = os.path.join(self.tmp, "out")
+        self.grader = os.path.join(self.tmp, "pilot")
+        with open(self.grader, "w") as f:
+            f.write("grader\n")
+        self.regrades = []
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def guard_json(self, attempts):
+        with open(os.path.join(self.earlier, "guard.json"), "w") as f:
+            json.dump({"attempts": attempts}, f)
+
+    def regrade(self, ok=True, passed=45):
+        def fn(grader, task, lang, sub):
+            self.regrades.append((task, lang, sorted(os.listdir(sub))))
+            return {"compiled": True, "ok": ok}, {"passed": passed, "total": 45}, None
+        return fn
+
+    def reuse(self, revs_now=None, old=None, regrade=None, planned=None, model=None):
+        return guard.check_reuse(self.earlier, planned or {("t", "python"): "public"},
+                                 {"onuri": self.onuri, "harness": None}, {"public": self.grader}, self.out,
+                                 revs_now or {"onuri": git(self.onuri, "status")},  # HEAD
+                                 old if old is not None else {"onuri": self.rev_then}, regrade or self.regrade(),
+                                 model=model)
+
+    def test_unchanged_grading_is_reused(self):
+        reused, refusals = self.reuse()
+        self.assertEqual(refusals, [])
+        self.assertEqual(len(reused), 1)
+        r = reused[0]
+        self.assertEqual((r["lang"], r["reused"], r["final_ok"]), ("python", True, True))
+        self.assertEqual(r["grading"]["onuri_rev"], self.rev_then)
+        self.assertEqual(self.regrades, [("t", "python", ["main.py"])])
+        # A change outside the task's grading inputs (the runner) is left to the regrade.
+        with open(os.path.join(self.onuri, "interp/src/pilot.rs"), "w") as f:
+            f.write("runner 2\n")
+        git(self.onuri, "commit", "-qam", "runner")
+        self.assertEqual(self.reuse()[1], [])
+
+    def test_a_changed_task_is_refused(self):
+        with open(os.path.join(self.onuri, "interp/src/stage2/t.rs"), "w") as f:
+            f.write("model 2\n")
+        git(self.onuri, "commit", "-qam", "now")
+        reused, refusals = self.reuse()
+        self.assertEqual(reused, [])
+        self.assertIn("grading inputs changed", refusals[0])
+        self.assertEqual(self.regrades, [])
+
+    def test_a_changed_prelude_of_the_language_is_refused(self):
+        with open(os.path.join(self.onuri, "pilot/python/prelude.py"), "w") as f:
+            f.write("prelude 2\n")
+        git(self.onuri, "commit", "-qam", "now")
+        self.assertIn("grading inputs changed", self.reuse()[1][0])
+
+    def test_a_recorded_digest_that_differs_is_refused(self):
+        self.guard_json([{"task": "t", "lang": "python", "kind": "public", "isolated": True, "final_ok": True,
+                          "grading": {"onuri_rev": self.rev_then, "task_digest": "0" * 64}}])
+        self.assertIn("not the one of its recorded revisions", self.reuse(old={})[1][0])
+        # A digest equal to today's does not stand in for its revision's (review N2).
+        now = guard.task_digest({"onuri": self.onuri}, {"onuri": git(self.onuri, "status")}, "public", "t", "python")
+        with open(os.path.join(self.onuri, "interp/src/stage2/t.rs"), "w") as f:
+            f.write("model 2\n")
+        new = git(self.onuri, "commit", "-qam", "now")
+        self.guard_json([{"task": "t", "lang": "python", "kind": "public", "isolated": True, "final_ok": True,
+                          "grading": {"onuri_rev": new, "task_digest": now}}])
+        self.assertIn("not the one of its recorded revisions", self.reuse(old={})[1][0])
+
+    def test_no_recorded_version_is_refused(self):
+        reused, refusals = self.reuse(old={})
+        self.assertEqual(reused, [])
+        self.assertIn("no grading version", refusals[0])
+
+    def test_a_different_result_graded_again_is_refused(self):
+        self.assertIn("graded again now", self.reuse(regrade=self.regrade(ok=False))[1][0])
+        self.assertIn("graded again now", self.reuse(regrade=self.regrade(passed=44))[1][0])
+
+    def test_a_harness_failure_is_not_reused(self):
+        self.guard_json([{"task": "t", "kind": "public", "isolated": True, "final_ok": None,
+                          "harness_failure": "final: killed"}])
+        self.assertIn("no result to reuse", self.reuse()[1][0])
+
+    def test_a_fake_agent_run_is_refused(self):
+        with open(os.path.join(self.earlier, "guard.json")) as f:
+            g = json.load(f)
+        g["fake_agent"] = True
+        with open(os.path.join(self.earlier, "guard.json"), "w") as f:
+            json.dump(g, f)
+        reused, refusals = self.reuse()
+        self.assertEqual(reused, [])
+        self.assertIn("--fake-agent", refusals[0])
+
+    def test_another_model_is_refused(self):
+        with open(os.path.join(self.earlier, "guard.json")) as f:
+            g = json.load(f)
+        g["model"] = "opus"
+        with open(os.path.join(self.earlier, "guard.json"), "w") as f:
+            json.dump(g, f)
+        self.assertIn("model 'opus'", self.reuse(model="haiku")[1][0])
+        self.assertEqual(self.reuse(model="opus")[1], [])
+
+    def test_duplicate_records_are_refused(self):
+        rec = {"task": "t", "kind": "public", "isolated": True, "final_ok": True}
+        self.guard_json([rec, dict(rec, final_ok=False, dir="t2")])
+        reused, refusals = self.reuse()
+        self.assertEqual(reused, [])
+        self.assertEqual(len(refusals), 1)
+        self.assertIn("2 records", refusals[0])
+
+    def test_another_protocol_is_refused(self):
+        with open(os.path.join(self.earlier, "t", "meta.json"), "w") as f:
+            json.dump({"task": "t", "lang": "python", "rounds": 3}, f)
+        self.assertIn("another protocol", self.reuse()[1][0])
+
+    def test_a_record_without_meta_json_is_refused(self):
+        os.unlink(os.path.join(self.earlier, "t", "meta.json"))
+        self.assertIn("no meta.json", self.reuse()[1][0])
+
+    def test_each_duplicate_is_refused_by_its_own_name(self):
+        # "t.python" is a substring of "tt.python": each still gets its refusal.
+        rec = {"kind": "public", "isolated": True, "final_ok": True}
+        self.guard_json([dict(rec, task="tt"), dict(rec, task="tt"), dict(rec, task="t"), dict(rec, task="t")])
+        refusals = self.reuse(planned={("t", "python"): "public", ("tt", "python"): "public"})[1]
+        self.assertEqual(sorted(r.split(":")[0] for r in refusals), ["t.python", "tt.python"])
+
+    def test_only_planned_attempts_are_considered(self):
+        self.assertEqual(self.reuse(planned={("t", "rust"): "public"}), ([], []))
+
+
+class AgentRun(unittest.TestCase):
+    """Review B1: an agent run the runner, the token or the service broke is a runner error,
+    whatever its `solution/` holds (empty, or an untouched starting program)."""
+
+    BASE = {"task": "t", "lang": "python", "kind": "public", "reused": False}
+    # An empty `solution/`: graded as the program's failure by `sandbox.py final`.
+    EMPTY = {"final_ok": False, "first_try_ok": False, "rounds_used": 0, "rounds_to_pass": 6,
+             "harness_rounds": [], "harness_failure": None, "final_failure_kind": "other"}
+    CHK = {"ok": True}
+
+    def rec(self, agent, fin=None, acted=False):
+        return guard.attempt_record(dict(self.BASE), agent, fin or self.EMPTY, self.CHK, 1.0, acted)
+
+    def runner_error(self, r):
+        self.assertIsNone(r["final_ok"])
+        self.assertIn("did not end normally", r["error"])
+        self.assertIs(r["graded_final_ok"], False)
+        self.assertTrue(guard.untallied(r))
+
+    def test_an_api_error_before_the_model_acted_is_a_runner_error(self):
+        for status in (401, 429, 529):
+            self.runner_error(self.rec({"type": "result", "subtype": "success", "is_error": True,
+                                        "api_error_status": status, "num_turns": 0,
+                                        "host_stream": {"acted": False, "api_retry_statuses": []}}))
+
+    def test_an_api_error_after_the_model_acted_needs_the_runners_record(self):
+        # Review round 3, R3-B1: the agent can write a result line with an API error into
+        # Claude Code's stdout and end it. Without `api_retry` events in the runner's record,
+        # that is a crash after the model acted: tallied.
+        forged = {"type": "result", "subtype": "success", "is_error": True, "api_error_status": 429,
+                  "host_stream": {"acted": True, "api_retry_statuses": []}}
+        r = self.rec(forged, acted=True)
+        self.assertIs(r["final_ok"], False)
+        self.assertIs(r["agent_crashed"], True)
+        # With retry events in the runner's record it is a runner error, run again once at most.
+        self.runner_error(self.rec(dict(forged, host_stream={"acted": True, "api_retry_statuses": [429, 429]}),
+                                   acted=True))
+
+    def test_the_runners_record_of_a_tool_call_means_the_model_acted(self):
+        # `solution/` emptied (or restored) and Claude Code ended before any turn was counted:
+        # the tool call that did it is already in the runner's record.
+        r = self.rec({"raw_stdout": "", "host_stream": {"acted": True, "api_retry_statuses": []}}, acted=False)
+        self.assertIs(r["final_ok"], False)
+        self.assertIs(r["agent_crashed"], True)
+
+    def test_no_result_before_the_model_acted_is_a_runner_error(self):
+        for agent in ({"raw_stdout": "", "exit": 1}, {},
+                      {"type": "result", "subtype": "error_during_execution", "is_error": True,
+                       "api_error_status": None, "num_turns": 0}):
+            self.runner_error(self.rec(agent, acted=False))
+
+    def test_a_crash_after_the_model_acted_is_tallied(self):
+        # Review round 2, R2-B1: the agent's own command can end Claude Code (`kill $PPID`,
+        # `pkill node`, the OOM killer); that must not re-roll a failing attempt.
+        cases = [
+            ({"raw_stdout": "", "exit": -9}, True, None),  # work in solution/
+            ({"raw_stdout": ""}, False, dict(self.EMPTY, rounds_used=2)),  # fix rounds used
+            ({"type": "result", "subtype": "error_during_execution", "is_error": True,
+              "api_error_status": None, "num_turns": 7}, False, None),  # turns in the result
+        ]
+        for agent, acted, fin in cases:
+            r = self.rec(agent, fin=fin, acted=acted)
+            self.assertIs(r["final_ok"], False, agent)
+            self.assertNotIn("error", r)
+            self.assertIs(r["agent_crashed"], True)
+            self.assertFalse(guard.untallied(r))
+        b = guard.by_language([dict(self.rec(cases[0][0], acted=True)), self.rec({"subtype": "success"})])
+        self.assertEqual(b["python"]["agent_crashed"], 1)
+        self.assertEqual(b["python"]["failed"], 2)
+
+    def test_an_empty_solution_after_a_fault_makes_the_probe_incomplete(self):
+        rs = probe()
+        rs[0] = dict(self.rec({"subtype": "success", "is_error": True, "api_error_status": 401}), task="t0",
+                     lang="onuri")
+        self.assertEqual(guard.probe_verdict(rs, TASKS12)["verdict"], "incomplete")
+
+    def test_the_models_own_endings_count(self):
+        for agent in ({"subtype": "success", "is_error": False, "api_error_status": None},
+                      {"subtype": "error_max_turns", "is_error": True, "api_error_status": None},
+                      {"fake": True}):
+            r = self.rec(agent)
+            self.assertIs(r["final_ok"], False, agent)
+            self.assertNotIn("error", r)
+            self.assertIs(r["agent_crashed"], False)
+            self.assertEqual(r["failure_kind"], "other")
+
+    def test_whether_the_model_acted(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-acted-")
+        try:
+            att, start = os.path.join(tmp, "a"), os.path.join(tmp, "start")
+            os.makedirs(os.path.join(att, "final", "sub"))
+            os.makedirs(start)
+            with open(os.path.join(start, "main.py"), "w") as f:
+                f.write("old\n")
+            self.assertFalse(guard.model_acted(att, None))  # a build task, nothing written
+            self.assertTrue(guard.model_acted(att, start))  # the starting program removed
+            shutil.copy(os.path.join(start, "main.py"), os.path.join(att, "final", "sub", "main.py"))
+            self.assertFalse(guard.model_acted(att, start))  # the starting program untouched
+            self.assertTrue(guard.model_acted(att, None))
+            with open(os.path.join(att, "final", "sub", "main.py"), "w") as f:
+                f.write("new\n")
+            self.assertTrue(guard.model_acted(att, start))
+            shutil.rmtree(os.path.join(att, "final"))
+            self.assertTrue(guard.model_acted(att, None))  # something could not be copied
+        finally:
+            shutil.rmtree(tmp)
+
+
+class Rerun(unittest.TestCase):
+    """Review round 3, R3-B1: a runner error is run again at most once."""
+
+    def run_seq(self, *records):
+        seq, calls = list(records), []
+
+        def once(suffix):
+            calls.append(suffix)
+            return dict(seq.pop(0))
+        return guard.run_with_rerun(once), calls
+
+    OK = {"task": "t", "lang": "ts", "isolated": True, "final_ok": True}
+    RUNNER = {"task": "t", "lang": "ts", "isolated": True, "final_ok": None, "error": "the agent run did not end "
+              "normally: x", "graded_final_ok": False, "graded_first_try_ok": False, "graded_failure_kind": "other"}
+    BROKEN = {"task": "t", "lang": "ts", "isolated": None, "final_ok": None, "error": "SystemExit: bwrap"}
+
+    def test_no_rerun_without_a_runner_error(self):
+        r, calls = self.run_seq(self.OK)
+        self.assertEqual(calls, [""])
+        self.assertNotIn("rerun_of", r)
+
+    def test_one_rerun(self):
+        r, calls = self.run_seq(self.RUNNER, self.OK)
+        self.assertEqual(calls, ["", ".rerun"])
+        self.assertIs(r["final_ok"], True)
+        self.assertIn("did not end normally", r["rerun_of"]["error"])
+
+    def test_a_second_runner_error_is_tallied_on_its_grade(self):
+        r, calls = self.run_seq(self.RUNNER, self.RUNNER)
+        self.assertEqual(calls, ["", ".rerun"])
+        self.assertIs(r["final_ok"], False)
+        self.assertEqual(r["failure_kind"], "other")
+        self.assertNotIn("error", r)
+        self.assertIn("did not end normally", r["runner_error_tallied"])
+        self.assertFalse(guard.untallied(r))
+        b = guard.by_language([r, dict(self.run_seq(self.RUNNER, self.OK)[0]), dict(self.OK)])["ts"]
+        self.assertEqual((b["runner_errors_seen"], b["reruns"], b["tallied_after_second_runner_error"]), (3, 2, 1))
+        self.assertEqual((b["passed"], b["failed"], b["runner_errors"]), (2, 1, 0))
+        pub = guard.public_summary(guard.probe_verdict([r], ["t"]), [r], ["t"])
+        self.assertEqual(pub["by_language"]["ts"]["reruns"], 1)
+        self.assertEqual(pub["by_language"]["ts"]["tallied_after_second_runner_error"], 1)
+
+    def test_a_runner_that_broke_twice_stays_untallied(self):
+        r, calls = self.run_seq(self.BROKEN, self.BROKEN)
+        self.assertEqual(calls, ["", ".rerun"])
+        self.assertTrue(guard.untallied(r))
+        self.assertEqual(guard.by_language([r])["ts"]["runner_errors"], 1)
+
+
+class HostStream(unittest.TestCase):
+    """The runner's own record of Claude Code's stream (`sandbox.stream_event`)."""
+
+    def fold(self, *events):
+        st = sandbox.new_stream_state()
+        for e in events:
+            sandbox.stream_event(st, e if isinstance(e, str) else json.dumps(e))
+        return st
+
+    def test_events(self):
+        st = self.fold({"type": "system", "subtype": "init"},
+                       {"type": "system", "subtype": "api_retry", "error_status": 429},
+                       {"type": "assistant", "message": {"content": [{"type": "text", "text": "hi"}]}})
+        self.assertFalse(st["acted"])
+        self.assertEqual(st["api_retry_statuses"], [429])
+        st = self.fold({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash"}]}},
+                       "not json", {"type": "result", "subtype": "success", "num_turns": 2})
+        self.assertTrue(st["acted"])
+        self.assertEqual(st["unparsed_lines"], 1)
+        self.assertEqual(st["result"]["num_turns"], 2)
+
+    FAKE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata", "fake_claude.py")
+
+    @unittest.skipUnless(shutil.which("bwrap") and os.environ.get("ONURI_SANDBOX_TESTS"),
+                         "set ONURI_SANDBOX_TESTS=1 (needs bwrap; runs a stand-in for Claude Code, no model)")
+    def test_a_forged_result_after_a_tool_call_is_a_crash_through_the_real_runner(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-fake-claude-", dir=os.environ.get("ONURI_SANDBOX_TMP"))
+        try:
+            tok = os.path.join(tmp, "tok")
+            with open(tok, "w") as f:
+                f.write("not-a-token-0123456789\n")
+            out = {}
+            for mode in ("normal", "api401", "spoof"):
+                prompt = os.path.join(tmp, f"{mode}.md")
+                with open(prompt, "w") as f:
+                    f.write(f"Task. MODE: {mode}\n")
+                att = os.path.join(tmp, mode)
+                env = dict(os.environ, ONURI_CLAUDE=self.FAKE)
+                sb = os.path.join(os.path.dirname(self.FAKE), "..", "sandbox.py")
+                subprocess.run([sys.executable, sb, "new", att, "--task", "t", "--lang", "python",
+                                "--grader", "/bin/true", "--prompt", prompt], check=True, capture_output=True)
+                subprocess.run([sys.executable, sb, "agent", att, "--model", "fake", "--token-file", tok],
+                               env=env, capture_output=True, timeout=300)
+                with open(os.path.join(att, "agent.json")) as f:
+                    out[mode] = json.load(f)
+                with open(os.path.join(att, sandbox.STREAM_FILE)) as f:
+                    self.assertNotIn("not-a-token", f.read())
+            self.assertEqual(guard.agent_ending(out["normal"], False)[0], "normal")
+            self.assertEqual(guard.agent_ending(out["api401"], False)[0], "runner")
+            # The forged line is what agent.json parsed, but the runner saw the tool call first.
+            self.assertEqual(out["spoof"]["api_error_status"], 429)
+            self.assertTrue(out["spoof"]["host_stream"]["acted"])
+            self.assertEqual(guard.agent_ending(out["spoof"], False)[0], "crashed")
+        finally:
+            shutil.rmtree(tmp)
+
+
+class Prompts(unittest.TestCase):
+    """Review N3: every prompt of a language carries the same language material."""
+
+    def p(self, verb, notes, task):
+        return f"You are {verb} a program.\n\n# Language notes\n\n{notes}\n\n---\n\n# Task: {task}\n\nText."
+
+    def test_language_material(self):
+        same = {("a", "python"): self.p("writing", "N1", "a"), ("b", "python"): self.p("changing", "N1", "b"),
+                ("a", "onuri"): self.p("writing", "S1", "a"), ("b", "onuri"): self.p("writing", "S1", "b")}
+        self.assertEqual(guard.material_mismatches(same), [])
+        same[("b", "onuri")] = self.p("writing", "S0 (an older spec)", "b")
+        self.assertEqual(guard.material_mismatches(same), ["onuri"])
+
+
+class Registry(unittest.TestCase):
+    """Review N5: the probe runs exactly the active tasks of the graders' registries."""
+
+    def test_active_tasks(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-reg-")
+        try:
+            os.makedirs(os.path.join(tmp, "interp/src/stage2"))
+            with open(os.path.join(tmp, "interp/src/stage2/mod.rs"), "w") as f:
+                f.write('pub const NAMES: [&str; 3] = [\n    "a",\n    "b",\n    // "z",\n    "c", /* "y", */\n];\n'
+                        'pub const CANDIDATES: [&str; 1] = ["c"];\n')
+            subprocess.run(["git", "init", "-q", tmp], check=True)
+            git(tmp, "add", ".")
+            rev = git(tmp, "commit", "-qm", "r")
+            roots, revs = {"onuri": tmp}, {"onuri": rev}
+            self.assertEqual(guard.registry(tmp, rev, "interp/src/stage2/mod.rs"), ["a", "b"])
+            self.assertEqual(guard.inactive([("public", "a"), ("public", "b")], roots, revs, exact=False), [])
+            self.assertIn("public:c is not an active task",
+                          guard.inactive([("public", "a"), ("public", "c")], roots, revs, exact=False))
+            self.assertIn("public:b is active and missing", guard.inactive([("public", "a")], roots, revs, exact=True))
+            # Exactly the set needs the hidden registry too.
+            self.assertTrue(any("hidden registry" in p for p in
+                                guard.inactive([("public", "a"), ("public", "b")], roots, revs, exact=True)))
+        finally:
+            shutil.rmtree(tmp)
+
+
+class ConsoleOutput(unittest.TestCase):
+    """Review N6: hidden task names go to the log under --out, not to the console."""
+
+    def test_redaction_and_log(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-log-")
+        try:
+            c = guard.Console()
+            c.hidden = ["secret", "other"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                c.say("before the log: secret")
+            c.path = os.path.join(tmp, "guard.log")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                c.say('{"task": "secret", "x": "secrets other.python"}')
+            self.assertEqual(out.getvalue().strip(), '{"task": "hidden-1", "x": "secrets hidden-2.python"}')
+            with open(c.path) as f:
+                log = f.read()
+            self.assertIn("before the log: secret", log)
+            self.assertIn('"task": "secret"', log)
+        finally:
+            shutil.rmtree(tmp)
+
+
+class OutputPlace(unittest.TestCase):
+    """Review N6a and N6b: the output stays out of every public work tree, and nothing leaves
+    the console unredacted."""
+
+    def test_no_output_in_a_public_work_tree(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-out-")
+        try:
+            for name, url in (("pub", "git@github.com:onuri-lang/onuri.git"),
+                              ("pub2", "https://github.com/onuri-lang/onuri"),
+                              ("priv", "git@github.com:onuri-lang/harness.git")):
+                d = os.path.join(tmp, name)
+                subprocess.run(["git", "init", "-q", d], check=True)
+                subprocess.run(["git", "-C", d, "remote", "add", "origin", url], check=True)
+            self.assertIn("public repository", guard.public_work_tree(os.path.join(tmp, "pub", "results", "x")))
+            self.assertIn("public repository", guard.public_work_tree(os.path.join(tmp, "pub2")))
+            self.assertIsNone(guard.public_work_tree(os.path.join(tmp, "priv", "results")))
+            # A public remote by another name, and a clone whose root commit is the public one's.
+            up = os.path.join(tmp, "up")
+            subprocess.run(["git", "init", "-q", up], check=True)
+            subprocess.run(["git", "-C", up, "remote", "add", "origin", "git@github.com:someone/fork.git"], check=True)
+            subprocess.run(["git", "-C", up, "remote", "add", "upstream", "https://github.com/onuri-lang/onuri.git"],
+                           check=True)
+            self.assertIn("public repository", guard.public_work_tree(os.path.join(up, "x")))
+            fork = os.path.join(tmp, "fork")
+            subprocess.run(["git", "init", "-q", fork], check=True)
+            git(fork, "commit", "-q", "--allow-empty", "-m", "root")
+            roots = guard.root_commits(fork)
+            self.assertEqual(len(roots), 1)
+            self.assertIn("root commit", guard.public_work_tree(os.path.join(fork, "out"), public_roots=roots))
+            self.assertIsNone(guard.public_work_tree(os.path.join(fork, "out"), public_roots={"0" * 40}))
+            self.assertIsNone(guard.public_work_tree(os.path.join(tmp, "plain")))
+            self.assertIn("onuri checkout", guard.public_work_tree(os.path.join(tmp, "plain", "x"),
+                                                                    [os.path.join(tmp, "plain")]))
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_any_exception_is_redacted_on_the_console(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-exc-")
+        saved = (guard.CONSOLE.hidden, guard.CONSOLE.path, guard.CONSOLE.pending)
+        try:
+            guard.CONSOLE.hidden, guard.CONSOLE.path, guard.CONSOLE.pending = ["secret"], os.path.join(tmp, "g.log"), []
+
+            def boom():
+                raise RuntimeError("hidden:secret has no grading inputs at harness abc")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(guard.entry(boom), 1)
+            self.assertNotIn("secret", err.getvalue())
+            self.assertIn("hidden:hidden-1 has no grading inputs", err.getvalue())
+            self.assertIn("Traceback", err.getvalue())
+            with open(guard.CONSOLE.path) as f:
+                self.assertIn("hidden:secret has no grading inputs", f.read())
+
+            def refuse():
+                sys.exit("refusing secret.python")
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(guard.entry(refuse), 1)
+            self.assertNotIn("secret", err.getvalue())
+        finally:
+            guard.CONSOLE.hidden, guard.CONSOLE.path, guard.CONSOLE.pending = saved
+            shutil.rmtree(tmp)
+
+
+def check(name, lang, ok, kind="grades"):
+    return {"check": name, "lang": lang, "kind": kind, "ok": ok, "exit": 1 if ok else 2, "why": None, "stderr": ""}
+
+
+class Preflight(unittest.TestCase):
+    """#223 item 1: before any agent runs, the grader's isolation in the grading view."""
+
+    def fake(self, native_ns=True, onuri=True, fails_closed=True):
+        def run(grader, task, lang, sub, visible_only, extra=(), timeout=None):
+            self.assertTrue(visible_only)
+            masked = "/usr/bin/unshare" in extra
+            if not onuri:
+                return "", "cannot isolate Onuri runs: a child process ... did not answer", 2
+            if lang != "A" and (masked or not native_ns):
+                if masked and not fails_closed:
+                    return '{"compiled": true, "ok": false, "error": "e"}', "{}", 0
+                return "", "cannot isolate native runs: a user and PID namespace ...", 2
+            return '{"cases": "visible", "compiled": true, "ok": false, "error": "e"}', "{}", 1
+        return run
+
+    def test_a_grader_that_isolates_passes(self):
+        res = sandbox.preflight("/bin/true", "router", run=self.fake())
+        self.assertTrue(res["ok"])
+        self.assertEqual([c["kind"] for c in res["checks"]], ["grades"] * 4 + ["fails_closed"])
+
+    def test_no_namespace_in_the_grading_view_fails_native_languages_only(self):
+        res = sandbox.preflight("/bin/true", "router", run=self.fake(native_ns=False))
+        self.assertFalse(res["ok"])
+        self.assertIs(res["onuri_ok"], True)
+        self.assertIs(res["native_ok"], False)
+        res = sandbox.preflight("/bin/true", "router", ("A",), run=self.fake(native_ns=False))
+        self.assertTrue(res["ok"])
+        self.assertIsNone(res["native_ok"])
+
+    def test_a_grader_that_does_not_fail_closed_fails(self):
+        res = sandbox.preflight("/bin/true", "router", run=self.fake(fails_closed=False))
+        self.assertIs(res["native_ok"], True)
+        self.assertIs(res["fails_closed"], False)
+        self.assertFalse(res["ok"])
+
+    def test_no_onuri_isolation_fails_every_language(self):
+        res = sandbox.preflight("/bin/true", "router", run=self.fake(onuri=False))
+        self.assertIs(res["onuri_ok"], False)
+        self.assertIs(res["native_ok"], False)
+
+    def test_the_guard_refuses_to_start(self):
+        real = sandbox.preflight
+        try:
+            for langs, kw, refused in ((["python"], {"native_ns": False}, True),
+                                       (["onuri"], {"native_ns": False}, False),
+                                       (["onuri", "ts"], {"fails_closed": False}, True),
+                                       (["onuri"], {"onuri": False}, True),
+                                       (["onuri", "rust", "python", "ts"], {}, False)):
+                fake = self.fake(**kw)
+                guard.sbx.preflight = lambda g, t, ls, fake=fake: real(g, t, ls, run=fake)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    if refused:
+                        with self.assertRaises(SystemExit, msg=(langs, kw)):
+                            guard.run_preflights({("/bin/true", "router"): langs})
+                    else:
+                        guard.run_preflights({("/bin/true", "router"): langs})
+        finally:
+            guard.sbx.preflight = real
+
+    @unittest.skipUnless(os.environ.get("ONURI_PILOT") and shutil.which("bwrap"),
+                         "set ONURI_PILOT to a built `pilot` binary (needs bwrap)")
+    def test_the_real_grader_in_the_grading_view(self):
+        res = sandbox.preflight(os.environ["ONURI_PILOT"], "router")
+        if os.environ.get("ONURI_BENCH_HOST"):
+            # On the benchmark host the nested namespace must work (#223 item 1).
+            self.assertTrue(res["ok"], json.dumps(res, indent=1))
+        # Hiding `unshare` in every grade: native languages fail, Onuri does not.
+        def masked(grader, task, lang, sub, visible_only, extra=(), timeout=None):
+            extra = tuple(extra) if extra else ("--ro-bind", "/dev/null", "/usr/bin/unshare")
+            return sandbox.run_grader_as(grader, task, lang, sub, visible_only, extra=extra, timeout=timeout)
+        res2 = sandbox.preflight(os.environ["ONURI_PILOT"], "router", run=masked)
+        self.assertIs(res2["native_ok"], False)
+        self.assertIs(res2["onuri_ok"], res["onuri_ok"])
+        self.assertIs(res2["fails_closed"], True)
 
 
 if __name__ == "__main__":

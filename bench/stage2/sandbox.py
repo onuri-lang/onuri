@@ -14,8 +14,9 @@ protected path is unreachable directly and through `/proc/*/root`; no mount expo
 protected path or a directory above one; a TCP listener on the host's loopback and an abstract
 Unix socket of the host cannot be reached; a direct connection out fails; in agent mode the
 egress proxy refuses a host that is not on its allowlist. `selftest` shows the check fails on
-views that leak, and that the sandbox cannot make the runner write or read a host file through
-a symbolic link. The attempt keeps the check's output (`check.json`).
+views that leak, that the sandbox cannot make the runner write or read a host file through
+a symbolic link, and runs the grader's `preflight`. The attempt keeps the check's output
+(`check.json`).
 
 Two sandboxes take part in an attempt:
 
@@ -57,6 +58,9 @@ Commands:
   sandbox.py agent  ATTEMPT --model M [--max-turns N] [--token-file F]
                                                run one Claude Code agent in the agent view
   sandbox.py final  ATTEMPT                    grade first try and final state on all cases
+  sandbox.py preflight --grader BIN --task T [--lang L]...
+                                               the grader's isolation works in the grading
+                                               view, and it fails closed (exit 1 if not)
 
 Layout of ATTEMPT (`work/` is the agent's `/work`; the rest only this script writes):
 
@@ -71,12 +75,17 @@ Layout of ATTEMPT (`work/` is the agent's `/work`; the rest only this script wri
                    be longer; see `Proxy`
   check.json       the isolation check
   rounds/<n>/      the snapshot graded in round n, with its stdout and stderr
-  agent.json       Claude Code's JSON result (tokens, cost, turns), in `agent` mode
+  agent.json       Claude Code's JSON result (tokens, cost, turns), in `agent` mode, with
+                   `host_stream`: what the runner recorded of its stream-json events
+  agent.stream.jsonl  every stdout line of Claude Code, appended as it arrived (token redacted)
+  agent.stderr     its stderr (token redacted)
   proxy.log        every connection the proxy allowed or refused
   final.json       first-try and final grades on all cases, rounds used, rounds to pass;
                    `harness_failure` names a grade the harness could not finish (the
                    grader killed at GRADER_TIMEOUT, or its own deadline: `grade_timed_out`),
-                   whose `*_ok` is then null: never a failure of the language
+                   whose `*_ok` is then null: never a failure of the language;
+                   `final_failure_kind` (and `first_try_failure_kind`) says what kind of
+                   failure a failed grade is (`FAILURE_KINDS`)
 
 Environment:
   ONURI_NODE    Node.js directory (default ~/.nvm/versions/node/v24.11.1)
@@ -89,6 +98,7 @@ Environment:
 """
 
 import argparse
+import errno
 import ipaddress
 import json
 import os
@@ -145,7 +155,8 @@ def rust_dir():
 
 
 def claude_bin():
-    exe = shutil.which("claude")
+    # ONURI_CLAUDE: another Claude Code binary (tests use a script that stands in for it).
+    exe = os.environ.get("ONURI_CLAUDE") or shutil.which("claude")
     return os.path.realpath(exe) if exe else None
 
 
@@ -706,10 +717,16 @@ def copy_tree(src, dst, budget=None, depth=0):
 
 def run_grader(attempt, sub, visible_only):
     m = meta(attempt)
-    cmd = grading_view(m["grader"], sub) + ["/opt/grader/grader", "grade", m["task"], m["lang"], "/sub"]
+    return run_grader_as(m["grader"], m["task"], m["lang"], sub, visible_only)
+
+
+def run_grader_as(grader, task, lang, sub, visible_only, extra=(), timeout=GRADER_TIMEOUT):
+    """Run `grader grade TASK LANG /sub` in the grading view; `extra` are more bwrap arguments
+    (only `preflight` uses them). (stdout, stderr, exit status)."""
+    cmd = grading_view(grader, sub) + list(extra) + ["/opt/grader/grader", "grade", task, lang, "/sub"]
     if visible_only:
         cmd.append("--visible-only")
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=GRADER_TIMEOUT, env=host_env())
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=host_env())
     return p.stdout.strip(), p.stderr.strip(), p.returncode
 
 
@@ -724,6 +741,39 @@ def harness_failure(grade):
     if grade.get("harness_error") is True:
         return f"the grader met a fault of its own: {grade.get('error')}"
     return None
+
+
+# What kind of failure a failed grade is (ADR-0053: timeouts and memory-limit failures are
+# recorded by language). Only the first failing case's error is in the grader's lines.
+FAILURE_KINDS = ("timed_out", "memory_limit", "wrong_output", "compile_error", "crashed", "other")
+_CASE = re.compile(r"case \d+: ")
+_MEMORY = ("memory limit", "MemoryError", "heap out of memory", "memory allocation of", "Allocation failed")
+
+
+def failure_kind(grade, detail=None):
+    """The kind of a failed grade (`FAILURE_KINDS`), from its stdout line `grade` and its
+    stderr line `detail` (both parsed), or None if it passed or is no grade (a harness failure).
+    The stderr line names the first failing case's error; for a hidden case the stdout line
+    says only "runtime error" or "wrong result"."""
+    if not isinstance(grade, dict) or grade.get("ok") is not False or harness_failure(grade):
+        return None
+    if grade.get("grade_mismatch") or str(grade.get("error") or "").startswith("not graded"):
+        return "other"
+    if grade.get("compiled") is False:
+        return "compile_error"
+    d = detail.get("detail") if isinstance(detail, dict) else None
+    text = d if isinstance(d, str) and d else str(grade.get("error") or "")
+    if (text.startswith("timed out") or text.startswith("not run: an earlier case timed out")
+            or '"msg": "timed out' in text):
+        return "timed_out"
+    if text.startswith("crashed (for example"):
+        # A native child or an Onuri case child that died: the stack or its address-space limit.
+        return "crashed"
+    if any(m in text for m in _MEMORY):
+        return "memory_limit"
+    if _CASE.match(text) or text.endswith("(wrong result)"):
+        return "wrong_output"
+    return "crashed"
 
 
 def classify(out, err, code):
@@ -752,10 +802,41 @@ def classify(out, err, code):
     return {"ok": None, "harness_failure": why}, why
 
 
+def unreadable(sub, lang):
+    """Why the grader cannot read the program `sub` (a snapshot `copy_tree` made: regular files
+    and directories only) in `lang`, as `pilot::load_submission` refuses it, or None."""
+    ext = "." + EXT.get(lang, "")
+    found = False
+    for d, _, files in os.walk(sub):
+        for name in files:
+            # As Rust's `Path::extension()`: a file named exactly `.py` has none.
+            if os.path.splitext(name)[1] != ext:
+                continue
+            found = True
+            # An OSError here is the host's (the runner made the copy): the caller's to report.
+            with open(os.path.join(d, name), "rb") as f:
+                data = f.read()
+            try:
+                data.decode("utf-8")
+            except UnicodeDecodeError:
+                return f"{os.path.relpath(os.path.join(d, name), sub)} is not UTF-8"
+    return None if found else f"no `{ext}` files in solution/"
+
+
 def graded(attempt, sub):
     """Grade `sub` on every case: the parsed stdout and stderr lines. A grader that is killed
     at GRADER_TIMEOUT or cannot run gives `{"harness_failure": ...}` instead of raising, so
-    `final` always writes final.json."""
+    `final` always writes final.json. A program the grader cannot read (no source file of its
+    language, or one that is not UTF-8: `pilot grade` exits with 2 on it, as on a fault of the
+    harness) is the program's failure, never a harness failure: it is not graded."""
+    try:
+        why = unreadable(sub, meta(attempt)["lang"])
+    except OSError as e:
+        why = f"the copy of the program cannot be read: {type(e).__name__}: {e}"[:500]
+        return {"ok": None, "harness_failure": why}, {"harness_failure": why}
+    if why:
+        g = {"compiled": False, "ok": False, "error": f"not graded: {why}"}
+        return g, {"detail": g["error"]}
     try:
         out, err, code = run_grader(attempt, sub, False)
     except subprocess.TimeoutExpired:
@@ -782,10 +863,21 @@ def grade_round(attempt, lock=threading.Lock()):
         try:
             copy_tree(open_work(attempt, "solution"), os.path.join(snap, "sub"))
         except Exception as e:  # noqa: BLE001 - anything the sandbox causes, RecursionError too
+            # No round is used and none is recorded, whoever caused it (`agents_doing`): it is
+            # neither a harness round nor a grade.
             shutil.rmtree(snap, ignore_errors=True)
-            return json.dumps({"error": f"not graded (no round used): {type(e).__name__}: {e}"[:500]})
+            who = "" if agents_doing(e) else " (a fault of the host)"
+            return json.dumps({"error": f"not graded (no round used){who}: {type(e).__name__}: {e}"[:500]})
+        # A program the grader cannot read is graded as `final` grades it (the program's
+        # failure, `graded`), so such a round is not one the harness could not grade.
         try:
-            out, err, code = run_grader(attempt, os.path.join(snap, "sub"), True)
+            why = unreadable(os.path.join(snap, "sub"), m["lang"])
+            if why:
+                out = json.dumps({"cases": "visible", "compiled": False, "ok": False, "passed": 0,
+                                  "total": 0, "error": f"not graded: {why}"})
+                err, code = "", 1
+            else:
+                out, err, code = run_grader(attempt, os.path.join(snap, "sub"), True)
         except Exception as e:  # noqa: BLE001 - a grader timeout uses the round
             out, err, code = json.dumps({"error": f"the grader failed: {type(e).__name__}"}), str(e), None
         # The exit status is kept, so `final` can tell a round the harness could not grade.
@@ -925,37 +1017,104 @@ def agent(args):
             "--setenv", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1",
             "--setenv", "ENABLE_CLAUDEAI_MCP_SERVERS", "false",
             "/usr/bin/python3", "-I", "-c", LAUNCHER,
-            "-p", "--model", args.model, "--output-format", "json",
+            "-p", "--model", args.model, "--output-format", "stream-json", "--verbose",
             "--tools", tools, "--allowedTools", tools, "--permission-mode", "bypassPermissions",
             "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands",
             "--max-turns", str(args.max_turns), "--append-system-prompt", note,
         ]
         start = time.time()
-
-        def run():
-            try:
-                return subprocess.run(cmd, input=task, capture_output=True, text=True,
-                                      pass_fds=(rfd,), env=host_env())
-            finally:
-                os.close(rfd)
-
-        p = with_server(attempt, run)
+        p = with_server(attempt, lambda: run_streamed(attempt, cmd, task, rfd, tok))
     finally:
         proxy.close()
-    try:
-        res = json.loads(p.stdout)
-    except ValueError:
-        res = {"raw_stdout": p.stdout[-4000:]}
+    stream = p["stream"]
+    res = dict(stream["result"]) if stream["result"] else {"raw_stdout": p["tail"][-4000:]}
     res["wall_s"] = round(time.time() - start, 1)
-    res["exit"] = p.returncode
-    res["stderr_tail"] = p.stderr[-4000:]
+    res["exit"] = p["code"]
+    res["stderr_tail"] = p["stderr"][-4000:]
     res["model_flag"] = args.model
+    # What the runner saw on Claude Code's stdout as it arrived (`agent.stream.jsonl`), outside
+    # the agent's view: a later kill cannot remove it (review round 3, R3-B1).
+    res["host_stream"] = {k: v for k, v in stream.items() if k != "result"}
     # The agent can read its token, so it may have printed it anywhere in its result.
     res = json.loads(json.dumps(res).replace(json.dumps(tok)[1:-1], "<token>"))
     with open(os.path.join(attempt, "agent.json"), "w") as f:
         json.dump(res, f, indent=1)
     print(json.dumps({k: res.get(k) for k in ("exit", "wall_s", "num_turns", "total_cost_usd", "usage", "result")}, indent=1))
-    return 0 if p.returncode == 0 else 1
+    return 0 if p["code"] == 0 else 1
+
+
+STREAM_FILE = "agent.stream.jsonl"
+
+
+def stream_event(state, line):
+    """Fold one line of Claude Code's stream-json output into `state` (`new_stream_state`):
+    events, whether the model acted (an assistant `tool_use` or a `tool_result`: no command of
+    the agent runs before its `tool_use` event is written), the API error statuses of
+    `api_retry` events, and the last `result` event. A line the agent writes into the same
+    stdout can add events, never remove one the runner already recorded."""
+    try:
+        ev = json.loads(line)
+    except ValueError:
+        state["unparsed_lines"] += 1
+        return
+    if not isinstance(ev, dict):
+        state["unparsed_lines"] += 1
+        return
+    state["events"] += 1
+    t = ev.get("type")
+    content = (ev.get("message") or {}).get("content") if isinstance(ev.get("message"), dict) else None
+    blocks = content if isinstance(content, list) else []
+    kinds = {b.get("type") for b in blocks if isinstance(b, dict)}
+    if (t == "assistant" and "tool_use" in kinds) or (t == "user" and "tool_result" in kinds):
+        if not state["acted"]:
+            state["acted"] = True
+            state["first_action_event"] = state["events"]
+    if t == "system" and ev.get("subtype") == "api_retry" and ev.get("error_status") is not None:
+        state["api_retry_statuses"].append(ev.get("error_status"))
+    if t == "result":
+        state["result"] = ev
+        state["results"] += 1
+
+
+def new_stream_state():
+    return {"events": 0, "unparsed_lines": 0, "acted": False, "first_action_event": None,
+            "api_retry_statuses": [], "results": 0, "result": None}
+
+
+def run_streamed(attempt, cmd, task, rfd, tok):
+    """Run the agent's bwrap command `cmd` with `task` on stdin and append every stdout line, as
+    it arrives and with the token redacted, to `<attempt>/agent.stream.jsonl` (host side: not in
+    the agent's view). Returns {"code", "stream", "stderr", "tail"}."""
+    state = new_stream_state()
+    secret = json.dumps(tok)[1:-1]
+    err_path = os.path.join(attempt, "agent.stderr")
+    tail = ""
+    with open(err_path, "w") as err, open(os.path.join(attempt, STREAM_FILE), "a") as out:
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
+                                    text=True, pass_fds=(rfd,), env=host_env())
+        finally:
+            os.close(rfd)
+
+        def feed():
+            try:
+                proc.stdin.write(task)
+                proc.stdin.close()
+            except OSError:
+                pass
+        threading.Thread(target=feed, daemon=True).start()
+        for line in proc.stdout:
+            line = line.replace(tok, "<token>").replace(secret, "<token>")
+            out.write(line if line.endswith("\n") else line + "\n")
+            out.flush()
+            tail = (tail + line)[-8000:]
+            stream_event(state, line)
+        code = proc.wait()
+    with open(err_path) as f:
+        stderr = f.read().replace(tok, "<token>").replace(secret, "<token>")
+    with open(err_path, "w") as f:
+        f.write(stderr)
+    return {"code": code, "stream": state, "stderr": stderr[-8000:], "tail": tail}
 
 
 def parse_grade(out):
@@ -963,6 +1122,22 @@ def parse_grade(out):
         return json.loads(out.splitlines()[0]) if out else {}
     except (ValueError, IndexError):
         return {"raw": out}
+
+
+# What a program left in `solution/` can cause when it is copied: a link (ELOOP), a path that
+# is gone or not a directory (ENOENT, ENOTDIR, EISDIR), a file or directory it made unreadable
+# (EACCES, EPERM: mode 000), a name too long (ENAMETOOLONG), a file that is not regular, past
+# the limits or nested too deep (ValueError, RecursionError, ENXIO, EOVERFLOW). Anything else
+# (no space, too many open files) is the host's.
+AGENT_ERRNOS = (errno.ELOOP, errno.ENOENT, errno.ENOTDIR, errno.ENXIO, errno.EISDIR,
+                errno.EACCES, errno.EPERM, errno.ENAMETOOLONG, errno.EOVERFLOW)
+
+
+def agents_doing(e):
+    """Whether copying `solution/` failed because of what the agent left there (`AGENT_ERRNOS`)."""
+    if isinstance(e, (ValueError, RecursionError)):
+        return True
+    return isinstance(e, OSError) and e.errno in AGENT_ERRNOS
 
 
 def final(args):
@@ -978,9 +1153,14 @@ def final_attempt(attempt):
     shutil.rmtree(fdir, ignore_errors=True)
     try:
         copy_tree(open_work(attempt, "solution"), os.path.join(fdir, "sub"))
-    except Exception as e:  # noqa: BLE001 - anything the sandbox left behind fails the attempt
+    except Exception as e:  # noqa: BLE001 - sorted below
         shutil.rmtree(fdir, ignore_errors=True)
-        res = {"final": {"ok": False, "error": f"not graded: {type(e).__name__}: {e}"[:500]}}
+        if agents_doing(e):
+            res = {"final": {"ok": False, "error": f"not graded: {type(e).__name__}: {e}"[:500]}}
+        else:
+            # A fault of the host (no space, too many open files): the harness's.
+            why = f"the program could not be copied: {type(e).__name__}: {e}"[:500]
+            res = {"final": {"ok": None, "harness_failure": why}, "final_detail": {"harness_failure": why}}
     else:
         res = dict(zip(("final", "final_detail"), graded(attempt, os.path.join(fdir, "sub"))))
     # First try: the program as the agent first submitted it to the grader, or the final one if
@@ -989,6 +1169,8 @@ def final_attempt(attempt):
         res["first_try"], res["first_try_detail"] = graded(attempt, os.path.join(rdir, str(rounds[0]), "sub"))
     else:
         res["first_try"] = res["final"]
+        if "final_detail" in res:
+            res["first_try_detail"] = res["final_detail"]
     res["rounds_used"] = len(rounds)
     res["rounds_to_pass"] = 6
     # Rounds the harness could not grade (the grader killed, failed or past its deadline): the
@@ -1022,12 +1204,95 @@ def final_attempt(attempt):
         res[f"{key}_ok"] = None if why else res[key].get("ok") is True
         if why:
             failures.append(f"{key}: {why}")
+        res[f"{key}_failure_kind"] = failure_kind(res[key], res.get(f"{key}_detail"))
     res["harness_failure"] = "; ".join(failures) or None
     with open(os.path.join(attempt, "final.json"), "w") as f:
         json.dump(res, f, indent=1)
     print(json.dumps({k: res[k] for k in ("final_ok", "first_try_ok", "rounds_used", "rounds_to_pass",
                                            "harness_failure")}))
     return 0
+
+
+# ---------------------------------------------------------------- the grader's preflight
+
+# A trivial program per grader language: it fails its cases (or its compile), which is a grade.
+PREFLIGHT_PROGRAMS = {
+    "A": ("main.onu", ""),
+    "rust": ("main.rs", "fn main() {}\n"),
+    "python": ("main.py", "pass\n"),
+    "ts": ("main.ts", "\n"),
+}
+NATIVE_LANGS = ("rust", "python", "ts")
+# Seconds one preflight grade may take (visible cases of a trivial program take a few).
+PREFLIGHT_TIMEOUT = 600
+
+
+def preflight(grader, task, langs=("A", "rust", "python", "ts"), run=None):
+    """Before any agent runs (#223 item 1): grade a trivial program in each of `langs` with
+    `grader` on `task`'s visible cases, in the grading view exactly as `final` grades. Each must
+    be a grade (`classify`), not a harness failure: the grader's own checks ran inside the
+    view, `pilot::isolate_onuri_runs_checked` (a child process under the case limits) for every
+    language and, for Rust, Python and TypeScript, `isolate_native_runs_checked` (a user and PID
+    namespace made by `unshare` nested in bwrap's). Where they fail, `grade` exits with 2 and
+    every attempt in that language would be a harness failure, found only after the agent's
+    tokens were spent. One more grade with `unshare` hidden in the view must be refused (exit 2,
+    "cannot isolate native runs"): the grader fails closed instead of grading a native program
+    that could reach it (ADR-0042 decisions 12 and 13; a grader built before them grades).
+    `run` replaces `run_grader_as` (tests). Returns a dict; its `ok` is the verdict."""
+    run = run or run_grader_as
+    grader = os.path.realpath(grader)
+    checks = []
+
+    def one(name, lang, sub, extra=()):
+        try:
+            out, err, code = run(grader, task, lang, sub, True, extra=extra, timeout=PREFLIGHT_TIMEOUT)
+        except Exception as e:  # noqa: BLE001 - a grader that cannot run fails the preflight
+            out, err, code = "", f"{type(e).__name__}: {e}", None
+        return name, out, err, code
+
+    with tempfile.TemporaryDirectory(prefix="onuri-preflight-") as d:
+        for lang in langs:
+            if lang not in PREFLIGHT_PROGRAMS:
+                die(f"preflight: language must be one of {', '.join(PREFLIGHT_PROGRAMS)}")
+            sub = os.path.join(d, lang)
+            os.makedirs(sub)
+            name, text = PREFLIGHT_PROGRAMS[lang]
+            with open(os.path.join(sub, name), "w") as f:
+                f.write(text)
+            name, out, err, code = one(f"{lang}: a grade in the grading view", lang, sub)
+            _, why = classify(out, err, code)
+            checks.append({"check": name, "lang": lang, "kind": "grades", "ok": why is None,
+                           "exit": code, "why": why, "stderr": err[-500:]})
+        native = [lang for lang in langs if lang in NATIVE_LANGS]
+        if native:
+            lang = native[0]
+            name, out, err, code = one(
+                f"{lang}: refused without a PID namespace (`unshare` hidden): fails closed", lang,
+                os.path.join(d, lang), extra=("--ro-bind", "/dev/null", "/usr/bin/unshare"))
+            good = code == 2 and not out and "cannot isolate native runs" in err
+            checks.append({"check": name, "lang": lang, "kind": "fails_closed", "ok": good,
+                           "exit": code, "why": None if good else f"exit {code}, stdout {out[:200]!r}",
+                           "stderr": err[-500:]})
+    return preflight_summary(grader, task, checks)
+
+
+def preflight_summary(grader, task, checks):
+    """The preflight's verdict from its `checks` (see `preflight`)."""
+    def all_ok(pred):
+        sel = [c for c in checks if pred(c)]
+        return all(c["ok"] for c in sel) if sel else None
+    return {
+        "grader": grader,
+        "task": task,
+        "ok": all(c["ok"] for c in checks),
+        # Every language's grade passes `isolate_onuri_runs_checked` first: a failure of the
+        # Onuri check fails every language.
+        "onuri_ok": all_ok(lambda c: c["kind"] == "grades" and c["lang"] == "A"),
+        "native_ok": all_ok(lambda c: c["kind"] == "grades" and c["lang"] in NATIVE_LANGS),
+        "fails_closed": all_ok(lambda c: c["kind"] == "fails_closed"),
+        "checked_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "checks": checks,
+    }
 
 
 # Planted by `selftest` inside the sandbox: links that point at a host file, in every place the
@@ -1123,6 +1388,11 @@ def selftest(attempt):
     for f in os.listdir(replies_dir(attempt)):
         os.unlink(os.path.join(replies_dir(attempt), f))
     check(attempt, quiet=True)  # leave the real result in check.json
+    # The grader's own isolation, nested in the grading view (#223 item 1).
+    m = meta(attempt)
+    pre = preflight(m["grader"], m["task"])
+    for c in pre["checks"]:
+        results.append((f"preflight: {c['check']}" + ("" if c["ok"] else f" ({c['why']})"), c["ok"]))
     for name, good in results:
         print(f"{'ok  ' if good else 'FAIL'} {name}")
     return 0 if all(g for _, g in results) else 1
@@ -1155,7 +1425,15 @@ def main():
     g.add_argument("--token-file", help="a file holding the `claude setup-token` token")
     f = sub.add_parser("final")
     f.add_argument("attempt")
+    pf = sub.add_parser("preflight")
+    pf.add_argument("--grader", required=True)
+    pf.add_argument("--task", required=True)
+    pf.add_argument("--lang", action="append", help="A, rust, python or ts (default: all four)")
     a = ap.parse_args()
+    if a.cmd == "preflight":
+        res = preflight(a.grader, a.task, a.lang or ("A", "rust", "python", "ts"))
+        print(json.dumps(res, indent=1))
+        return 0 if res["ok"] else 1
     if a.cmd == "check":
         if not a.agent:
             return 0 if check(a.attempt) else 1
