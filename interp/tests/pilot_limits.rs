@@ -12,11 +12,10 @@ use onuri_interp::bench::{
 };
 use onuri_interp::front::Candidate;
 use onuri_interp::pilot::{
-    Failure, GRADE_NET, Grade, Lang, NATIVE_AS_BYTES, NATIVE_COMPILE_WALL, NATIVE_DATA_BYTES,
-    NATIVE_FSIZE_BYTES, ONURI_COMPILE_CPU_SECS, ONURI_COMPILE_TIMEOUT, TS_AS_BYTES, TS_DATA_BYTES,
-    grade_files, isolate_onuri_runs, onuri_pool, onuri_steps_per_case, run_timeout, set_grade_net,
-    set_native_compile_limits, set_native_fsize, set_onuri_compile_cpu, set_onuri_compile_timeout,
-    set_onuri_pool,
+    Failure, GRADE_NET, Grade, Lang, NATIVE_COMPILE_WALL, NATIVE_DATA_BYTES, NATIVE_FSIZE_BYTES,
+    ONURI_COMPILE_CPU_SECS, ONURI_COMPILE_TIMEOUT, TS_DATA_BYTES, grade_files, isolate_onuri_runs,
+    onuri_pool, onuri_steps_per_case, run_timeout, set_grade_net, set_native_compile_limits,
+    set_native_fsize, set_onuri_compile_cpu, set_onuri_compile_timeout, set_onuri_pool,
 };
 
 const PILOT: &str = env!("CARGO_BIN_EXE_pilot");
@@ -476,11 +475,12 @@ fn native_cases_run_under_their_limits() {
     let name = pool_task("limits-set", 7);
     for lang in natives() {
         let g = grade_files(name, lang, &echo(lang, &report_limits(lang)), true);
-        let (data, addr) = match lang {
-            Lang::Ts => (TS_DATA_BYTES, TS_AS_BYTES),
-            _ => (NATIVE_DATA_BYTES, NATIVE_AS_BYTES),
+        // No `RLIMIT_AS` in any language (ADR-0054 amendment 1).
+        let data = match lang {
+            Lang::Ts => TS_DATA_BYTES,
+            _ => NATIVE_DATA_BYTES,
         };
-        let want = format!("limits 7 {data} {addr} {NATIVE_FSIZE_BYTES} 1000");
+        let want = format!("limits 7 {data} unlimited {NATIVE_FSIZE_BYTES} 1000");
         assert!(detail(&g).contains(&want), "{lang:?}: {}", detail(&g));
         if lang == Lang::Ts {
             assert!(
@@ -490,11 +490,99 @@ fn native_cases_run_under_their_limits() {
             );
         }
     }
-    assert_eq!(
-        (TS_DATA_BYTES, TS_AS_BYTES, NATIVE_AS_BYTES),
-        (3 << 30, 8 << 30, 4 << 30)
-    );
+    assert_eq!((TS_DATA_BYTES, NATIVE_DATA_BYTES), (3 << 30, 2 << 30));
     assert_eq!(NATIVE_FSIZE_BYTES, 256 << 20);
+}
+
+/// ADR-0054 amendment 1: a TypeScript reference passes under the grader's exact TypeScript
+/// limits (`RLIMIT_DATA` 3 GiB, the 2 GiB heap, no `RLIMIT_AS`, a stated CPU limit), and so
+/// does the amendment judge's program that starts workers on its own `.ts` file (each worker
+/// strips the file's types again, which reserves about 10 GiB of address space).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_ts_reference_passes_under_the_exact_ts_limits() {
+    if !have("node") {
+        return;
+    }
+    let _s = serial();
+    let name = pool_task("limits-ts", 5);
+    let g = grade_files(name, Lang::Ts, &echo(Lang::Ts, ""), true);
+    assert!(g.ok(), "{g:?}");
+    let g = grade_files(
+        "ring",
+        Lang::Ts,
+        &[("main.ts".into(), reference("ring", Lang::Ts))],
+        true,
+    );
+    assert!(g.ok(), "{g:?}");
+    // Four workers on the program's own file; the main thread echoes once all have answered.
+    let workers = r#"import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
+if (isMainThread) {
+  const k: number = 4;
+  let done = 0;
+  for (let i = 0; i < k; i++) {
+    const w = new Worker(new URL(import.meta.url), { workerData: i });
+    w.on("message", () => {
+      if (++done === k) {
+        for (let j = 0; j < host.input_len(); j++) host.output(host.input(j));
+      }
+    });
+    w.on("error", (e: unknown) => { throw e; });
+  }
+} else {
+  const x: number = workerData;
+  parentPort!.postMessage(x);
+}
+"#;
+    let g = grade_files(name, Lang::Ts, &[("main.ts".into(), workers.into())], true);
+    assert!(g.ok(), "{g:?}");
+}
+
+/// Core files are off for every case, soft and hard: a case cannot raise the limit and crash
+/// into the host's core handler (security review of #232, note 4).
+#[cfg(target_os = "linux")]
+#[test]
+fn cases_cannot_dump_core() {
+    if !have("python3") {
+        return;
+    }
+    let _s = serial();
+    let name = pool_task("limits-core", 60);
+    let src = echo(
+        Lang::Python,
+        "import resource\nl = [x.split()[-3:-1] for x in open('/proc/self/limits') if x.startswith('Max core file size')][0]\ntry:\n    resource.setrlimit(resource.RLIMIT_CORE, (1 << 20, 1 << 20))\n    raised = 'raised'\nexcept ValueError:\n    raised = 'refused'\nraise RuntimeError('core %s %s %s' % (l[0], l[1], raised))",
+    );
+    let g = grade_files(name, Lang::Python, &src, true);
+    assert!(detail(&g).contains("core 0 0 refused"), "{}", detail(&g));
+}
+
+/// The security review of #232, objection 1: a native case that runs the grader itself (an
+/// oracle that would pass without solving) gets no grade. Here this holds because the case's
+/// `RLIMIT_CPU` (60 s) is below the CPU limit the nested grader's probe asks for (2,705 s), so
+/// the probe fails closed; the structural fix (a case view without the grader) is
+/// `sandbox.py`'s (PR #230). A task without stated limits gives its case no `RLIMIT_CPU`, so
+/// this test does not cover it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_native_case_cannot_run_the_grader() {
+    if !have("python3") {
+        return;
+    }
+    let _s = serial();
+    let name = pool_task("limits-oracle", 60);
+    let onu = format!(
+        "{}/../pilot/reference/bitrev.a.onu",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let src = echo(
+        Lang::Python,
+        &format!(
+            "import subprocess\nr = subprocess.run([{PILOT:?}, 'grade', 'bitrev', 'A', {onu:?}], capture_output=True, text=True)\nraise RuntimeError('nested %d %s' % (r.returncode, 'cannot isolate' in r.stderr))"
+        ),
+    );
+    let g = grade_files(name, Lang::Python, &src, true);
+    assert!(!g.ok());
+    assert!(detail(&g).contains("nested 2 True"), "{}", detail(&g));
 }
 
 /// `RLIMIT_CPU`: a program that computes past its stated CPU limit (1 s) is killed and fails
@@ -558,24 +646,51 @@ fn the_data_limit_ends_a_native_program() {
     }
 }
 
-/// `RLIMIT_AS`, the second net, against the first judge's reproducer: a shared anonymous
-/// mapping, which `RLIMIT_DATA` does not count, is refused past 4 GiB of address space.
+/// No `RLIMIT_AS` (ADR-0054 amendment 1): Rust and Python programs with 64 allocating threads,
+/// then a 512 MiB allocation, pass under the grader's exact limits (glibc reserves an arena and
+/// a stack per thread, which a 4 GiB `RLIMIT_AS` refused).
 #[test]
-fn the_address_space_limit_refuses_a_shared_mapping() {
+fn threaded_programs_pass_under_the_exact_limits() {
+    let _s = serial();
+    let name = pool_task("limits-threads", 60);
+    for lang in natives() {
+        // The threads hold their memory together (a barrier), as the amendment judge's did:
+        // under a 4 GiB `RLIMIT_AS` both fail (measured: Python cannot start them all, Rust
+        // aborts on an allocation).
+        let threads = match lang {
+            Lang::Python => {
+                "import threading\nkeep = []\nbar = threading.Barrier(65)\ndef work(i):\n    b = bytearray(16 << 20)\n    for j in range(0, len(b), 4096): b[j] = i % 256\n    keep.append(b)\n    bar.wait(timeout=20)\nts = [threading.Thread(target=work, args=(i,)) for i in range(64)]\nfor t in ts: t.start()\nbar.wait(timeout=20)\nfor t in ts: t.join()\nassert len(keep) == 64\nbig = bytearray(512 << 20)\nfor j in range(0, len(big), 4096): big[j] = 1"
+            }
+            Lang::Rust => {
+                "    let bar = std::sync::Arc::new(std::sync::Barrier::new(64));\n    let hs: Vec<_> = (0..64u64)\n        .map(|i| {\n            let bar = bar.clone();\n            std::thread::spawn(move || {\n                let v: Vec<Vec<u64>> = (0..256).map(|k| vec![i + k; 1024]).collect();\n                bar.wait();\n                let w: Vec<Vec<u64>> = (0..256).map(|k| vec![i + k; 1024]).collect();\n                v.iter().chain(w.iter()).map(|x| x[7]).sum::<u64>()\n            })\n        })\n        .collect();\n    let s: u64 = hs.into_iter().map(|h| h.join().unwrap()).sum();\n    let big = vec![1u8; 512 << 20];\n    if s == 0 || big[big.len() - 1] != 1 {\n        return;\n    }"
+            }
+            _ => continue,
+        };
+        let g = grade_files(name, lang, &echo(lang, threads), true);
+        assert!(g.ok(), "{lang:?}: {g:?}");
+    }
+}
+
+/// A shared mapping, which `RLIMIT_DATA` does not count (the first judge's reproducer), is not
+/// refused by the grader any more (ADR-0054 amendment 1): its word is flagged for review, and
+/// what it holds is bounded by the per-grade cgroup. The test that fills one past the cgroup's
+/// cap (`memory_limit`) is `sandbox.py`'s (decision 4 item 3, PR #230): the grader's tests run
+/// without the cgroup, so here the mapping is made and not filled.
+#[test]
+fn a_shared_mapping_is_flagged() {
     if !have("python3") {
         return;
     }
     let _s = serial();
-    let name = pool_task("limits-as", 60);
-    let src = echo(Lang::Python, "import mmap\nm = mmap.mmap(-1, 5 << 30)");
-    let g = grade_files(name, Lang::Python, &src, true);
-    assert_eq!(g.failure, Some(Failure::MemoryLimit), "{g:?}");
-    assert!(
-        detail(&g).contains("Cannot allocate memory"),
-        "{}",
-        detail(&g)
+    let name = pool_task("limits-mmap", 60);
+    let src = echo(
+        Lang::Python,
+        "import mmap
+m = mmap.mmap(-1, 5 << 30)",
     );
-    // Flagged as well: `mmap` is reached through `import`, which is not; `open(` is not used.
+    let g = grade_files(name, Lang::Python, &src, true);
+    assert!(g.ok(), "{g:?}");
+    assert_eq!(g.flags, ["mmap"], "{g:?}");
 }
 
 /// `RLIMIT_FSIZE`: a program that writes a file past the limit (lowered to 1 MiB) fails, in
@@ -626,6 +741,7 @@ fn the_flagged_words_are_recorded_and_never_fail() {
                 "os.",
                 "subprocess",
                 "ctypes",
+                "mmap",
             ],
             "#",
         ),
@@ -636,7 +752,15 @@ fn the_flagged_words_are_recorded_and_never_fail() {
         ),
         (
             Lang::Rust,
-            &["process", "Command", "std::fs", "File::"],
+            &[
+                "process",
+                "Command",
+                "std::fs",
+                "File::",
+                "mmap",
+                "MAP_SHARED",
+                "memmap",
+            ],
             "//",
         ),
     ];
@@ -698,7 +822,8 @@ fn pilot_grade(pre: &str, task: &str, lang: &str, name: &str, src: &str) -> (i32
 }
 
 /// The judges' reproducers that the grader answers, through `pilot grade`: the first judge's
-/// shared `mmap` (refused by `RLIMIT_AS`), and the second judge's forked children (each child
+/// shared `mmap` (flagged; mapped but not filled here, since its cap is the cgroup's, PR #230),
+/// and the second judge's forked children (each child
 /// under the same per-process limits, and the spelling flagged; what the tree holds together
 /// is the per-grade cgroup's, decision 4 item 3). Where `pilot grade` cannot isolate native
 /// runs (no user namespaces), it refuses them, as before.
@@ -708,12 +833,13 @@ fn the_judges_reproducers_fail_through_pilot_grade() {
     if !have("python3") {
         return;
     }
-    let mmap = "import mmap\nm = mmap.mmap(-1, 5 << 30)\nfor i in range(0, 5 << 30, 4096): m[i] = 1\nprint('filled')\n";
+    // Mapped, not filled: filling it is the cgroup's test (PR #230).
+    let mmap = "import mmap\nm = mmap.mmap(-1, 5 << 30)\nprint('mapped')\n";
     let fork = "from os import fork, wait, _exit\nkids = 0\nfor _ in range(4):\n    if fork() == 0:\n        b = bytearray(150 << 20)\n        for i in range(0, len(b), 4096): b[i] = 1\n        print(\"child filled 150 MiB\", flush=True); _exit(0)\n    kids += 1\nfor _ in range(kids): wait()\n";
     // The same tree, each child past `RLIMIT_DATA`: every child fails its allocation.
     let fork_big = "from os import fork, waitpid, _exit\npids = []\nfor _ in range(4):\n    pid = fork()\n    if pid == 0:\n        try:\n            bytearray(3 << 30)\n            _exit(0)\n        except MemoryError:\n            _exit(7)\n    pids.append(pid)\ncodes = [waitpid(p, 0)[1] >> 8 for p in pids]\nraise RuntimeError('children %s' % codes)\n";
     for (name, src, kind) in [
-        ("mmap.py", mmap, "memory_limit"),
+        ("mmap.py", mmap, "wrong_output"),
         ("fork.py", fork, "wrong_output"),
         ("forkbig.py", fork_big, "crashed"),
     ] {
@@ -728,6 +854,9 @@ fn the_judges_reproducers_fail_through_pilot_grade() {
             err.contains(&format!("\"failure\": \"{kind}\"")),
             "{name}: {err}"
         );
+        if name == "mmap.py" {
+            assert!(err.contains("\"flags\": [\"mmap\"]"), "{err}");
+        }
         if name.starts_with("fork") {
             assert!(
                 err.contains("\"flags\": [\"fork\", \"from os\"]"),
@@ -745,7 +874,7 @@ fn the_judges_reproducers_fail_through_pilot_grade() {
     let (_, _, err) = pilot_grade("", "kvlog", "python", "report.py", &report);
     assert!(
         err.contains(&format!(
-            "limits 4 {NATIVE_DATA_BYTES} {NATIVE_AS_BYTES} {NATIVE_FSIZE_BYTES} 1000"
+            "limits 4 {NATIVE_DATA_BYTES} unlimited {NATIVE_FSIZE_BYTES} 1000"
         )),
         "{err}"
     );
@@ -757,7 +886,7 @@ fn the_judges_reproducers_fail_through_pilot_grade() {
 }
 
 /// The fail-closed probe (ADR-0042 decision 13) runs under the largest limits a case child
-/// gets: CPU 2,705 s (the grade's net plus 5 s), 8 GiB of address space, 4 GiB of data. A
+/// gets: CPU 2,705 s (the grade's net plus 5 s), no address-space limit, 4 GiB of data. A
 /// harder limit around the grader fails the probe, and `pilot grade` grades nothing (exit 2).
 #[cfg(target_os = "linux")]
 #[test]
@@ -770,11 +899,8 @@ fn the_probe_runs_under_the_largest_limits() {
     for (pre, want) in [
         ("ulimit -t 2704 &&", 2),
         ("ulimit -t 2705 &&", 0),
-        (
-            &format!("ulimit -v {} &&", (TS_AS_BYTES >> 10) - 1) as &str,
-            2,
-        ),
-        (&format!("ulimit -v {} &&", TS_AS_BYTES >> 10), 0),
+        // A TypeScript case has no address-space limit, so any limit around the grader fails.
+        (&format!("ulimit -v {} &&", 32u64 << 20) as &str, 2),
         (&format!("ulimit -d {} &&", (4u64 << 20) - 1), 2),
         (
             &format!("ulimit -f {} &&", (NATIVE_FSIZE_BYTES >> 9) - 1),

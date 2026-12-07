@@ -284,10 +284,12 @@ The grader then applies:
   left, and the case that spends it is `timed out` and ends the grade. Each case's child reports
   its steps, and the researchers' line lists them (`"steps": [...]`).
 - **Rust, Python, TypeScript, every case:** `RLIMIT_DATA` 2 GiB (TypeScript 3 GiB, with
-  `--max-old-space-size=2048` and `--disable-wasm-trap-handler`, without which Node.js cannot
-  strip a `.ts` file's types under the address-space limit), `RLIMIT_AS` 4 GiB (TypeScript
-  8 GiB), `RLIMIT_FSIZE` 256 MiB and `oom_score_adj` 1000; with stated limits also
-  `RLIMIT_CPU` = the stated seconds and a wall-clock net of `2 L + 30 s`.
+  `--max-old-space-size=2048`), no `RLIMIT_AS` (ADR-0054 amendment 1: it counts reservations,
+  which failed `.ts` type stripping and threaded Rust and Python; shared mappings are the
+  per-grade cgroup's, and their words are flagged), `RLIMIT_FSIZE` 256 MiB, no core files (soft
+  and hard) and `oom_score_adj` 1000 (a preference the program can undo); with stated limits
+  also `RLIMIT_CPU` = the stated seconds and a wall-clock net of `2 L + 30 s`. The flagged words
+  are a review aid only: they are easy to avoid, and no safety claim rests on them.
 - **Compiles:** Onuri's compile child 30 s of CPU and a 120 s wall-clock net; `rustc`, Python's
   compile check and `node --check` 120 s of CPU, `RLIMIT_DATA` 4 GiB and a 240 s net. A cut is
   a compile failure.
@@ -298,5 +300,5 @@ The grader then applies:
   `"wall_net": true` when a net cut the grade, and `"flags"` (the flagged words used; a flag
   never fails a grade). Each key appears only when it has something to say.
 - **The probe** (ADR-0042 decision 13) runs under the largest limits a child gets (CPU 2,705 s,
-  8 GiB of address space, 4 GiB of data, 256 MiB files), so a harder limit around the grader
+  no address-space limit, 4 GiB of data, 256 MiB files), so a harder limit around the grader
   fails `pilot grade` with exit 2 instead of failing a case.

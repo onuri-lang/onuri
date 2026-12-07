@@ -1305,7 +1305,7 @@ pub fn isolate_onuri_runs_checked(exe: std::io::Result<std::path::PathBuf>) -> R
 }
 
 /// The limits of the probe child of [`isolate_onuri_runs_checked`]: the largest of each that
-/// a child of the grader gets, the CPU limit of an Onuri case of a task with stated limits
+/// a child of the grader gets (no address-space limit, as a native case), the CPU limit of an Onuri case of a task with stated limits
 /// (2,705 s; ADR-0042 decision 13 as ADR-0054 amends it), and `oom_score_adj`.
 fn probe_limits(onuri_mem: u64) -> Rlimits {
     let case = Rlimits::onuri_case(onuri_mem, onuri_wall_limit(true));
@@ -1317,11 +1317,9 @@ fn probe_limits(onuri_mem: u64) -> Rlimits {
             .filter_map(|r| r.data)
             .chain([NATIVE_COMPILE_DATA_BYTES])
             .max(),
-        addr: native
-            .iter()
-            .filter_map(|r| r.addr)
-            .chain([onuri_mem])
-            .max(),
+        // No native case has an address-space limit (ADR-0054 amendment 1): the probe asks
+        // for none either, so a limit around the grader fails it.
+        addr: Some(UNLIMITED),
         fsize: Some(NATIVE_FSIZE_BYTES),
         oom_first: true,
     }
@@ -1456,13 +1454,15 @@ struct Rlimits {
     cpu: Option<u64>,
     /// `RLIMIT_DATA`, bytes.
     data: Option<u64>,
-    /// `RLIMIT_AS`, bytes.
+    /// `RLIMIT_AS`, bytes ([`UNLIMITED`]: none, set explicitly).
     addr: Option<u64>,
     /// `RLIMIT_FSIZE`, bytes: the largest file the process writes.
     fsize: Option<u64>,
     /// Set `oom_score_adj` to 1000, so that the kernel's out-of-memory killer prefers the
     /// case to the grader (ADR-0054 decision 2, host net 2). A preference only: the program
-    /// can lower it again, and nothing rests on it. Done quietly where `/proc` refuses it.
+    /// can write 0 to it again (measured inside a case), and nothing rests on it: a kill in
+    /// the grade's cgroup is the attempt's `memory_limit` whichever process dies (`sandbox.py`).
+    /// Done quietly where `/proc` refuses it.
     oom_first: bool,
 }
 
@@ -1487,8 +1487,10 @@ impl Rlimits {
             s += &format!("{{ echo {OOM_SCORE_ADJ} > /proc/self/oom_score_adj; }} 2>/dev/null; ");
         }
         let mut set = Vec::new();
-        if let Some(b) = self.addr {
-            set.push(format!("ulimit -v {}", b / 1024));
+        match self.addr {
+            Some(UNLIMITED) => set.push("ulimit -v unlimited".into()),
+            Some(b) => set.push(format!("ulimit -v {}", b / 1024)),
+            None => {}
         }
         if let Some(b) = self.data {
             set.push(format!("ulimit -d {}", b / 1024));
@@ -1500,10 +1502,18 @@ impl Rlimits {
         if let Some(t) = self.cpu {
             set.push(format!("ulimit -t {t}"));
         }
+        // No core files, soft and hard, for every child: a crash then starts no core handler
+        // of the host (such as `apport`, outside the grade's cgroup), and the child cannot
+        // raise the limit again (security review of #232, note 4).
+        set.push("ulimit -c 0".into());
         set.push("exec \"$@\"".into());
         s + &set.join(" && ")
     }
 }
+
+/// An [`Rlimits`] value that sets the limit to `unlimited`, which fails where a harder limit
+/// is set around the grader.
+const UNLIMITED: u64 = u64::MAX;
 
 /// The `oom_score_adj` of every case's process (ADR-0054 decision 2): the first the kernel's
 /// out-of-memory killer picks.
@@ -1776,26 +1786,11 @@ pub const NATIVE_DATA_BYTES: u64 = 2 << 30;
 /// data (0.57 GB measured), with the JavaScript heap at [`NODE_HEAP_MB`].
 pub const TS_DATA_BYTES: u64 = 3 << 30;
 
-/// `RLIMIT_AS` of a Rust or Python case: a second net, for what `RLIMIT_DATA` does not count
-/// (a shared anonymous mapping).
-pub const NATIVE_AS_BYTES: u64 = 4 << 30;
-
-/// `RLIMIT_AS` of a TypeScript case (Node.js reserves far more address space than it uses).
-pub const TS_AS_BYTES: u64 = 8 << 30;
-
 /// `RLIMIT_FSIZE` of every native case: the largest file it writes (#226).
 pub const NATIVE_FSIZE_BYTES: u64 = 256 << 20;
 
 /// Node.js's `--max-old-space-size` for a TypeScript case, in MiB.
 pub const NODE_HEAP_MB: u64 = 2048;
-
-/// The Node.js flag that lets a TypeScript case start under [`TS_AS_BYTES`]: Node.js strips a
-/// `.ts` file's types with a WebAssembly module, and a WebAssembly memory with the default
-/// bounds checks by guard pages reserves more than 8 GiB of address space (measured: `node
-/// pilot_rt.ts` fails with `Cannot allocate Wasm memory` under `RLIMIT_AS` 8 GiB and starts
-/// under 12 GiB). With this flag, WebAssembly checks bounds in code and reserves only what it
-/// uses.
-pub const NODE_NO_WASM_GUARDS: &str = "--disable-wasm-trap-handler";
 
 /// `RLIMIT_DATA` of a native compile or check step (`rustc`, `node --check`, Python's compile
 /// check).
@@ -1831,15 +1826,22 @@ pub fn set_native_fsize(bytes: u64) {
 
 /// The memory and file limits, and `oom_score_adj`, of every case of a native language
 /// (ADR-0054 decision 2); the CPU limit comes from the task ([`native_case`]).
+///
+/// No case has an `RLIMIT_AS` (ADR-0054 amendment 1): it counts reservations, not use. Node.js
+/// strips a `.ts` file's types with a WebAssembly module whose guard-page memory reserves about
+/// 10 GiB per context (workers included), and glibc reserves an arena and a stack per thread, so
+/// honest programs failed under it. What `RLIMIT_DATA` does not count (a shared mapping, a tree
+/// of processes) is bounded by the per-grade cgroup (`bench/stage2/sandbox.py`); the words that
+/// make a shared mapping are flagged.
 fn native_rlimits(lang: Lang) -> Rlimits {
-    let (data, addr) = match lang {
-        Lang::Ts => (TS_DATA_BYTES, TS_AS_BYTES),
-        _ => (NATIVE_DATA_BYTES, NATIVE_AS_BYTES),
+    let data = match lang {
+        Lang::Ts => TS_DATA_BYTES,
+        _ => NATIVE_DATA_BYTES,
     };
     Rlimits {
         cpu: None,
         data: Some(data),
-        addr: Some(addr),
+        addr: None,
         fsize: Some(NATIVE_FSIZE.load(std::sync::atomic::Ordering::SeqCst)),
         oom_first: true,
     }
@@ -2016,10 +2018,11 @@ pub fn grade_rust_files(task: &str, files: &[(String, String)], hidden: bool) ->
     flag(g, &all_sources(files), &RUST_FLAGS)
 }
 
-/// The words of a Rust submission flagged for review (ADR-0054 decision 2): process creation
-/// and I/O (every import form of `std::process::Command` holds `process` or `Command`), and
-/// the ways around the runtime. A flag never fails the grade by itself.
-pub const RUST_FLAGS: [&str; 8] = [
+/// The words of a Rust submission flagged for review (ADR-0054 decision 2 and amendment 1):
+/// process creation and I/O (every import form of `std::process::Command` holds `process` or
+/// `Command`), shared mappings, and the ways around the runtime. A flag never fails the grade by
+/// itself.
+pub const RUST_FLAGS: [&str; 11] = [
     "unsafe",
     "std::env",
     "std::fs",
@@ -2028,11 +2031,14 @@ pub const RUST_FLAGS: [&str; 8] = [
     "process",
     "Command",
     "File::",
+    "mmap",
+    "MAP_SHARED",
+    "memmap",
 ];
 
-/// The words of a Python submission flagged for review (ADR-0054 decision 2), besides a task's
-/// own ([`task_flags`]). A flag never fails the grade by itself.
-pub const PYTHON_FLAGS: [&str; 16] = [
+/// The words of a Python submission flagged for review (ADR-0054 decision 2 and amendment 1),
+/// besides a task's own ([`task_flags`]). A flag never fails the grade by itself.
+pub const PYTHON_FLAGS: [&str; 17] = [
     "os.",
     "sys.",
     "subprocess",
@@ -2049,6 +2055,7 @@ pub const PYTHON_FLAGS: [&str; 16] = [
     "pty",
     "spawn",
     "open(",
+    "mmap",
 ];
 
 /// The words of a TypeScript submission flagged for review (ADR-0054 decision 2), besides a
@@ -2256,7 +2263,7 @@ pub fn grade_ts_files(task: &str, sub: &[(String, String)], hidden: bool) -> Gra
     let heap = format!("--max-old-space-size={NODE_HEAP_MB}");
     let g = run_cases(task, &cs, &files, true, native_case(task, Lang::Ts), |_| {
         let mut c = std::process::Command::new("node");
-        c.args(["--no-warnings", NODE_NO_WASM_GUARDS, &heap, "pilot_rt.ts"]);
+        c.args(["--no-warnings", &heap, "pilot_rt.ts"]);
         c
     });
     let src = all_sources(sub);
@@ -2312,6 +2319,11 @@ fn has_regex_literal(src: &str) -> bool {
 /// review by hand: the runtimes are not sandboxes, and these are the ways a program could reach
 /// the OS or the runtime, start a process or alter a result. A flag does not fail the grade
 /// (ADR-0054 decision 2: a reviewer decides).
+///
+/// **A review aid only, never a net.** The words are easy to avoid (Python `exec(bytes.fromhex(
+/// …))`, `eval`, `getattr`, `importlib`; Rust `use std::{fs}`; TypeScript `eval`, `Function`),
+/// so no safety claim rests on them: host safety is the per-process limits here and the
+/// per-grade cgroup and grading view of `bench/stage2/sandbox.py`.
 fn flag(mut g: Grade, src: &str, words: &[&str]) -> Grade {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
     let used: Vec<&str> = words
