@@ -271,8 +271,9 @@ report with a failing case. Their format:
 | `sched` (**authored**) | A scheduler simulation on one CPU: 8 tasks with priorities, a ready line with places, sleep and wake-up ticks, time slices of 4 ticks, 4 mutexes with transitive priority inheritance, 4 counting semaphores, deadlock detection; 12 commands, 13 status codes, one log word per scheduling event. | Inheritance is transitive (A waits on B waits on C) and is undone in steps when locks are released in another order; among equal priorities a preempted task goes to the front, a yielding one (or one whose slice ended) to the back; a new running task starts a fresh slice; wake-up order on unlock (priority, then arrival); a deadlock cycle is reported on the request that closes it, and longer cycles than two count. |
 
 Library shortcuts and recursion: the `regex` text forbids regular-expression libraries, which
-the grader cannot judge, so it flags their use for review by hand (Python `import re`,
-`from re`, `re.`; TypeScript `RegExp`, `.match(`, `.exec(` and regex literals, a heuristic).
+the grader cannot judge, so it records their use (Python `import re`, `from re`, `re.`;
+TypeScript `RegExp`, `.match(`, `.exec(` and regex literals, a heuristic). A recorded use is not
+a failure; whether such passes could decide a verdict is computed (ADR-0054 amendment 4).
 A backtracking matcher recurses deeply: Python needs `sys.setrecursionlimit` for the deepest
 cases. That is a documented Python cost, like stage-1 `calc`; `sys.setrecursionlimit(` alone
 is not flagged as `sys.` (in every task).

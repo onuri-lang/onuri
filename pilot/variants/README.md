@@ -275,6 +275,30 @@ language.
 **Onuri passes with a case over 1,000 times the reference's steps** (the third 4c computation,
 ADR-0054 decision 3): none. The largest is `linker/worse2` at 381×.
 
+## Flagged words (ADR-0054 amendment 4)
+
+Every variant was checked against amendment 4's single word list. The check covers the whole
+program: the reference with the variant's files over it. It matches the way the grader's `flag`
+does: a word that starts with an identifier character must not continue an identifier, and
+Python's `sys.setrecursionlimit(` is not counted as `sys.`. The list is:
+- Rust: `unsafe`, `std::env`, `std::fs`, `std::process`, `extern`, `process::Command`, `libc::`,
+  `mmap`, `MAP_SHARED`, `memmap`;
+- Python: `os.`, `sys.`, `subprocess`, `ctypes`, `gc.`, `__import__`, `builtins`, `os.fork`,
+  `os.system`, `os.exec`, `os.spawn`, `from os import`, `posix`, `multiprocessing`,
+  `ProcessPoolExecutor`, `import pty`, `from pty`, `mmap`;
+- TypeScript: `process.`, `fs`, `child_process`, `require(`, `import(`, `globalThis`,
+  `prototype`, `node:cluster`, `"cluster"`, `'cluster'`;
+- plus each task's forbidden libraries: `regex` in Python (`import re`, `from re`, `re.`) and in
+  TypeScript (`RegExp`, `.match(`, `.exec(`).
+
+**Hits: 3 of 63 native variant programs**, all the same word, and all inherited from the
+reference:
+- `regex/worse1`, `regex/rebuild` and `regex/worse2` in TypeScript: `.match(`.
+- The TypeScript `regex` reference has the same hit, and its regex-literal heuristic note too.
+- None of the variants' own files adds a word.
+
+A hit is recorded, not failed (amendment 4), so no verdict above changes.
+
 ## Findings for the grader
 
 - **Stack (ADR-0054 amendment 2).** Every case runs with a soft and hard `RLIMIT_STACK` of

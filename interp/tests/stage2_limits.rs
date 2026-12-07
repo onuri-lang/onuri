@@ -44,7 +44,8 @@ fn limits_paragraph(rust: u64, python: u64, ts: u64) -> String {
          time, and a grade cut there fails: operations that are slow per step (front inserts \
          into large vectors, large allocations) can reach it before the steps run out. A \
          program reads only its input and writes only its output; it starts no other process. \
-         Threads are allowed. A program that breaks this rule fails after review."
+         Threads are allowed. A program that breaks this rule is recorded; the sandbox, not a \
+         review, enforces it."
     )
 }
 

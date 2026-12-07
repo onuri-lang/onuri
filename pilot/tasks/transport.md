@@ -20,8 +20,8 @@ slots, wakes a slot when a message is posted to it, polls with
 `f::poll(slot, Waker { slot: …, gen: … })`, and cancels the tasks left at the end with
 `f::cancel`. An `async fn` and its `start`/`poll`/`cancel` must be in one file, and `await`
 cannot be inside a `match` arm or a `for` body. In other languages, use the language's own
-async or an explicit state machine per connection. This is reviewed by hand; the grader
-checks only the outputs and the trace.
+async or an explicit state machine per connection. The grader checks only the outputs and the
+trace.
 
 **Limits per grade:** Onuri 1,600,000,000 interpreter steps for all the cases of a grade
 together; Rust 5 s, Python 20 s and TypeScript 100 s of CPU time (user and system) per case. A
@@ -36,7 +36,7 @@ not. Onuri allows 65,536 nested calls. The cases of one grade share 2,700 s of w
 and a grade cut there fails: operations that are slow per step (front inserts into large
 vectors, large allocations) can reach it before the steps run out. A program reads only its
 input and writes only its output; it starts no other process. Threads are allowed. A program
-that breaks this rule fails after review.
+that breaks this rule is recorded; the sandbox, not a review, enforces it.
 
 ## Input and output
 
