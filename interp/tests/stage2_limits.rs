@@ -49,17 +49,17 @@ fn limits_paragraph(rust: u64, python: u64, ts: u64) -> String {
     )
 }
 
-/// Each active task's native per-case CPU limits (ADR-0054 decision 2, amendment 3): the smallest
-/// of 1, 2, 5, 10, 20, 50, 100, 200 and 500 s that is at least 2.5 times the largest recorded
+/// Each active task's native per-case CPU limits (ADR-0054 decision 2, amendment 6): the smallest
+/// of 1, 2, 5, 10, 20, 50, 100, 200 and 500 s that is at least 3.44 times the largest recorded
 /// `S + 1000 × (C − S)` of the task and language (`pilot/variants/README.md`): (task, Rust,
 /// Python, TypeScript).
 const NATIVE_LIMITS: [(&str, u64, u64, u64); 7] = [
-    ("minidb", 2, 50, 100),
-    ("linker", 5, 20, 200),
-    ("regex", 2, 50, 200),
+    ("minidb", 2, 50, 200),
+    ("linker", 5, 50, 500),
+    ("regex", 2, 50, 500),
     ("billing", 2, 50, 200),
-    ("router", 5, 20, 500),
-    ("transport", 5, 20, 100),
+    ("router", 5, 100, 500),
+    ("transport", 5, 50, 200),
     ("sched", 5, 50, 200),
 ];
 

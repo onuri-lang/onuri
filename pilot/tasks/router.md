@@ -11,7 +11,7 @@ request. **Keep the package** (at least 4 files), and keep every other behaviour
 it is: the hidden cases include many that the change does not touch.
 
 **Limits per grade:** Onuri 1,600,000,000 interpreter steps for all the cases of a grade
-together; Rust 5 s, Python 20 s and TypeScript 500 s of CPU time (user and system) per case. A
+together; Rust 5 s, Python 100 s and TypeScript 500 s of CPU time (user and system) per case. A
 plain operation costs 1 step and `Map::get` 104 steps. Memory: Onuri 33,554,432 interpreter
 slots; Rust, Python and TypeScript 2 GiB (TypeScript's runtime start-up is not counted). Stack:
 Rust and Python run with an 8 MiB main-thread stack that the program cannot raise (Python:

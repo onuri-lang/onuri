@@ -2,7 +2,8 @@
 """Measures the native limits of ADR-0054 decision 2 and grades the naive variants under them.
 
     measure.py limits [--runs 5] [--max-load 2] [--out limits.json]
-    measure.py grade TASK VARIANT LANG --limit SECS|none [--runs N] [--cases 3,88] [--out f.json]
+    measure.py grade TASK VARIANT LANG --limit SECS|none [--runs N] [--cases 3,88] [--max-load 2]
+                     [--out f.json]
 
 Every case runs as the grader runs it: a fresh directory with the grader's prelude, the program
 under `unshare --user --pid --fork --mount-proc --kill-child`, Rust built with the grader's own
@@ -19,12 +20,13 @@ before and after it; otherwise it is run again once the load has fallen. `L = S 
 is reported unrounded and as the texts state it (rounded up, at least 1 s).
 
 `grade`: VARIANT is `reference` or a directory under `pilot/variants/<task>/` (a variant is the
-reference with its files put over it). The program runs under RLIMIT_CPU = SECS (soft; hard one
-more), RLIMIT_DATA 2 GiB (TypeScript 3 GiB), RLIMIT_AS 4 GiB (Rust and Python; none for
-TypeScript, whose type stripping needs about 10 GiB of address space), RLIMIT_FSIZE 256 MiB,
-and a case net of min(2 SECS + 30 s, what is left of the grade's 2,700 s). A grade stops at its
+reference with its files put over it). The program runs under ADR-0054's case limits:
+RLIMIT_CPU = SECS (soft; hard one more), RLIMIT_DATA 2 GiB (TypeScript 3 GiB), RLIMIT_STACK
+8 MiB soft and hard (amendment 2), RLIMIT_FSIZE 256 MiB, no RLIMIT_AS (amendment 1), and a
+case net of min(2 SECS + 30 s, what is left of the grade's 2,700 s). A grade stops at its
 first failing case. With `--runs N`, each case (or each of `--cases`) runs N times round-robin
-and the per-case medians are reported.
+and the per-case medians are reported. With `--max-load`, a grade starts only below that 1-minute
+load and is done again if the load before or after it was not below it.
 
 The cases and their expected outputs come from `interp/tests/stage2_limits.rs`
 (`print_active_cases`; `CASES=<file>` reads them from a file of its output instead). Needs `cc`, `rustc`, `python3`, `node` (or `$NODE`) and `unshare`.
@@ -139,8 +141,7 @@ class Program:
                 resource.setrlimit(resource.RLIMIT_CPU, (math.ceil(limit), math.ceil(limit) + 1))
             data = (3 if lang == "ts" else 2) * GIB
             resource.setrlimit(resource.RLIMIT_DATA, (data, data))
-            if lang != "ts":
-                resource.setrlimit(resource.RLIMIT_AS, (4 * GIB, 4 * GIB))
+            resource.setrlimit(resource.RLIMIT_STACK, (8 << 20, 8 << 20))
             resource.setrlimit(resource.RLIMIT_FSIZE, (256 << 20, 256 << 20))
             os.setpgrp()
 
@@ -252,7 +253,22 @@ def limits_cmd(runs, max_load, out):
                                     res["tasks"][t][l]["L_s"]] for l in LANGS} for t in TASKS}}, indent=1))
 
 
-def grade_cmd(task, variant, lang, limit, runs, only, out):
+def grade_cmd(task, variant, lang, limit, runs, only, out, max_load=None):
+    """Grade once; with `max_load`, wait until the load is below it, and grade again while the
+    load before or after the grade is not below it."""
+    while True:
+        if max_load is not None:
+            wait_for_load(max_load)
+        res = grade_once(task, variant, lang, limit, runs, only)
+        if max_load is None or (res["load_start"] < max_load and res["load_end"] < max_load):
+            break
+        print(f"load {res['load_start']} -> {res['load_end']}: grading again", file=sys.stderr)
+    if out:
+        json.dump(res, open(out, "w"), indent=1)
+    print(json.dumps({k: v for k, v in res.items() if k != "per_case_us"}))
+
+
+def grade_once(task, variant, lang, limit, runs, only):
     spawn, cs = wrapper(), all_cases()[task]
     prog = Program(lang, submission(task, variant, lang))
     picked = [c for c in cs if only is None or c["k"] in only]
@@ -285,9 +301,7 @@ def grade_cmd(task, variant, lang, limit, runs, only, out):
         res.update(passed=passed, total=len(picked), failure=failure, max_case_cpu_us=max(cpu or [0]),
                    grade_wall_s=round(time.monotonic() - start, 1))
     res["load_end"] = load1()
-    if out:
-        json.dump(res, open(out, "w"), indent=1)
-    print(json.dumps({k: v for k, v in res.items() if k != "per_case_us"}))
+    return res
 
 
 def main():
@@ -301,7 +315,8 @@ def main():
             lim = opt.get("--limit", "none")
             only = [int(x) for x in opt["--cases"].split(",")] if "--cases" in opt else None
             grade_cmd(a[1], a[2], a[3], None if lim == "none" else float(lim),
-                      int(opt.get("--runs", 1)), only, opt.get("--out"))
+                      int(opt.get("--runs", 1)), only, opt.get("--out"),
+                      float(opt["--max-load"]) if "--max-load" in opt else None)
         else:
             sys.exit(__doc__)
     finally:
