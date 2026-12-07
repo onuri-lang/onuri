@@ -1703,8 +1703,11 @@ pub fn cases(c: &Config, n: u32, pairs: bool) -> Vec<Case> {
                         continue;
                     }
                     for cmd in commands(c, l, new) {
-                        // Only the first global is assigned over.
-                        if which == H && cmd[0] == ASSIGN_NEW {
+                        // Only the first global is assigned over. An `assign` driver runs that
+                        // command alone: every other one has the same function text in the
+                        // plain global driver, which runs it.
+                        let assign = cmd[0] == ASSIGN_NEW;
+                        if (which == H && assign) || (c.assign && !assign) {
                             continue;
                         }
                         let mut first = cmd.clone();
@@ -2010,7 +2013,7 @@ fn seed_probe(suite: &Suite, module: &Module, d: &Driver) -> Option<Mismatch> {
             Some(&(CTOR_TRY_OR_UNSEEDED | CTOR_WITH_CAPACITY_UNSEEDED))
         );
         let fill = case.tape.len() > 3 * FILL as usize + 2;
-        if !(fill || (unseeded && case.tape.len() > 8)) {
+        if case.tape.last() == Some(&LEAVE) || !(fill || (unseeded && case.tape.len() > 8)) {
             continue;
         }
         let run = |seed| {
@@ -2271,12 +2274,23 @@ pub fn script_targets(script: &str, n: u32) -> Option<(Vec<Config>, String)> {
 /// makes: the case that does, `Ok(None)` when every case agrees with the model. A script with
 /// `# on` lines is killed when the suite of one of the drivers it names kills it.
 pub fn kills_script(script: &str, n: u32, deep: bool) -> Result<Option<Mismatch>, String> {
+    kills_script_with(script, n, deep, true)
+}
+
+/// [`kills_script`]; with `check_base` false the drivers as generated are not validated
+/// first (a caller that has validated every driver already).
+pub fn kills_script_with(
+    script: &str,
+    n: u32,
+    deep: bool,
+    check_base: bool,
+) -> Result<Option<Mismatch>, String> {
     let (cfgs, text) =
         script_targets(script, n).ok_or("the script names no driver's function, or no driver")?;
     for cfg in cfgs {
         let d = driver(&cfg)?;
         let suite = suite(&cfg, n, deep);
-        if let Some(m) = validate(&suite, &d.module, &d) {
+        if check_base && let Some(m) = validate(&suite, &d.module, &d) {
             return Err(format!(
                 "{}: the driver disagrees with the model\n{}",
                 cfg.name(),

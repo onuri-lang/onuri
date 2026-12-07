@@ -30,9 +30,9 @@ The rule `length_loan_conflict`, RFC-0013 §5.9.1 and the changed sentence of §
 
 ### 2. Issue #174's "done when" is reworded
 
-From "the reading is recorded in an ADR; the rule runs in `front::loans` …" to: **the generated collections are validated to N elements with adversarial re-entry and drop accounting, and the mutation survivors that change behaviour are 0.** N is 3 in CI and 4 in a manual run (`--n 4`); no workflow runs the deep variant (`--n 4 --deep`, an ignored test), and it has not completed a full run (decision 3). Raising N is free, lowering it needs an ADR.
+From "the reading is recorded in an ADR; the rule runs in `front::loans` …" to: **the generated collections are validated to N elements with adversarial re-entry and drop accounting, and the mutation survivors that change behaviour are 0.** N is 3 in CI and 4 in a manual run (`--n 4`); no workflow runs the deep variant (`--n 4 --deep`, an ignored test); it completes in about 17 minutes on 8 threads (decision 3). Raising N is free, lowering it needs an ADR.
 
-**Where this stands.** Agreement: met (decision 3). Survivors: not yet shown to be 0. Every survivor that was read changes nothing a program can observe, but not every survivor was read (decision 4 has the numbers). #174 stays open for that.
+**Where this stands.** Agreement: met (decision 3). Survivors: not 0. Every survivor of the two sampled campaigns after the review of #208 is listed with its reason; 20 of each change behaviour, all at sizes the interpreter cannot allocate or on a path no driver takes, and 4 or 5 of them are covered by no test (decision 4). #174 stays open for that, for the scope shape and the independent model of ADR-0049 (below), and for an exhaustive campaign.
 
 ### 3. The validation (`fuzz-borrow/src/model.rs`, `fuzz-borrow/tests/model.rs`)
 
@@ -41,19 +41,19 @@ Test-only, no solver, no new dependency.
 - **Drivers.** One source program per configuration: a collection kind (`Vec`, `FixedVec`, `Map`, `FixedMap`, `FixedString`, `Ring`) with an element class (a scalar; a two-slot struct; a resource; `Option` of a resource; a nested collection, `Vec<Vec<u32>>` or `FixedVec<FixedVec<Conn, 2>, N>`), as two instances so that the second has another length than the first. The heap kinds also run in the tight growth mode, with an injected maximum capacity of N (`borrowck::test_only_max_cap`, for the `max_cap` paths of `grow`, `reserve` and `Map.rebuild`), and under a heap limit that lets the first buffer in and refuses the next (the failure paths of `try_push`, `try_reserve`, `try_insert`). The fixed kinds also run as globals. A driver reads commands from a tape and calls the method each names.
 - **Cases.** For every state up to N elements (and a "stale" variant in which a slot above the length once held a value): every method the kind has that a driver calls (the methods not driven are listed below), with every argument in range and one past it, on either instance. Each case of a driver with locals runs twice: once with a final dump of both collections, once leaving them to their drop glue.
 - **Not driven:** nothing a driver can call (since the follow-up of the review of #208, section "Coverage added after the review of #208" below). `Ring` has no generated function, so it has agreement cases only and no mutants.
-- **Re-entry.** In a driver with globals whose elements have destructors, at each destructor call a case makes, a scripted destructor performs every public method on the same global (arguments up to N + 1) and some on the second global; the deep variant (not run by any workflow) performs every sequence of two.
+- **Re-entry.** In a driver with globals whose elements have destructors, at each destructor call a case makes, a scripted destructor performs every public method on the same global (arguments up to N + 1) and some on the second global; the deep variant (not run by any workflow) performs sequences of two of the commands that change a collection.
 - **The model** is plain Rust: element ids in order, a capacity, a drop log. It is compared with the run on: every result, the final contents of both instances, the order of every destructor call (so each value is dropped exactly once, in the model's order), how the run ended (done, or a trap the language allows), and the heap slots live at the end (a leak). Every run is under the debug checks with the drop accounting of decision 5 and the loan tracker of RFC-0013 §11.4 (`Machine::enable_loan_tracker`, from the driver's marked IR; it costs about 5 % of the run time).
 - **Where it runs.** On the interpreter. The x64 back end is not added: the functions under test are IR, the back ends run the same IR and are compared with the interpreter by the adversarial corpus (`tests/adversarial`, five back ends) and the differential fuzzers, and a second pass would test code generation, which is not the question here.
 
-**Numbers** (release build, 8 threads, x86-64 desktop):
+**Numbers** (release build, 8 threads, x86-64 desktop shared with another agent's builds; after the follow-up of the review of #208):
 
 | Variant | Drivers | Runs | Disagreements | Time |
 |---|---|---|---|---|
-| CI (`cargo test -p onuri-fuzz-borrow --test model`, N = 3, with the mutant sample of decision 4) | 74 | 94,732 | 0 | 3 min 13 s inside the full workspace run (test profile; about 15 CPU-minutes) |
-| N = 4 (`oir-fuzz-borrow model --n 4`) | 74 | 151,099 | 0 | 1 min 46 s (10 CPU-minutes) |
-| Deep (`--n 4 --deep`; the ignored test; no workflow runs it) | 47 of 74 finished | 3,596,495 | 0 | not finished: see below |
+| CI (`cargo test -p onuri-fuzz-borrow --test model`, N = 3, with the mutant sample of decision 4 and the review scripts) | 103 | 169,642 | 0 | 4 min 32 s for the test file alone (test profile; 25 CPU-minutes; it was 3 min 13 s and about 15 CPU-minutes at #208) |
+| N = 4 (`oir-fuzz-borrow model --n 4`) | 103 | 245,877 | 0 | 2 min 56 s (22 CPU-minutes) |
+| Deep (`--n 4 --deep`; the ignored test; no workflow runs it) | 103 | 1,447,023 | 0 | 16 min 56 s (116 CPU-minutes); the longest driver, `FixedVec<FixedVec<Conn, 2>, 4>` as a global, 12 min on one thread |
 
-The deep variant has not completed a full run. It was stopped after 25 minutes on 8 threads with 43 of 74 drivers done (2,343,875 runs). The N = 4 figure quoted above is from the non-deep run (`--n 4`). The global drivers with destructors were then run one each: `FixedVec<Res>` 694,536 runs in 20 min, `FixedVec<Option<Res>>` 512,795 in 17 min, `FixedMap<Res>` 22,745 and `FixedMap<Option<Res>>` 22,544 in under 2 min each, all agreeing, with every two-command re-entry script. `FixedVec<FixedVec<Conn, 2>, 4>` as a global did not finish in 25 minutes, and 26 other drivers (mostly `Map`) were not reached. The whole variant is an hour or more of an 8-core machine; its exact size is not measured.
+The deep variant is bounded since the follow-up: the second command of a two-command case, and both commands of a two-command re-entry script, come from `followups` (the commands that change the collection, each with an argument at the front and one at the back), and two-command scripts run at the first and the last destructor call of a command. `--shard I/M` (and `MODEL_SHARD=I/M` for the ignored test) runs the drivers whose index is I modulo M. At #208 the unbounded variant did not finish (stopped after 25 minutes with 43 of 74 drivers).
 
 - **To revert:** delete the two files; #174 is open again as written.
 
@@ -69,7 +69,7 @@ A validation that passes says little unless it fails on wrong generators.
 **Numbers.**
 
 - **The holes of the reviews:** 17 of 17 killed for every N from 2 to 4. With one element the two `swap` scripts of round 1 survive (a `swap` needs two elements to show a stale one); the other fifteen are killed with one. So the smallest N that kills them all is 2. A script takes under 3 s at N = 2 and at most 26 s at N = 4 (one thread).
-- **The mutation campaign** (`mutate --model --n 4 --per 160 --seed 45000`, 20 families of drivers; a mutant is run on every driver that has the mutated function): 2,081 mutants, **1,828 killed, 253 survivors**.
+- **The mutation campaign at #208** (`mutate --model --n 4 --per 160 --seed 45000`, 20 families of drivers; a mutant is run on every driver of its family that has the mutated function): 2,081 mutants, **1,828 killed, 253 survivors**.
 
 | Kind | Mutants | Killed | Survived |
 |---|---|---|---|
@@ -91,9 +91,47 @@ A validation that passes says little unless it fails on wrong generators.
 | `flip_cmp` | 139 | 88 | 51 |
 
 - **The survivors, by function:** `Vec.grow` 130 (43 `flip_cmp`, 36 `hoist_load`, 34 `shrink_store`, 17 others), `Map.rebuild` 35, drop glue 30 (`drop.FixedVec` 19, `drop.Vec` 10, `drop.Result` 1), `Map.reserve_total` 17, `Map.insert`, `try_insert`, `remove`, `find` and `reserve` 20, `FixedMap.insert` and `remove` 12, `Vec.truncate` and `reserve` 5, `FixedVec.truncate` and `push` 4.
-- **What the survivors are.** The CI sample (N = 3, 16 a family: 230 mutants, 189 killed, 41 survivors) was read one by one; `fuzz-borrow/tests/data/model/survivors.txt` lists each with its reason. 29 are **equivalent** (a `>` made `>=` where `grow` takes the larger of two capacities; a load moved to the entry of a function that never writes that field; a store to a field the function stores again before it returns; a store moved behind a call that does not read it). 3 are **unobservable**: the length store of `Vec.truncate` moved behind the destructor call, which is the shape #71 fixed. Only a destructor that reaches the vector by name can tell, and a `Vec` of resources cannot be a global (RFC-0012 §4.7.1); the same change to `FixedVec.truncate` is killed by the re-entry cases. 5 are **dead in the drivers that have that function text** (a path after a failed allocation in the drivers with an injected `max_cap`, which run with no heap limit; the copy loop of the inner vectors of the nested family). 4 are **not read** (`Map.rebuild`: three stores of zero to a header field, one hoisted load).
+- **What the survivors were at #208.** The CI sample then (N = 3, 16 a family: 230 mutants, 189 killed, 41 survivors) was read one by one; `fuzz-borrow/tests/data/model/survivors.txt` lists each with its reason. 29 are **equivalent** (a `>` made `>=` where `grow` takes the larger of two capacities; a load moved to the entry of a function that never writes that field; a store to a field the function stores again before it returns; a store moved behind a call that does not read it). 3 are **unobservable**: the length store of `Vec.truncate` moved behind the destructor call, which is the shape #71 fixed. Only a destructor that reaches the vector by name can tell, and a `Vec` of resources cannot be a global (RFC-0012 §4.7.1); the same change to `FixedVec.truncate` is killed by the re-entry cases. 5 are **dead in the drivers that have that function text** (a path after a failed allocation in the drivers with an injected `max_cap`, which run with no heap limit; the copy loop of the inner vectors of the nested family). 4 are **not read** (`Map.rebuild`: three stores of zero to a header field, one hoisted load).
 - **One survivor that is a real loss and that no functional test can see:** `drop_store` in `Map.rebuild` (6 survivors, one site in every `Map` family) deletes the store of the map's seed, so every map hashes with seed 0. Results and contents are the same; the defence against chosen keys (ADR-0030) is gone. The model has nothing to compare it with. A test that two maps get different seeds from a host that hands out different ones would kill it.
 - **Not done:** the 253 survivors of the campaign were grouped (above), not read one by one. The groups that the CI sample does not hold (`hoist_load` in `Map.insert`, `try_insert`, `remove` and `find`; `flip_cmp` in `Map.reserve`, `reserve_total`, `Vec.reserve` and `Vec.truncate`; `wrong_field` in `Vec.grow`; the laundered shrinks in `Vec.grow`; a deleted or zeroed length store in the `push` of the inner `FixedVec<Conn, 2>` of the nested family) and the four unread ones of the sample are the open findings. A next step that would shrink the list without reading: judge a mutant by every family that has the mutated function, not only the one it was drawn from, so that a path dead in one role (the inner vectors) is run where it is live.
+
+**The campaign after the review of #208** (section 6 has the drivers it added). The bookkeeping changed:
+
+- **A mutant is judged on every driver of every family that has its function text** (the copy loop of the inner vectors of `Vec<Vec<u32>>` is the outer one of `Vec<u32>`), and a mutant drawn by two families is run once. 9 and 11 mutants of the two campaigns were killed only by another family.
+- **Ill-formed draws are counted and replaced**, so each family gets its 160 well-formed mutants where it has them; the counts are reported by kind (`ill_formed_by_kind`): 1,331 and 1,330 draws, all of the six kinds that insert a call or a check (`grow_call` 355, `shrink_call` 254, `cap_check` 254, the three laundered forms about 155 each).
+- **Survivor keys hold a hash of the function text** (`mutate::text_hash`) and name the drawing family's driver whose name sorts first; the CLI writes `survivors.txt` (keys) and `killed.txt` (each kill with the driver that made it). The CI test does not run a listed survivor again (`MODEL_RERUN_KNOWN=1` does): the key pins the text it was read on.
+
+| Kind | Mutants (seed 45000) | Killed | Survived | Mutants (seed 46000) | Killed | Survived |
+|---|---|---|---|---|---|---|
+| `cap_check` | 60 | 60 | 0 | 59 | 59 | 0 |
+| `const_bump` | 351 | 349 | 2 | 350 | 349 | 1 |
+| `detour_base` | 157 | 157 | 0 | 160 | 160 | 0 |
+| `drop_check` | 50 | 50 | 0 | 50 | 50 | 0 |
+| `drop_copy` | 194 | 194 | 0 | 192 | 192 | 0 |
+| `drop_reload` | 4 | 0 | 4 | 4 | 0 | 4 |
+| `drop_store` | 274 | 274 | 0 | 274 | 274 | 0 |
+| `flip_cmp` | 192 | 123 | 69 | 190 | 110 | 80 |
+| `grow_call` | 62 | 62 | 0 | 61 | 61 | 0 |
+| `hoist_load` | 103 | 6 | 97 | 103 | 6 | 97 |
+| `launder_not` | 158 | 158 | 0 | 159 | 159 | 0 |
+| `launder_slot` | 165 | 165 | 0 | 165 | 165 | 0 |
+| `shrink_call` | 169 | 168 | 1 | 165 | 165 | 0 |
+| `shrink_store` | 423 | 324 | 99 | 423 | 327 | 96 |
+| `store_after_call` | 28 | 21 | 7 | 28 | 21 | 7 |
+| `wrong_field` | 166 | 153 | 13 | 168 | 156 | 12 |
+| **all** | **2,556** | **2,264** | **292** | **2,551** | **2,254** | **297** |
+
+Survivors by function (seed 45000 / 46000): `Vec.grow` 149 / 150, `Map.rebuild` 37 / 31, `drop.FixedVec` 25 / 36, `Map.reserve_total` 16 / 15, `drop.Vec` 11 / 14, `FixedMap.insert` 9 / 9, `Map.find`, `Map.remove` 8 / 8 each, `Map.insert`, `Map.try_insert`, `Map.reserve`, `Vec.truncate` 4 / 4 each, `FixedMap.remove` 4 / 4, `Vec.reserve` 4 / 3, `FixedVec.truncate` 2 / 2, `FixedVec.remove` 2 / 1, `FixedVec.push` 1 / 0. The `drop_store` survivors of the seed (6 at #208) are now killed by the seed probe, the `FixedVec<Conn, 2>.push` ones of the nested family by its full third `push`.
+
+**Every survivor is listed with its reason** in `fuzz-borrow/tests/data/model/campaign_survivors.txt` (589 lines). Each shape was read on its first instance and the others matched to it by their changed lines and the definitions of their operands; three that matched no shape were read one by one. By class (45000 / 46000): **equivalent** 257 / 263; **equivalent in effect** (the change writes or copies only storage no operation reads before writing it: `grow`'s copy loop bounded by the old capacity, `FixedVec.remove`'s shift one slot further, `FixedMap.insert` copying one slot too many into the unused part of its result) 12 / 11; **unobservable** (`Vec.truncate`'s length store behind the destructor call, pinned to `global_holds_resource`) 3 / 3; **real**, 20 / 20:
+
+- 16 / 15 are the two limit comparisons of the generator at the element's real maximum (`grow`'s `need > max` and `Vec.reserve`'s `add > max - len` made `>=`), which the interpreter cannot allocate. The generator lines are pinned natively for `Vec` by `try_reserve_at_the_real_maximum_capacity_succeeds` (x64), and the same mutations of the `max_cap` texts are killed.
+- 4 / 4 are `Map.reserve`'s `add > max - len` made `>=` at a map's real maximum: not tested anywhere (the index table would be zero-filled, 4 GiB).
+- 0 / 1 is the capacity of a `Vec<Vec<u32>>` zeroed before a `try` allocation: no nested driver runs under a heap limit (the model does not count the inner vectors' buffers). The same edit on every other element type is killed (`holes208/a2_*`).
+
+**The CI sample now** (N = 3, 16 well-formed mutants a family): 304 mutants, 262 killed, 42 survivors, each listed in `survivors.txt` (40 equivalent or equivalent in effect; one `Vec.truncate` store behind the destructor call, unobservable; one `Vec.reserve` limit comparison at the real maximum, real and pinned natively); 183 ill-formed draws replaced.
+
+**So ADR-0049's "0 unkilled behaviour-changing mutants" is not met on the sampled campaign**: 20 behaviour-changing mutants per seed survive the model; of them 16 / 15 (seed 45000 / 46000) are covered by the native test and 4 / 5 by nothing. The criterion is not weakened here.
 
 ### 5. The run-time oracle gains drop accounting (issue #201)
 
@@ -139,7 +177,7 @@ ADR-0049 was written by the decision agent in parallel and confirms the same cho
 - **The pre-#71 `truncate` and the edited `swap`** are must-kill mutants of the validation, as decision 1 says (`r1_h1_*`, `r1_h2_*`), not IR tests of the check.
 - **Debug checks:** the model runs enable the debug checks and the loan tracker, as ADR-0049 asks (since the follow-up of #208).
 - **Global drop glue:** a whole global dropped in place runs with destructors that reach the other global (the `assign` drivers). One reaching the global being dropped is rejected by ADR-0040, so it has no run.
-- **Campaign shape:** the mutation campaign is a sample per family, not every method with all its mutation kinds, and ill-formed draws are skipped (in the four Map families 72 of each 160 draws).
+- **Campaign shape:** the mutation campaign is a sample per family (160 well-formed mutants), not every method with all its mutation kinds; ill-formed draws are counted and replaced (decision 4).
 - **Condition 2's claim test:** requires `borrow_conflict` and has the two `Fixed`-type forms of RFC §6.3 (section 6); the resource-element form of the global row does not lower before stage 4.
 - **Not done here:** decision 3 (no elided bounds check on a length that may have changed, with its measurement), decision 4 (the RFC amendment by its process; this ADR adds an "as implemented" note only), and the converse of `generated_writes_shared` (entry condition 3).
 

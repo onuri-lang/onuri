@@ -1086,6 +1086,8 @@ pub fn text_hash(text: &str) -> String {
 /// A mutant no case of any driver with its function text kills.
 #[derive(Debug, Clone)]
 pub struct Survivor {
+    /// The drawing family's driver with that text whose name sorts first (the key's).
+    pub named: String,
     /// The drivers that have the mutated function's text, the drawing family's first.
     pub drivers: Vec<String>,
     pub site: Site,
@@ -1096,15 +1098,10 @@ pub struct Survivor {
 }
 
 impl Survivor {
-    /// How `tests/data/model/survivors.txt` names it: the first driver, the mutation, the
+    /// How `tests/data/model/survivors.txt` names it: [`Survivor::named`], the mutation, the
     /// hash of the function text.
     pub fn key(&self) -> String {
-        format!(
-            "{} | {} | {}",
-            self.drivers.first().map_or("", String::as_str),
-            self.site.describe(),
-            self.hash
-        )
+        format!("{} | {} | {}", self.named, self.site.describe(), self.hash)
     }
 }
 
@@ -1319,7 +1316,7 @@ pub fn mutate_model_known(
                         let Some((site, t, from)) = all.get(i) else {
                             break;
                         };
-                        if i % 250 == 0 && std::env::var_os("MUTATE_PROGRESS").is_some() {
+                        if i.is_multiple_of(250) && std::env::var_os("MUTATE_PROGRESS").is_some() {
                             eprintln!("mutant {i} of {}", all.len());
                         }
                         let mut drivers = holders.get(t).cloned().unwrap_or_default();
@@ -1327,9 +1324,13 @@ pub fn mutate_model_known(
                         drivers.sort_by_key(|(fi, _)| *fi != *from);
                         let mut killer = None;
                         let mut ir = String::new();
+                        // The key names the drawing family's driver whose name sorts first
+                        // (not the cheapest suite, which moves when a suite changes).
                         let first = drivers
-                            .first()
+                            .iter()
+                            .filter(|(fi, _)| fi == from)
                             .map(|(fi, di)| families[*fi][*di].0.cfg.name())
+                            .min()
                             .unwrap_or_default();
                         let key = format!("{first} | {} | {}", site.describe(), text_hash(t));
                         let skip = known.contains(&key);
@@ -1365,6 +1366,7 @@ pub fn mutate_model_known(
                             names,
                             ir,
                             skip,
+                            first,
                         ));
                     }
                 })
@@ -1373,7 +1375,7 @@ pub fn mutate_model_known(
     });
     let mut results = results.into_inner().unwrap();
     results.sort_by_key(|r| r.0);
-    for (i, killed, drivers, ir, skipped) in results {
+    for (i, killed, drivers, ir, skipped, named) in results {
         let (site, t, _) = &all[i];
         st.mutants += 1;
         st.known += u64::from(skipped);
@@ -1391,6 +1393,7 @@ pub fn mutate_model_known(
                 st.funcs.get_mut(&func_class(&site.func)).unwrap().1 += 1;
             }
             None => st.survivors.push(Survivor {
+                named,
                 drivers,
                 site: site.clone(),
                 hash: text_hash(t),

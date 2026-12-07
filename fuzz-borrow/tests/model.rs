@@ -5,10 +5,16 @@
 //!   every state up to three elements; then a small fixed sample of the mutants
 //!   `oir-fuzz-borrow mutate --model` makes of every family of drivers. A survivor that is
 //!   not in `data/model/survivors.txt` fails the test.
-//! - `the_generated_collections_agree_with_the_model_deep` (ignored; the nightly variant):
-//!   four elements, two-command cases, two-command re-entry scripts.
+//! - `the_generated_collections_agree_with_the_model_deep` (ignored; no workflow runs it):
+//!   four elements, two-command cases, two-command re-entry scripts (`MODEL_SHARD=I/M`).
 //! - `the_model_kills_the_holes_of_the_reviews`: the mutants the two reviews of #186 found
 //!   the static rule accepting (`tests/data/holes`), each killed by a case.
+//! - `the_model_kills_the_mutants_of_the_review_of_208`: the mutants on paths no driver reached
+//!   before (`tests/data/holes208`), each killed by the drivers its script names.
+//! - `the_map_seed_moves_the_table_and_nothing_a_program_sees`: the `Map` seed, with a mutant
+//!   that drops it.
+//! - `a_global_vec_of_resources_stays_illegal_until_it_is_driven`: ties the `unobservable`
+//!   survivors of `Vec.truncate` to `global_holds_resource`.
 
 use onuri_fuzz_borrow::{model, mutate};
 
@@ -228,7 +234,8 @@ fn the_model_kills_the_mutants_of_the_review_of_208() {
     let survivors: Vec<String> = each(&files, |f| {
         let name = f.file_name().unwrap().to_string_lossy().into_owned();
         let script = std::fs::read_to_string(f).unwrap();
-        match model::kills_script(&script, 3, false) {
+        // The drivers as generated are validated by the test above.
+        match model::kills_script_with(&script, 3, false, false) {
             Ok(Some(_)) => None,
             Ok(None) => Some(format!("{name}: survives")),
             Err(e) => Some(format!("{name}: {e}")),
@@ -240,8 +247,9 @@ fn the_model_kills_the_mutants_of_the_review_of_208() {
     assert!(survivors.is_empty(), "{}", survivors.join("\n"));
 }
 
-/// The `Map` seed (ADR-0030; issue #174 item 5). Each `Map` driver's suite runs with two host
-/// seeds: the output is the model's with either (the seed changes nothing a program can
+/// The `Map` seed (ADR-0030; issue #174 item 5). The cases with the most entries of the two
+/// `Map<Res>` drivers without limits run with two host seeds (`model::validate` runs a smaller
+/// probe of the same kind on every `Map` driver): the output is the model's with either (the seed changes nothing a program can
 /// see), and the instructions run differ on some case of a seeded map (the probe sequences
 /// moved, so the seed reached the hash) and on no case of a map built by
 /// `Map::new_unseeded` or `Map::with_capacity_unseeded` (they hash with seed 0 and never read
@@ -263,6 +271,10 @@ fn the_map_seed_moves_the_table_and_nothing_a_program_sees() {
     let check = |m: &onuri_interp::ir::Module, d: &model::Driver, s: &model::Suite| {
         let (mut moved, mut unseeded_moved) = (0, 0);
         for (case, want) in &s.cases {
+            // The cases with the most entries (the fill scope, the largest states).
+            if case.tape.len() < 16 || case.tape.last() == Some(&model::LEAVE) {
+                continue;
+            }
             let run = |seed| {
                 model::observed_opts(
                     m,
