@@ -265,7 +265,7 @@ def grade_cmd(task, variant, lang, limit, runs, only, out, max_load=None):
         print(f"load {res['load_start']} -> {res['load_end']}: grading again", file=sys.stderr)
     if out:
         json.dump(res, open(out, "w"), indent=1)
-    print(json.dumps({k: v for k, v in res.items() if k != "per_case_us"}))
+    print(json.dumps({k: v for k, v in res.items() if k not in ("per_case_us", "per_case_cpu_us")}))
 
 
 def grade_once(task, variant, lang, limit, runs, only):
@@ -298,7 +298,10 @@ def grade_once(task, variant, lang, limit, runs, only):
                 failure = [c["k"], why]
                 break
             passed += 1
+        # The per-case times are kept in the record (a reference's grade run is a draw of `L`,
+        # ADR-0054 amendment 7, whose per-case records are committed).
         res.update(passed=passed, total=len(picked), failure=failure, max_case_cpu_us=max(cpu or [0]),
+                   per_case_cpu_us={c["k"]: us for c, us in zip(picked, cpu)},
                    grade_wall_s=round(time.monotonic() - start, 1))
     res["load_end"] = load1()
     return res

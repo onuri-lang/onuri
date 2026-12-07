@@ -199,6 +199,56 @@ Each cell gives the unrounded `L`, followed by that value rounded up.
 - Amendment 3 answered this with a margin of 2.5 over the largest recorded value and a coarse
   grid. Amendment 6 raised the margin to 3.44 once the reviewer's first pass was counted.
 
+## Reference grade runs as draws of `L` (ADR-0054 amendment 7)
+
+**Which runs count.** Amendment 7 counts a reference's `measure.py grade` runs as draws of `L`.
+- The counted runs are the 21 reference grades of 2026-12-07 23:34–23:50 (+09:00), made under
+  amendment 6's limits, load-gated (1.21–1.93).
+- No other public reference grade was made with `measure.py grade`. The other `measure.py
+  grade` runs graded variants. The earlier native grades used a different tool and do not count.
+
+**The records.** The run records are `records/reference-grades-2026-12-07.jsonl`, one JSON line
+per run as `measure.py grade` wrote it.
+- Those runs recorded only the largest per-case CPU time (`max_case_cpu_us`), not every case.
+  `measure.py grade` now also keeps `per_case_cpu_us`, so later runs commit per-case records.
+- The paired `S` comes from `records/limits-idle-2026-12-07.json`, the same day's
+  `measure.py limits` run: its `S`, its rounds with their loads, and the per-case medians.
+
+**The computation.** `C` is the run's largest per-case time. `S` is that day's `S`: Rust
+1.102 ms, Python 17.258 ms, TypeScript 105.358 ms. Then `L = S + 1000 × (C − S)`. Each draw
+enters the record after the four runs above, under amendment 6's held-out test.
+
+| Task, language | `C` (µs, largest case of the grade run) | Draw `L`, s | Largest earlier `L`, s | Limit in force, s | 3.44 × new largest, then the grid |
+|---|---|---|---|---|---|
+| minidb rust | 927 | -0.174 | 0.575 | 2 | 2.0 → 2 |
+| minidb python | 23,035 | 5.795 | 10.592 | 50 | 36.4 → 50 |
+| minidb ts | 158,641 | 53.389 | 38.404 | 200 | 183.7 → 200 |
+| linker rust | 928 | -0.173 | 1.045 | 5 | 3.6 → 5 |
+| linker python | 22,544 | 5.304 | 7.228 | 50 | 24.9 → 50 |
+| linker ts | 182,869 | 77.617 | 102.8 | 500 | 353.6 → 500 |
+| regex rust | 860 | -0.241 | 0.535 | 2 | 1.8 → 2 |
+| regex python | 29,597 | 12.357 | 13.49 | 50 | 46.4 → 50 |
+| regex ts | 164,066 | 58.814 | 145 | 500 | 498.8 → 500 |
+| billing rust | 878 | -0.223 | 0.54 | 2 | 1.9 → 2 |
+| billing python | 24,989 | 7.749 | 11.474 | 50 | 39.5 → 50 |
+| billing ts | 162,811 | 57.559 | 52.307 | 200 | 198.0 → 200 |
+| router rust | 903 | -0.198 | 0.826 | 5 | 2.8 → 5 |
+| router python | 23,043 | 5.803 | 25.6 | 100 | 88.1 → 100 |
+| router ts | 156,617 | 51.365 | 116 | 500 | 399.0 → 500 |
+| transport rust | 984 | -0.117 | 1.373 | 5 | 4.7 → 5 |
+| transport python | 21,890 | 4.650 | 7.645 | 50 | 26.3 → 50 |
+| transport ts | 156,205 | 50.953 | 31.808 | 200 | 175.3 → 200 |
+| sched rust | 2,132 | 1.031 | 1.191 | 5 | 4.1 → 5 |
+| sched python | 22,840 | 5.600 | 11.747 | 50 | 40.4 → 50 |
+| sched ts | 151,681 | 46.429 | 49.587 | 200 | 170.6 → 200 |
+
+**Result: no cell rises and no draw breaches its limit**, so the multiplier stays 3.44 and the
+texts are unchanged.
+- Three draws are the cell's new largest value: TypeScript minidb (53.389), billing (57.559)
+  and transport (50.953). Each still gives 200 s.
+- Billing TypeScript is the closest: 3.44 × 57.559 = 198.0, just under 200.
+- A Rust draw below 0 shows that `C` was below that day's `S`. The grid's 1 s floor covers them.
+
 ## Onuri: the references' steps and the pool
 
 Every active text gives Onuri one pool of 1,600,000,000 steps per grade. The references' step
