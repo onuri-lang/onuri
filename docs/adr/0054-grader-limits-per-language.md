@@ -694,7 +694,7 @@ The reviewer of #231 recorded a first pass in its round-1 comment, and amendment
 **The grade-net bound.** The cases of a grade share the 2,700 s wall net (decision 3). With `L` = 500 s, a program that spends its full CPU limit on more than 5 cases ends on the grade net: a tallied `wall_net` failure, regraded once on an idle machine, before it could reach a sixth case's limit. For such programs the grade net, not `L`, is the binding limit. The record's per-language `wall_net` count shows it.
 
 **What follows:**
-- **Amendment 3:** its rule and its "Accepted risk" now point here; its table and idea-round record are kept as they were decided.
+- **Amendment 3:** its rule and its "Accepted risk" now point here. Its table is not current: it shows three cells as first changed by this amendment. The table above is the one in force. Its idea-round record is kept as it was decided.
 - **PR #231:**
   - the texts, `NATIVE_LIMITS` and the README carry this table;
   - the README's measurement table gains the reviewer's first pass as a column, citing round 2 for 102.8 and 25.6;
