@@ -19,3 +19,4 @@
 {"failure": null, "grade_wall_s": 0.5, "lang": "rust", "limit_s": 5.0, "load_end": 1.38, "load_start": 1.38, "max_case_cpu_us": 2132, "passed": 47, "start": "2026-12-07T23:49:30+0900", "task": "sched", "total": 47, "variant": "reference"}
 {"failure": null, "grade_wall_s": 1.6, "lang": "python", "limit_s": 50.0, "load_end": 1.35, "load_start": 1.38, "max_case_cpu_us": 22840, "passed": 47, "start": "2026-12-07T23:49:30+0900", "task": "sched", "total": 47, "variant": "reference"}
 {"failure": null, "grade_wall_s": 5.5, "lang": "ts", "limit_s": 200.0, "load_end": 1.32, "load_start": 1.35, "max_case_cpu_us": 151681, "passed": 47, "start": "2026-12-07T23:49:32+0900", "task": "sched", "total": 47, "variant": "reference"}
+{"task": "regex", "variant": "reference", "lang": "ts", "limit_s": 500.0, "load_start": 1.86, "start": "2026-12-08T00:27:22+0900", "passed": 107, "total": 107, "failure": null, "max_case_cpu_us": 169562, "grade_wall_s": 15.1, "load_end": 1.96}

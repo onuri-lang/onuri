@@ -202,21 +202,32 @@ Each cell gives the unrounded `L`, followed by that value rounded up.
 ## Reference grade runs as draws of `L` (ADR-0054 amendment 7)
 
 **Which runs count.** Amendment 7 counts a reference's `measure.py grade` runs as draws of `L`.
-- The counted runs are the 21 reference grades of 2026-12-07 23:34–23:50 (+09:00), made under
-  amendment 6's limits, load-gated (1.21–1.93).
-- No other public reference grade was made with `measure.py grade`. The other `measure.py
-  grade` runs graded variants. The earlier native grades used a different tool and do not count.
+- 22 runs count:
+  - the 21 reference grades of 2026-12-07 23:34–23:50 (+09:00), made under amendment 6's
+    limits, load-gated (1.21–1.93);
+  - the #231 reviewer's grade of the TypeScript `regex` reference on 2026-12-08 00:27, made with
+    `measure.py grade --limit 500 --max-load 2` (load 1.86–1.96, 107/107).
+- My other `measure.py grade` runs graded variants only. The earlier native grades used a
+  different tool and do not count.
 
-**The records.** The run records are `records/reference-grades-2026-12-07.jsonl`, one JSON line
-per run as `measure.py grade` wrote it.
-- Those runs recorded only the largest per-case CPU time (`max_case_cpu_us`), not every case.
-  `measure.py grade` now also keeps `per_case_cpu_us`, so later runs commit per-case records.
+**The records.** The run records are `records/reference-grades.jsonl`: one JSON line per run,
+as `measure.py grade` wrote it (the reviewer's line as its review quotes it).
+- **These records have no per-case data.** In single-run mode, `measure.py grade` then wrote
+  only the largest per-case CPU time (`max_case_cpu_us`). Amendment 7 asks for per-case records,
+  and that cannot be met for these 22 runs after the fact.
+- `measure.py grade` now writes `per_case_cpu_us` both on its stdout line and in `--out`, so
+  later counted runs keep per-case records.
 - The paired `S` comes from `records/limits-idle-2026-12-07.json`, the same day's
   `measure.py limits` run: its `S`, its rounds with their loads, and the per-case medians.
 
-**The computation.** `C` is the run's largest per-case time. `S` is that day's `S`: Rust
-1.102 ms, Python 17.258 ms, TypeScript 105.358 ms. Then `L = S + 1000 × (C − S)`. Each draw
-enters the record after the four runs above, under amendment 6's held-out test.
+**The computation.** `C` is the run's largest per-case time. `S` is the smallest `S` of the
+same language from a public-set `measure.py limits` run on the same day.
+- For 2026-12-07 that is the idle run: Rust 1.102 ms, Python 17.258 ms, TypeScript 105.358 ms.
+- For 2026-12-08 there is no public-set run, so the rule takes the smallest such `S` ever
+  recorded. That is the same idle-run value.
+
+Then `L = S + 1000 × (C − S)`. Each draw enters the record in time order, after the four runs
+above, under amendment 6's held-out test.
 
 | Task, language | `C` (µs, largest case of the grade run) | Draw `L`, s | Largest earlier `L`, s | Limit in force, s | 3.44 × new largest, then the grid |
 |---|---|---|---|---|---|
@@ -241,6 +252,7 @@ enters the record after the four runs above, under amendment 6's held-out test.
 | sched rust | 2,132 | 1.031 | 1.191 | 5 | 4.1 → 5 |
 | sched python | 22,840 | 5.600 | 11.747 | 50 | 40.4 → 50 |
 | sched ts | 151,681 | 46.429 | 49.587 | 200 | 170.6 → 200 |
+| regex ts (2026-12-08 00:27, the reviewer's run) | 169,562 | 64.310 | 145 | 500 | 498.8 → 500 |
 
 **Result: no cell rises and no draw breaches its limit**, so the multiplier stays 3.44 and the
 texts are unchanged.
