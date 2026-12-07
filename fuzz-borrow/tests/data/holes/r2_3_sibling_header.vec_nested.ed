@@ -1,0 +1,26 @@
+fn @Vec<Vec<u32>>.truncate
+term 0
+  ret
+ins 0 1
+  %bp = field.addr %v, 0
+  %buf = load %bp
+  %c0 = const u32 0
+  %c1 = const u32 1
+  %in0 = elem.addr %buf, %c0
+  %l0p = field.addr %in0, 1
+  %l0 = load %l0p
+  %idx = sub.trap %l0, %c1
+  call @Vec<u32>.truncate(%in0, %c0)
+  %bp2 = field.addr %v, 0
+  %buf2 = load %bp2
+  %in1 = elem.addr %buf2, %c1
+  %bp3 = field.addr %v, 0
+  %buf3 = load %bp3
+  %in0b = elem.addr %buf3, %c0
+  %l1p = field.addr %in1, 1
+  %l1 = load %l1p
+  bounds.check %idx, %l1
+  %b0p = field.addr %in0b, 0
+  %b0 = load %b0p
+  %e = elem.addr %b0, %idx
+  %x = load %e

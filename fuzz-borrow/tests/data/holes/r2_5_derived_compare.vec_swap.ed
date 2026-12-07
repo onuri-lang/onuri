@@ -1,0 +1,15 @@
+fn @Vec<u32>.swap
+del 1 12
+ins 1 12
+  %v17 = elem.addr %v16, %i
+del 1 7
+ins 1 7
+  %v13 = elem.addr %v12, %i
+ins 1 0
+  %z = const u32 0
+  call @Vec<u32>.truncate(%v, %z)
+del 0 3 2
+ins 0 3
+  %one = const u32 1
+  %k = add.trap %i, %one
+  %cc = lt %k, %v2

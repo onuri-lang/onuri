@@ -1,0 +1,10 @@
+// Adversarial corpus (RFC-0013 §5.9, issue #174): control. The view's last use is before `remove`: nothing outlives the removed elements.
+extern fn output(v: u32);
+#[entry] fn main() {
+    var f: FixedVec<u32, 4> = FixedVec::new();
+    let _ = f.push(1); let _ = f.push(2);
+    let s = &f[0..2];
+    output(s[1]);
+    let _ = f.remove(0);
+    output(f.len());
+}

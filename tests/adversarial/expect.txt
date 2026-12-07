@@ -3137,6 +3137,47 @@ jni @thread 1
 jni run 1 s:ABC: I(3) locals=0 globals=1
 jni run 16 s:kept: I(4) locals=0 globals=1
 jni mk 3 s:other: String("other") locals=0 globals=1
+== length_loans/destructor_clears_global_during_truncate_ok.onu
+accept
+[]: interp [5, 4, 3, 9, 2, 1, 0] ok | x64 same | a64 same | thumb same | wasm same
+
+== length_loans/global_view_then_callee_clear.onu
+reject type rule=global_borrow_call line=7
+
+== length_loans/stale_len_after_callee_clear_traps.onu
+accept
+[]: interp [2] trap | x64 same | a64 same | thumb same | wasm same
+
+== length_loans/view_bound_calls_clear.onu
+reject type line=7 msg=the range bound changes `f`, which the view it slices borrows; bind the range bound with `let` first
+
+== length_loans/view_last_use_then_clear_ok.onu
+accept
+[]: interp [2, 0] ok | x64 same | a64 same | thumb same | wasm same
+
+== length_loans/view_last_use_then_pop_ok.onu
+accept
+[]: interp [2, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== length_loans/view_last_use_then_remove_ok.onu
+accept
+[]: interp [2, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== length_loans/view_last_use_then_truncate_ok.onu
+accept
+[]: interp [2, 1] ok | x64 same | a64 same | thumb same | wasm same
+
+== length_loans/view_then_clear_then_use.onu
+reject type line=6 msg=`f` is changed while `s` borrows it
+
+== length_loans/view_then_pop_then_use.onu
+reject type line=6 msg=`f` is changed while `s` borrows it
+
+== length_loans/view_then_remove_then_use.onu
+reject type line=6 msg=`f` is changed while `s` borrows it
+
+== length_loans/view_then_truncate_then_use.onu
+reject type line=6 msg=`f` is changed while `s` borrows it
 
 == loan_alias/att159r_chain_bad.onu
 reject type rule=global_borrow_call line=306

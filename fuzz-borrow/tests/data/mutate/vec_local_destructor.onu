@@ -1,0 +1,26 @@
+// Mutation base (RFC-0013 §5.9, review of #186): a local `Vec` of resources through every shrinking method and its drop glue, with a destructor that writes a global.
+extern fn output(v: u32);
+global var LOG: u32 = 0;
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { LOG = LOG + c.id; output(c.id); }
+#[entry] fn main() {
+    var v: Vec<Conn> = Vec::new();
+    for i in 1u32..9 { v.push(Conn { id: i }); }
+    v.swap(0, 7);
+    let a = v.pop();
+    let b = v.remove(1);
+    let c = v.swap_remove(0);
+    v.truncate(3);
+    output(v.len());
+    var w: Vec<Vec<Conn>> = Vec::new();
+    var x: Vec<Conn> = Vec::new();
+    x.push(Conn { id: 20 }); x.push(Conn { id: 21 });
+    w.push(x);
+    w.truncate(0);
+    var u: Vec<u32> = Vec::new();
+    u.push(1); u.push(2); u.push(3);
+    u.swap(0, 2);
+    let p = u.pop();
+    u.truncate(1);
+    output(u[0] + u.len() + LOG);
+}

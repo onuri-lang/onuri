@@ -358,6 +358,33 @@ pub fn test_only_tight_growth<T>(f: impl FnOnce() -> T) -> T {
 }
 
 thread_local! {
+    /// The injected capacity limit of the heap collections ([`test_only_max_cap`]); 0: none.
+    static MAX_CAP: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The capacity limit a test injected on this thread, if any.
+pub(crate) fn max_cap_override() -> Option<u32> {
+    Some(MAX_CAP.with(Cell::get)).filter(|n| *n != 0)
+}
+
+/// ADR-0045: a program compiled inside `f` has `n` as the largest capacity of a `Vec` and of
+/// a `Map`'s entries, in place of the real limit (their bytes below 2^31), so the paths of
+/// the generated functions past that limit (`grow` and `reserve` trapping or, for the `try_`
+/// methods, failing) can be reached with a handful of elements. Test use only: nothing that
+/// compiles a program to ship calls this.
+#[doc(hidden)]
+pub fn test_only_max_cap<T>(n: u32, f: impl FnOnce() -> T) -> T {
+    struct G(u32);
+    impl Drop for G {
+        fn drop(&mut self) {
+            MAX_CAP.with(|c| c.set(self.0));
+        }
+    }
+    let _g = G(MAX_CAP.with(|c| c.replace(n)));
+    f()
+}
+
+thread_local! {
     /// The values `keep_across_await` could not keep ([`test_only_collect_lost`]).
     static LOST: RefCell<Option<Vec<Lost>>> = const { RefCell::new(None) };
 }
