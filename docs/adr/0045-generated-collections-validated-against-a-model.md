@@ -40,9 +40,9 @@ Test-only, no solver, no new dependency.
 
 - **Drivers.** One source program per configuration: a collection kind (`Vec`, `FixedVec`, `Map`, `FixedMap`, `FixedString`, `Ring`) with an element class (a scalar; a two-slot struct; a resource; `Option` of a resource; a nested collection, `Vec<Vec<u32>>` or `FixedVec<FixedVec<Conn, 2>, N>`), as two instances so that the second has another length than the first. The heap kinds also run in the tight growth mode, with an injected maximum capacity of N (`borrowck::test_only_max_cap`, for the `max_cap` paths of `grow`, `reserve` and `Map.rebuild`), and under a heap limit that lets the first buffer in and refuses the next (the failure paths of `try_push`, `try_reserve`, `try_insert`). The fixed kinds also run as globals. A driver reads commands from a tape and calls the method each names.
 - **Cases.** For every state up to N elements (and a "stale" variant in which a slot above the length once held a value): every method the kind has that a driver calls (the methods not driven are listed below), with every argument in range and one past it, on either instance. Each case of a driver with locals runs twice: once with a final dump of both collections, once leaving them to their drop glue.
-- **Not driven:** `Vec::try_with_capacity`, `Vec::with_capacity`, `Map::capacity`, `Map::with_capacity`, `Map::new_unseeded`, `Map::with_capacity_unseeded` and `FixedString::capacity`. `Ring` has no generated function, so it has agreement cases only and no mutants.
+- **Not driven:** nothing a driver can call (since the follow-up of the review of #208, section "Coverage added after the review of #208" below). `Ring` has no generated function, so it has agreement cases only and no mutants.
 - **Re-entry.** In a driver with globals whose elements have destructors, at each destructor call a case makes, a scripted destructor performs every public method on the same global (arguments up to N + 1) and some on the second global; the deep variant (not run by any workflow) performs every sequence of two.
-- **The model** is plain Rust: element ids in order, a capacity, a drop log. It is compared with the run on: every result, the final contents of both instances, the order of every destructor call (so each value is dropped exactly once, in the model's order), how the run ended (done, or a trap the language allows), and the heap slots live at the end (a leak). Every run is under the debug checks with the drop accounting of decision 5.
+- **The model** is plain Rust: element ids in order, a capacity, a drop log. It is compared with the run on: every result, the final contents of both instances, the order of every destructor call (so each value is dropped exactly once, in the model's order), how the run ended (done, or a trap the language allows), and the heap slots live at the end (a leak). Every run is under the debug checks with the drop accounting of decision 5 and the loan tracker of RFC-0013 §11.4 (`Machine::enable_loan_tracker`, from the driver's marked IR; it costs about 5 % of the run time).
 - **Where it runs.** On the interpreter. The x64 back end is not added: the functions under test are IR, the back ends run the same IR and are compared with the interpreter by the adversarial corpus (`tests/adversarial`, five back ends) and the differential fuzzers, and a second pass would test code generation, which is not the question here.
 
 **Numbers** (release build, 8 threads, x86-64 desktop):
@@ -106,6 +106,28 @@ In `interp::dbg`, enabled like the rest of the debug checks (`Machine::enable_de
 
 Round 2's eighth hole, which every earlier form of the oracle called clean, is a double drop in both modes (`the_debug_checks_fault_on_the_holes_of_the_reviews`).
 
+### 6. Coverage added after the review of #208 (issue #174, comment of 2026-12-07)
+
+The review of #208 named four mutants on paths no driver reached as "real bugs on that path". **None is a bug of the generators on `main`:** each is a mutant (a changed generator) that would be a real loss there, and that the validation could not see. On `main`, `grow` and `Map.rebuild` allocate first and write the header after (`interp/src/front/colls.rs`, `vec_grow` and `map_rebuild`); the new drivers below run those paths and agree with the model. No generator changed, so no recorded number changed (expect files, step counts, sizes). Each mutant is now a must-kill edit script in `fuzz-borrow/tests/data/holes208/`, with `# on` lines naming the drivers that reach it (`the_model_kills_the_mutants_of_the_review_of_208`):
+
+| Item of #174 | Mutant | What reaches it now |
+|---|---|---|
+| 2 | `Map.rebuild` zeroes the table size before its `try` allocation (survivor 218 of the review) | heap limits that admit the grown entries and refuse the index table, plain (`12 (e + 1) + 8` slots) and tight (`9 (e + 1) + 8`); the tight one survived every earlier driver |
+| 2 | `grow` on the `max_cap` text zeroes the capacity before it allocates (survivors 81, 113) | the `max_cap` drivers again under the heap limits (`Vec<..> max 6 heap 6`, `tight max N heap ..`); it survived every earlier driver |
+| 3 | `need > maxc` made `>=` | the `max_cap` text at its boundary (killed before, now a must-kill script). At the real maximum (2^31 bytes) the interpreter cannot tell (it refuses any object past `HEAP_OBJ_SLOTS`, 2^22 slots, so both forms fail): `try_reserve_at_the_real_maximum_capacity_succeeds` in `cg-x64/tests/oracle.rs` runs `try_reserve(max)` and `max + 1` natively for 1-, 4- and 8-byte elements (an untouched `mmap`), and fails with the mutant. The `Map` form is not tested at its real maximum: its index table of 2^30 slots is zero-filled (4 GiB) |
+| 4 | the index table sized for `need` instead of `2 * need` (hand mutant m6) | the fill scope: every heap driver also runs every command at `FILL` = 8 elements (when N < 8), so a table of 8 fills and `find` of an absent key would not end; the step budget makes that a failure |
+| 5 | the seed store in `Map.rebuild` deleted; an unseeded map reading the seed | the seed probe of `model::validate`: on every `Map` driver the cases with many entries run again under two other host seeds; the output must not change, the instructions run (`Machine::instructions`, which counts inside std frames) must change for some seeded map and must not change for a map built by `Map::new_unseeded` or `Map::with_capacity_unseeded` |
+
+Also added:
+
+- **Constructors.** A heap driver's first instance is built by `make(c, n)`: `new`, `with_capacity(n)`, `Vec::try_with_capacity(n)` (with its `Err` arm), `Map::new_unseeded()`, `Map::with_capacity_unseeded(n)`, with every size argument (0, 1, 2, 4, 5, 8, 9, the limit and one past it, `u32::MAX`), then a few elements. `Map::capacity` and `FixedString::capacity` are commands, and a `Map`'s dump prints its capacity (a failed `try` that left a wrong capacity shows there).
+- **`drop.Result`'s `Err` arm.** `let _ = g.push(x)` on a `FixedVec` and `let _ = g.insert(k, x)` on a `FixedMap` (the result is dropped at the end of its block, with the value given back); the inner `FixedVec<Conn, 2>` of the nested family is filled past its capacity in `mk`, so its `push`'s full path runs too.
+- **A whole global dropped in place.** `FixedVec` and `FixedMap` globals of elements with destructors also run as an `assign` driver: `G = FixedVec::new()` drops the old value in place while each destructor runs every command on the other global (a destructor that may reach `G` itself makes the assignment an error, ADR-0040, so that form has nothing to run).
+- **The loan tracker** in every model run (above).
+- **`a_global_vec_of_resources_stays_illegal_until_it_is_driven`** fails if a global `Vec` or `Map` of resources compiles while the model has no global `Vec`/`Map` driver whose destructors re-enter: the "unobservable" survivors of `Vec.truncate` rest on `global_holds_resource`.
+- **The claim test** (`a_stale_length_in_source_is_rejected_by_the_pointer_rules_alone`) requires `borrow_conflict` from the IR check for each unsafe program, and has the two Fixed-type forms of RFC-0013 §6.3 (`fixed_for_body_clears`, `fixed_global_for_body_callee_clears`, besides `view_bound_calls_clear`). The row's `for c in &G` over `FixedVec<Conn, 8>` does not lower in any test mode before stage 4 (views of non-plain elements, RFC-0007 §11), so the global form is over `u32`; the resource form is owed with stage 4, as for `Vec` and `Map` views.
+- **Mutation bookkeeping** (decision 4): see "The campaign after the review of #208" there.
+
 ## Differences from ADR-0049
 
 ADR-0049 was written by the decision agent in parallel and confirms the same choice with amendments. This implementation differs from it in these points, which are for the decision agent to accept or to send back:
@@ -115,20 +137,22 @@ ADR-0049 was written by the decision agent in parallel and confirms the same cho
 - **"0 unkilled behaviour-changing mutants"** (decision 2): not shown yet (decision 4 above).
 - **One pull request** (decision 1: each kept part as its own). #186 is closed; the kept parts and the validation are one pull request, because the validation's tests use the mutation mode and the oracle, and the mutation mode's judge is the model.
 - **The pre-#71 `truncate` and the edited `swap`** are must-kill mutants of the validation, as decision 1 says (`r1_h1_*`, `r1_h2_*`), not IR tests of the check.
-- **Debug checks:** the model runs enable the debug checks but not the loan tracker, where ADR-0049 asks for both.
-- **Global drop glue:** no driver drops a whole global in place, so global drop glue under re-entry is not run.
+- **Debug checks:** the model runs enable the debug checks and the loan tracker, as ADR-0049 asks (since the follow-up of #208).
+- **Global drop glue:** a whole global dropped in place runs with destructors that reach the other global (the `assign` drivers). One reaching the global being dropped is rejected by ADR-0040, so it has no run.
 - **Campaign shape:** the mutation campaign is a sample per family, not every method with all its mutation kinds, and ill-formed draws are skipped (in the four Map families 72 of each 160 draws).
-- **Condition 2's claim test:** the two `Fixed`-type forms of RFC §6.3 (ADR-0049 condition 2) were checked by hand and are not in the claim test, and the claim test accepts any IR error rather than `borrow_conflict` specifically.
+- **Condition 2's claim test:** requires `borrow_conflict` and has the two `Fixed`-type forms of RFC §6.3 (section 6); the resource-element form of the global row does not lower before stage 4.
 - **Not done here:** decision 3 (no elided bounds check on a length that may have changed, with its measurement), decision 4 (the RFC amendment by its process; this ADR adds an "as implemented" note only), and the converse of `generated_writes_shared` (entry condition 3).
 
 ## Known gaps found in review
 
-- Capacity-limit boundary cases use `0x7fff_ffff` rather than each element's real maximum, so `need > maxc` to `>=` survives on the plain text.
-- Map index-table sizing is invisible at N <= 4 (the smallest table has 8 slots).
-- Two failure paths no driver reaches: in tight mode `Map.rebuild` zeroes the table size before its `try` allocation, and `grow` on the `max_cap` text sets the capacity to 0 before allocating.
-- Survivor keys are positional and hold no hash of the function text.
-- Nothing ties `Vec.truncate`'s safety to the rule that forbids a global `Vec` of resources.
-- The CI mutant sample changes whenever a generator or the lowering changes.
+The review of #208 found six; their state after the follow-up (section 6):
+
+- Capacity-limit boundary at each element's real maximum: the `max_cap` text is checked at its boundary on the interpreter; the plain text's `Vec` boundary natively on x64. **Open:** the `Map` boundary at its real maximum (4 GiB index table), and the boundary on the other back ends.
+- Map index-table sizing: covered by the fill scope (8 entries).
+- The two failure paths (tight `Map.rebuild` with a refused table; `grow` on the `max_cap` text with a refused buffer): driven; neither was a bug on `main`, both mutants are must-kill scripts.
+- Survivor keys: hold a hash of the function text.
+- `Vec.truncate` and the rule against a global `Vec` of resources: tied by a test.
+- **Open:** the CI mutant sample still changes whenever a generator or the lowering changes (the keys now say so: a changed text makes new keys, which the test runs and must find killed or listed).
 
 ## The record of ADR-0036 (PR #186, not merged)
 

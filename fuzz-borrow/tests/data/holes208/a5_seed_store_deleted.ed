@@ -1,0 +1,6 @@
+# Review of #208 (issue #174 item 5; campaign survivors `drop_store in @Map<..>.rebuild`): the
+# store of the seed read from the host is deleted, so every map hashes with seed 0. No output
+# shows it; the seed probe of `model::validate` (two host seeds, the instructions run) does.
+# on Map<Scalar>
+fn @Map<u32, u32>.rebuild
+del 10 2 1

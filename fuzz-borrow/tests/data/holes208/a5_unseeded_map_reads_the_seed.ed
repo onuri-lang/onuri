@@ -1,0 +1,8 @@
+# The converse of `a5_seed_store_deleted` (campaign survivors `wrong_field` and `shrink_store` on
+# the flag of `Map::new_unseeded` in `Map.rebuild`): the flag is not consulted, so an unseeded
+# map reads and uses the host's seed. Killed by the seed probe of `model::validate`.
+# on Map<Scalar>
+fn @Map<u32, u32>.rebuild
+del 9 3 1
+ins 9 3
+    %v28 = eq %v19, %v19

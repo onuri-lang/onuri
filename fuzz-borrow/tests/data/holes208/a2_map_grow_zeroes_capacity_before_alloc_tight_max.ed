@@ -1,0 +1,9 @@
+# The `grow` edit of `a2_..._tight_max` on the entries of a `Map` (campaign survivors of the
+# `Vec<Entry<..>>.grow` text with an injected `max_cap`): the `max_cap` maps run under the
+# index-refusing heap limits, where a `try` growth of a map with entries fails.
+# on Map<Res> tight max 3 heap 26
+fn @Vec<Entry<u32, Conn>>.grow
+ins 7 2
+    %mut.z = const u32 0
+    %mut.f = field.addr %v, 2
+    store %mut.f, %mut.z

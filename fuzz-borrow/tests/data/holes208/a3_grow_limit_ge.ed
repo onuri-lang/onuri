@@ -1,0 +1,10 @@
+# Review of #208 (issue #174 item 3): `need > maxc` made `need >= maxc` in `grow`: a request
+# for exactly the largest capacity fails. Killed on the text with an injected `max_cap`
+# (`reserve(max_cap - len)`). On the plain text the boundary is the element's real maximum
+# (2^31 bytes), which the interpreter cannot allocate (`HEAP_OBJ_SLOTS`); the native test
+# `try_reserve_at_the_real_maximum_capacity_succeeds` in `cg-x64/tests/oracle.rs` covers it.
+# on Vec<Scalar> max 6
+fn @Vec<u32>.grow
+del 2 1
+ins 2 1
+    %v9 = ge %need, %v8

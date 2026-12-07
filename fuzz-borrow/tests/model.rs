@@ -39,14 +39,24 @@ fn each<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> 
 
 /// Every driver against the model up to `n` elements; the number of runs.
 fn agree(n: u32, deep: bool) -> u64 {
-    let configs = model::configs(n);
+    // `MODEL_SHARD=I/M`: the drivers whose index is I modulo M (the deep variant in parts).
+    let shard = std::env::var("MODEL_SHARD").ok().and_then(|s| {
+        let (i, m) = s.split_once('/')?;
+        Some((i.parse::<usize>().ok()?, m.parse::<usize>().ok()?))
+    });
+    let configs: Vec<model::Config> = model::configs(n)
+        .into_iter()
+        .enumerate()
+        .filter(|(k, _)| shard.is_none_or(|(i, m)| k % m == i))
+        .map(|(_, c)| c)
+        .collect();
     let results = each(&configs, |c| {
         let d = model::driver(c).unwrap_or_else(|e| panic!("{e}"));
         let suite = model::suite(c, n, deep);
         (
             c.name(),
             suite.cases.len() as u64,
-            model::validate(&suite, &d.module, &d.checks),
+            model::validate(&suite, &d.module, &d),
         )
     });
     let mut runs = 0;
@@ -67,21 +77,27 @@ fn agree(n: u32, deep: bool) -> u64 {
     runs
 }
 
-/// The CI variant. Agreement: every driver of every family on its whole suite. Teeth: 16
-/// mutants a family, one of each kind (`oir-fuzz-borrow mutate --model --n 3 --per 16 --seed 45000` is the same
-/// sample), each run on every driver that has the mutated function. The survivors must be
-/// the ones listed in `data/model/survivors.txt`, which says of each why no case can tell it
-/// from the generated function, or that it is not explained yet.
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get())
+}
+
+/// The CI variant. Agreement: every driver of every family on its whole suite, under the debug
+/// checks and the loan tracker. Teeth: 16 well-formed mutants a family, one of each kind
+/// (`oir-fuzz-borrow mutate --model --n 3 --per 16 --seed 45000` is the same sample), each
+/// run on every driver of every family that has the mutated function's text. The survivors
+/// must be the ones listed in `data/model/survivors.txt` (by driver, mutation and the hash
+/// of the function text), which says of each why no case can tell it from the generated
+/// function.
 #[test]
 fn the_generated_collections_agree_with_the_model_and_their_mutants_do_not() {
     let n = 3;
     let families = model::families(n);
-    let all = each(&families, |f| {
-        let family = model::family(f, n, false).unwrap_or_else(|| {
+    let built = each(&families, |f| {
+        model::family(f, n, false).unwrap_or_else(|| {
             // Which driver, and on which case.
             for c in f {
                 let d = model::driver(c).unwrap_or_else(|e| panic!("{e}"));
-                if let Some(m) = model::validate(&model::suite(c, n, false), &d.module, &d.checks) {
+                if let Some(m) = model::validate(&model::suite(c, n, false), &d.module, &d) {
                     panic!(
                         "{}: the generated code and the model disagree\n{}",
                         c.name(),
@@ -90,42 +106,35 @@ fn the_generated_collections_agree_with_the_model_and_their_mutants_do_not() {
                 }
             }
             unreachable!()
-        });
-        let runs: u64 = family.iter().map(|(_, s)| s.cases.len() as u64).sum();
-        let i = families.iter().position(|x| x[0] == f[0]).unwrap() as u64;
-        (
-            runs,
-            mutate::mutate_model(&family, 45_000 + i, 16, &mutate::Kind::ALL),
-        )
+        })
     });
-    let mut st = mutate::ModelStats::default();
-    let mut runs = 0;
-    for (r, s) in all {
-        runs += r;
-        st.add(s);
-    }
+    let runs: u64 = built
+        .iter()
+        .flatten()
+        .map(|(_, s)| s.cases.len() as u64)
+        .sum();
     eprintln!(
-        "model: n = {n}: {} families, {runs} runs agree",
-        families.len()
+        "model: n = {n}: {} families, {} drivers, {runs} runs agree",
+        families.len(),
+        built.iter().map(Vec::len).sum::<usize>()
     );
-    eprintln!("mutants against the model: {}", st.to_json());
-    assert!(runs >= 60_000, "{runs}");
     let known: Vec<&str> = include_str!("data/model/survivors.txt")
         .lines()
         .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
         .map(|l| l.split(" # ").next().unwrap().trim())
         .collect();
-    let lines: Vec<String> = st
-        .survivors
-        .iter()
-        .map(|(drivers, site, _)| {
-            format!(
-                "{} | {}",
-                drivers.split(", ").next().unwrap(),
-                site.describe()
-            )
-        })
-        .collect();
+    // A listed survivor is not run again (its key pins the function text it was read on);
+    // `MODEL_RERUN_KNOWN=1` runs it, and then a listed one that is killed fails the test.
+    let rerun = std::env::var_os("MODEL_RERUN_KNOWN").is_some();
+    let skip: std::collections::HashSet<String> = if rerun {
+        Default::default()
+    } else {
+        known.iter().map(|k| k.to_string()).collect()
+    };
+    let st = mutate::mutate_model_known(&built, 45_000, 16, &mutate::Kind::ALL, threads(), &skip);
+    eprintln!("mutants against the model: {}", st.to_json());
+    assert!(runs >= 150_000, "{runs}");
+    let lines: Vec<String> = st.survivors.iter().map(mutate::Survivor::key).collect();
     let unknown: Vec<&String> = lines
         .iter()
         .filter(|l| !known.contains(&l.as_str()))
@@ -136,7 +145,7 @@ fn the_generated_collections_agree_with_the_model_and_their_mutants_do_not() {
         .collect();
     assert!(
         unknown.is_empty() && gone.is_empty(),
-        "survivors not listed:\n{}\nlisted and now killed:\n{}",
+        "survivors not listed:\n{}\nlisted and no longer drawn, or (with MODEL_RERUN_KNOWN) killed:\n{}",
         unknown
             .iter()
             .map(|s| s.as_str())
@@ -144,17 +153,19 @@ fn the_generated_collections_agree_with_the_model_and_their_mutants_do_not() {
             .join("\n"),
         gone.iter().map(|s| **s).collect::<Vec<_>>().join("\n")
     );
+    // Every draw is a well-formed mutant or counted as one that is not.
     assert!(
-        st.mutants >= 180 && st.killed * 10 >= st.mutants * 7,
+        st.mutants >= 300 && st.killed * 10 >= st.mutants * 8,
         "{}",
         st.to_json()
     );
 }
 
-/// The larger variant: four elements, two-command cases, two-command re-entry scripts.
-/// `cargo test -p onuri-fuzz-borrow --release --test model -- --ignored`.
+/// The larger variant: four elements, two-command cases and two-command re-entry scripts
+/// (the second command from `model::followups`). `cargo test -p onuri-fuzz-borrow --release
+/// --test model -- --ignored`; `MODEL_SHARD=I/M` runs one part of it.
 #[test]
-#[ignore = "an hour or more: the nightly variant of the model validation (ADR-0045)"]
+#[ignore = "the deep variant of the model validation (ADR-0045): run by hand or in shards"]
 fn the_generated_collections_agree_with_the_model_deep() {
     agree(4, true);
 }
@@ -196,4 +207,152 @@ fn the_model_kills_the_holes_of_the_reviews() {
     .flatten()
     .collect();
     assert!(survivors.is_empty(), "{}", survivors.join("\n"));
+}
+
+/// The mutants the review of #208 found on paths no driver reached (issue #174, items 2 to 4),
+/// as edit scripts that name the drivers that reach them (`# on`): `Map.rebuild` zeroing the
+/// table size before its `try` allocation (a heap limit that admits the entries and refuses
+/// the table, in both growth modes), `grow` zeroing the capacity before it allocates (the
+/// `max_cap` texts under a heap limit), `need > maxc` made `>=` (the `max_cap` text at its
+/// boundary), and the index table sized for `need` instead of `2 * need` (the fill scope).
+#[test]
+fn the_model_kills_the_mutants_of_the_review_of_208() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/holes208");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "ed"))
+        .collect();
+    files.sort();
+    assert!(files.len() >= 7, "{}", files.len());
+    let survivors: Vec<String> = each(&files, |f| {
+        let name = f.file_name().unwrap().to_string_lossy().into_owned();
+        let script = std::fs::read_to_string(f).unwrap();
+        match model::kills_script(&script, 3, false) {
+            Ok(Some(_)) => None,
+            Ok(None) => Some(format!("{name}: survives")),
+            Err(e) => Some(format!("{name}: {e}")),
+        }
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(survivors.is_empty(), "{}", survivors.join("\n"));
+}
+
+/// The `Map` seed (ADR-0030; issue #174 item 5). Each `Map` driver's suite runs with two host
+/// seeds: the output is the model's with either (the seed changes nothing a program can
+/// see), and the instructions run differ on some case of a seeded map (the probe sequences
+/// moved, so the seed reached the hash) and on no case of a map built by
+/// `Map::new_unseeded` or `Map::with_capacity_unseeded` (they hash with seed 0 and never read
+/// the host's). The same check on a mutant that deletes the store of the seed in
+/// `Map.rebuild` (every map then hashes with seed 0, which no output shows) must fail.
+#[test]
+fn the_map_seed_moves_the_table_and_nothing_a_program_sees() {
+    use model::{CTOR_TRY_OR_UNSEEDED, CTOR_WITH_CAPACITY_UNSEEDED, Kind, Opts};
+    let n = 2;
+    let configs: Vec<model::Config> = model::configs(n)
+        .into_iter()
+        .filter(|c| {
+            c.kind == Kind::Map && c.elem == model::Elem::Res && c.heap == 0 && c.max_cap == 0
+        })
+        .collect();
+    // Plain and tight growth (`model::validate` runs a smaller probe on every `Map` driver).
+    assert_eq!(configs.len(), 2);
+    // (cases whose instruction counts differ, unseeded cases whose counts differ)
+    let check = |m: &onuri_interp::ir::Module, d: &model::Driver, s: &model::Suite| {
+        let (mut moved, mut unseeded_moved) = (0, 0);
+        for (case, want) in &s.cases {
+            let run = |seed| {
+                model::observed_opts(
+                    m,
+                    &d.checks,
+                    case,
+                    &Opts {
+                        seed: Some(seed),
+                        ..Opts::default()
+                    },
+                )
+            };
+            let (a, ia) = run(0x5eed_0001);
+            let (b, ib) = run(0x9e37_79b9_7f4a_7c15);
+            assert_eq!(&a, want, "{}: seed 1\n{:?}", d.cfg.name(), case);
+            assert_eq!(&b, want, "{}: seed 2\n{:?}", d.cfg.name(), case);
+            let unseeded = matches!(
+                case.tape.first(),
+                Some(&CTOR_TRY_OR_UNSEEDED | &CTOR_WITH_CAPACITY_UNSEEDED)
+            );
+            if ia != ib {
+                if unseeded {
+                    unseeded_moved += 1;
+                } else {
+                    moved += 1;
+                }
+            }
+        }
+        (moved, unseeded_moved)
+    };
+    let results = each(&configs, |c| {
+        let d = model::driver(c).unwrap_or_else(|e| panic!("{e}"));
+        let s = model::suite(c, n, false);
+        let real = check(&d.module, &d, &s);
+        let mut m = d.module.clone();
+        let f = format!("@Map<u32, {}>.rebuild", model::elem_name(c));
+        // Block 10 of `rebuild`: `%s = call_extern @rand_seed()`, the seed field's address, and
+        // its store, which the mutant deletes.
+        mutate::apply_script(&mut m, &format!("fn {f}\ndel 10 2 1\n")).unwrap();
+        onuri_interp::check::check(&m).unwrap();
+        let mutant = check(&m, &d, &s);
+        (c.name(), real, mutant)
+    });
+    for (name, (moved, unseeded_moved), (m_moved, _)) in results {
+        assert!(moved > 0, "{name}: no case shows the seed");
+        assert_eq!(unseeded_moved, 0, "{name}: an unseeded map read the seed");
+        assert_eq!(
+            m_moved, 0,
+            "{name}: the mutant without the seed store is not caught"
+        );
+    }
+}
+
+/// `Vec.truncate` and the drop glue of a `Vec` or `Map` run destructors with the length
+/// lowered before each one runs, but only a `FixedVec`'s and a `FixedMap`'s are driven with
+/// destructors that re-enter by name: a `Vec` or `Map` of resources cannot be a global
+/// (`global_holds_resource`, RFC-0012 §4.7.1), and a local cannot be reached by name from a
+/// destructor. The survivors of `Vec.truncate` that move the length store behind the
+/// destructor call are listed as unobservable for that reason. If such a global becomes
+/// legal, this test fails until the model has global `Vec` (and `Map`) drivers whose
+/// destructors re-enter.
+#[test]
+fn a_global_vec_of_resources_stays_illegal_until_it_is_driven() {
+    let rule = |d: &onuri_interp::Diag| {
+        d.extra
+            .iter()
+            .find(|(k, _)| *k == "rule")
+            .map(|(_, v)| v.clone())
+    };
+    for (ty, kind) in [
+        ("Vec<Conn>", model::Kind::Vec),
+        ("Map<u32, Conn>", model::Kind::Map),
+    ] {
+        let src = format!(
+            "#[drop(close)] resource struct Conn {{ id: u32 }}\nfn close(c: Conn) {{ let _ = c.id; }}\nglobal var G: {ty} = {}::new();\n#[entry] fn main() {{ }}\n",
+            &ty[..3]
+        );
+        let driven = model::configs(3)
+            .iter()
+            .any(|c| c.kind == kind && c.global && c.drops());
+        match onuri_interp::front::compile_with(&src, onuri_interp::front::Candidate::A) {
+            Err(d) => assert_eq!(
+                rule(&d).as_deref(),
+                Some("global_holds_resource"),
+                "{ty}: {}",
+                d.to_json()
+            ),
+            Ok(_) => assert!(
+                driven,
+                "a global {ty} of resources is legal now: add global {kind:?} drivers whose destructors re-enter (model::configs), and read the `unobservable` survivors of `Vec.truncate` again"
+            ),
+        }
+    }
 }

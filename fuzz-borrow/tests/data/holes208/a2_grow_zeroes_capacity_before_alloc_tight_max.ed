@@ -1,0 +1,10 @@
+# Review of #208, survivors 81 and 113 (issue #174 item 2): `grow` on the text with an
+# injected `max_cap` stores 0 as the capacity before it allocates. A failed `try` allocation
+# then leaves a vector whose capacity is 0 and whose buffer still holds its elements. Only a
+# `max_cap` driver with a heap limit reaches it.
+# on Vec<Scalar> tight max 3 heap 4
+fn @Vec<u32>.grow
+ins 9 0
+    %mut.z = const u32 0
+    %mut.f = field.addr %v, 2
+    store %mut.f, %mut.z

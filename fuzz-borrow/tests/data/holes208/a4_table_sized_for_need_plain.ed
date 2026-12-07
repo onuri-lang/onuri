@@ -1,0 +1,8 @@
+# Review of #208, hand mutant m6 (issue #174 item 4): the index table is sized for `need`
+# entries instead of `2 * need`. At 8 entries the table of 8 is full and `find` of an absent
+# key never ends. Killed by the fill scope (`model::FILL`) under the step budget.
+# on Map<Scalar>
+fn @Map<u32, u32>.reserve_total
+del 5 1
+ins 5 1
+    %v20 = lt %v19, %need

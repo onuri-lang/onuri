@@ -1,0 +1,10 @@
+// Adversarial corpus (RFC-0013 §6.3, the Fixed-type form of a `for` over a view; ADR-0049 entry condition 2; issue #174): a `for` over a view of a local `FixedVec` reads the length once and has no bounds check (O6); its body clears the collection. Must be rejected: the loop's view is a pointer whose loan conflicts with the clear.
+extern fn output(v: u32);
+#[entry] fn main() {
+    var f: FixedVec<u32, 4> = FixedVec::new();
+    let _ = f.push(1); let _ = f.push(2); let _ = f.push(3);
+    for x in &f {
+        output(x);
+        f.clear();
+    }
+}

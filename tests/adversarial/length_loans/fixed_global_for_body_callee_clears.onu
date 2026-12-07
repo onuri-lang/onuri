@@ -1,0 +1,11 @@
+// Adversarial corpus (RFC-0013 §6.3 row `for c in &G` on a global `FixedVec`; ADR-0049 entry condition 2; issue #174): a `for` over a view of a global `FixedVec` whose body calls a function that clears the global by name. Must be rejected. (The row's `FixedVec<Conn, 8>` does not lower in any test mode before stage 4, which lifts RFC-0007 §11: `u32` elements show the same loan.)
+extern fn output(v: u32);
+global var G: FixedVec<u32, 8> = FixedVec::new();
+fn wipe() { G.clear(); }
+#[entry] fn main() {
+    let _ = G.push(1); let _ = G.push(2);
+    for c in &G {
+        output(c);
+        wipe();
+    }
+}

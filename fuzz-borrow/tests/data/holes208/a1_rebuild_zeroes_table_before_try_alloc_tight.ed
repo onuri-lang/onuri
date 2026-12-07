@@ -1,0 +1,10 @@
+# Review of #208, survivor 218 (issue #174 item 2): `Map.rebuild` in the tight growth mode
+# stores 0 as the table size before its `try` allocation. When the allocation fails the map
+# keeps its entries and loses its index: every key is then absent. Only a heap limit that
+# admits the grown entries and refuses the table reaches it.
+# on Map<Scalar> tight heap 26
+fn @Map<u32, u32>.rebuild
+ins 0 5
+    %mut.z = const u32 0
+    %mut.f = field.addr %m, 2
+    store %mut.f, %mut.z

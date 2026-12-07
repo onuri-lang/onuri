@@ -17,8 +17,12 @@
 //! every method, every argument in range and one past it. A driver with locals runs each case
 //! twice: with a final dump of both collections, and leaving them as they are to their drop
 //! glue ([`LEAVE`]). A run that ends normally must leave no heap slot live. The heap kinds
-//! also run in the tight growth mode, with an injected maximum capacity and under a heap
-//! limit ([`Config`]), which is how the failure paths of `grow` and `Map.rebuild` are reached.
+//! also run in the tight growth mode, with an injected maximum capacity and under heap limits
+//! ([`Config`], `limits`), which is how the failure paths of `grow` and `Map.rebuild` are
+//! reached; their first instance is built by each constructor with each size argument, and
+//! every command also runs at [`FILL`] elements (a full first index table). Every run is
+//! under the debug checks and the loan tracker; a `Map` driver's suite also probes the hash
+//! seed ([`validate`]).
 //!
 //! **Re-entry.** A destructor may run inside a generated function (`truncate`, `clear`, drop
 //! glue, a failed `try_push` or `try_insert`), and when the collection is a global it can
@@ -33,8 +37,8 @@
 //! Nothing here is on any path of a normal build or run: the module is a library of the
 //! fuzzer's crate and only its tests and `oir-fuzz-borrow model` call it.
 
-use onuri_interp::front::{Candidate, borrowck, compile_with, ref_params};
-use onuri_interp::interp::{DebugChecks, Ext, Host, Machine, Memory, Val};
+use onuri_interp::front::{Candidate, borrowck, ref_params};
+use onuri_interp::interp::{DebugChecks, Ext, Host, LoanFuncs, Machine, Memory, Val};
 use onuri_interp::ir::Module;
 
 /// The collection a driver exercises.
@@ -73,6 +77,11 @@ pub struct Config {
     /// The collections are globals, so a destructor can reach them (fixed types only: a
     /// global `Vec` or `Map` cannot hold a resource, RFC-0012 §4.7.1).
     pub global: bool,
+    /// With `global`: a destructor reaches only the second global, and the first one can be
+    /// assigned over ([`ASSIGN_NEW`]), so its old value is dropped in place while the
+    /// destructors change the other one. (A destructor that may reach the global assigned
+    /// over makes the assignment an error, ADR-0040.)
+    pub assign: bool,
     /// RFC-0013 §11.4's physical mode: every growth reallocates.
     pub tight: bool,
     /// The injected `max_cap` of the heap types (`borrowck::test_only_max_cap`): growth past
@@ -86,7 +95,7 @@ pub struct Config {
 impl Config {
     pub fn name(&self) -> String {
         format!(
-            "{:?}<{:?}>{}{}{}{}",
+            "{:?}<{:?}>{}{}{}{}{}{}",
             self.kind,
             self.elem,
             if self.heap() {
@@ -95,10 +104,14 @@ impl Config {
                 format!(" cap {}", self.cap)
             },
             if self.global { " global" } else { "" },
+            if self.assign { " assign" } else { "" },
             if self.tight { " tight" } else { "" },
             if self.max_cap != 0 {
                 format!(" max {}", self.max_cap)
-            } else if self.heap != 0 {
+            } else {
+                String::new()
+            },
+            if self.heap != 0 {
                 format!(" heap {}", self.heap)
             } else {
                 String::new()
@@ -156,10 +169,23 @@ pub const INDEX: u32 = 15;
 pub const CONTAINS: u32 = 16;
 pub const ENTRY_AT: u32 = 17;
 pub const TRY_INSERT: u32 = 18;
-pub const H: u32 = 20;
+/// `let _ = g.push(x)` (`FixedVec`) and `let _ = g.insert(k, x)` (`FixedMap`): the result is
+/// dropped by its glue (`drop.Result`), so a full collection drops the value it gives back.
+pub const PUSH_DROP: u32 = 19;
+pub const INSERT_DROP: u32 = 21;
+/// `G = FixedVec::new()` / `G = FixedMap::new()` on the first global of an [`Config::assign`]
+/// driver: the old value is dropped in place by its glue (ADR-0040), and each destructor may
+/// run commands on the other global.
+pub const ASSIGN_NEW: u32 = 22;
+pub const H: u32 = 40;
 /// Ends the tape of a driver with locals with no dump: the collections are dropped as they
 /// are, by their drop glue.
 pub const LEAVE: u32 = 99;
+
+/// The element type of `c` as written in source (for a map: the value type).
+pub fn elem_name(c: &Config) -> String {
+    elem_ty(c)
+}
 
 /// The element type as written in source.
 fn elem_ty(c: &Config) -> String {
@@ -233,6 +259,10 @@ fn dispatch(c: &Config, r: &str, base: u32, s: &str) -> String {
                         "let i = {inp}; let x = {inp}; let v = mk(x); let r = {r}.insert(i, v); {res_e}"
                     ),
                 );
+                cmd(
+                    PUSH_DROP,
+                    &format!("let x = {inp}; let v = mk(x); let _ = {r}.push(v); output(1);"),
+                );
             }
             cmd(POP, &format!("let r = {r}.pop(); {opt}"));
             cmd(
@@ -276,6 +306,7 @@ fn dispatch(c: &Config, r: &str, base: u32, s: &str) -> String {
                     TRY_RESERVE,
                     &format!("let n = {inp}; let r = {r}.try_reserve(n); {res_u}"),
                 );
+                cmd(CAPACITY, &format!("output({r}.capacity());"));
                 cmd(
                     TRY_INSERT,
                     &format!(
@@ -289,6 +320,12 @@ fn dispatch(c: &Config, r: &str, base: u32, s: &str) -> String {
                         "let k = {inp}; let x = {inp}; let v = mk(x); let r = {r}.insert(k, v); match r {{ Ok(o) => {{ output(1); match o {{ Some(x) => {{ output(1); show(x); }} None => {{ output(2); }} }} }} Err(e) => {{ output(2); output(e.key); {} }} }}",
                         // A resource cannot be moved out of the entry: it is dropped with it.
                         if c.copy() { "show(e.value);" } else { "" }
+                    ),
+                );
+                cmd(
+                    INSERT_DROP,
+                    &format!(
+                        "let k = {inp}; let x = {inp}; let v = mk(x); let _ = {r}.insert(k, v); output(1);"
                     ),
                 );
             }
@@ -322,6 +359,7 @@ fn dispatch(c: &Config, r: &str, base: u32, s: &str) -> String {
             );
             cmd(CLEAR, &format!("{r}.clear(); output(1);"));
             cmd(LEN, &format!("output({r}.byte_len());"));
+            cmd(CAPACITY, &format!("output({r}.capacity());"));
         }
         Kind::Ring => {
             cmd(
@@ -364,6 +402,10 @@ fn dump(c: &Config, r: &str) -> String {
         }
         Kind::Map | Kind::FixedMap => {
             o.push_str(&format!("output({r}.len()); "));
+            if c.kind == Kind::Map {
+                // A failed `try` that left a wrong capacity shows here.
+                o.push_str(&format!("output({r}.capacity()); "));
+            }
             if c.copy() {
                 o.push_str(&format!(
                     "for i in 0..{r}.len() {{ let r = {r}.entry_at(i); match r {{ Some(e) => {{ output(e.key); show(e.value); }} None => {{ output(999999); }} }} }} "
@@ -405,8 +447,10 @@ pub fn program(c: &Config) -> String {
     if res {
         s.push_str("#[drop(close)] resource struct Conn { id: u32 }\n");
         if c.global {
+            // An `assign` driver's destructor reaches the second global only.
+            let step = if c.assign { "step_h" } else { "step" };
             s.push_str(&format!(
-                "fn close(c: Conn) {{ output({DROP} + c.id); let n = input(1); for _k in 0..n {{ let _ = step(2); }} }}\n"
+                "fn close(c: Conn) {{ output({DROP} + c.id); let n = input(1); for _k in 0..n {{ let _ = {step}(2); }} }}\n"
             ));
         } else {
             s.push_str(&format!(
@@ -431,7 +475,9 @@ pub fn program(c: &Config) -> String {
             "fn mk(x: u32) -> Vec<u32> { var a: Vec<u32> = Vec::new(); a.push(x); a.push(x + 100); a.push(7); a.truncate(2); return a; }\nfn show(x: Vec<u32>) { output(x.len()); output(x[0]); output(x[1]); }\n",
         ),
         Elem::Nested => s.push_str(
-            "fn mk(x: u32) -> FixedVec<Conn, 2> { var a: FixedVec<Conn, 2> = FixedVec::new(); let _ = a.push(Conn { id: x }); let _ = a.push(Conn { id: x + 100 }); return a; }\nfn show(x: FixedVec<Conn, 2>) { output(x.len()); }\n",
+            // The third `push` finds the inner vector full: its `Err` is dropped when `mk` returns
+            // (the full path of the inner type's `push` and `drop.Result`).
+            "fn mk(x: u32) -> FixedVec<Conn, 2> { var a: FixedVec<Conn, 2> = FixedVec::new(); let _ = a.push(Conn { id: x }); let _ = a.push(Conn { id: x + 100 }); let _ = a.push(Conn { id: x + 200 }); return a; }\nfn show(x: FixedVec<Conn, 2>) { output(x.len()); }\n",
         ),
     }
     let _ = t;
@@ -450,7 +496,17 @@ pub fn program(c: &Config) -> String {
         s.push_str("fn step(s: u32) -> u32 {\n    let op = input(s);\n    if op == 0 { return 0; }\n    critical {\n");
         s.push_str(&dispatch(c, "G", 0, "s"));
         s.push_str(&dispatch(c, "HH", H, "s"));
+        if c.assign {
+            s.push_str(&format!(
+                "        if op == {ASSIGN_NEW} {{ G = {new}; output(1); }}\n"
+            ));
+        }
         s.push_str("    }\n    return 1;\n}\n");
+        if c.assign {
+            s.push_str("fn step_h(s: u32) -> u32 {\n    let op = input(s);\n    if op == 0 { return 0; }\n    critical {\n");
+            s.push_str(&dispatch(c, "HH", H, "s"));
+            s.push_str("    }\n    return 1;\n}\n");
+        }
         s.push_str("#[entry] fn main() {\n    loop { if step(0) == 0 { break; } }\n");
         s.push_str(&format!(
             "    critical {{ {} }}\n    critical {{ {} }}\n}}\n",
@@ -458,8 +514,19 @@ pub fn program(c: &Config) -> String {
             dump(c, "HH")
         ));
     } else {
+        // A heap kind's first instance is built by the constructor the tape names first
+        // ([`CTOR_NEW`] ...), with the argument that follows.
+        let (pre, first) = if c.heap() {
+            s.push_str(&make(c, &ct));
+            (
+                "\n    let c0 = input(0);\n    let n0 = input(0);",
+                "make(c0, n0)",
+            )
+        } else {
+            ("", new)
+        };
         s.push_str(&format!(
-            "#[entry] fn main() {{\n    var g: {ct} = {new};\n    var hh: {ct} = {new};\n    loop {{\n        let op = input(0);\n        if op == 0 {{ break; }}\n        if op == {LEAVE} {{ return; }}\n"
+            "#[entry] fn main() {{{pre}\n    var g: {ct} = {first};\n    var hh: {ct} = {new};\n    loop {{\n        let op = input(0);\n        if op == 0 {{ break; }}\n        if op == {LEAVE} {{ return; }}\n"
         ));
         s.push_str(&dispatch(c, "g", 0, "0"));
         s.push_str(&dispatch(c, "hh", H, "0"));
@@ -472,18 +539,44 @@ pub fn program(c: &Config) -> String {
     s
 }
 
+// The constructors of a heap kind's first instance (the first two words of its tape are the
+// constructor and its argument).
+pub const CTOR_NEW: u32 = 0;
+pub const CTOR_WITH_CAPACITY: u32 = 1;
+/// `Vec::try_with_capacity`; for a `Map`, `Map::new_unseeded`.
+pub const CTOR_TRY_OR_UNSEEDED: u32 = 2;
+/// `Map::with_capacity_unseeded`.
+pub const CTOR_WITH_CAPACITY_UNSEEDED: u32 = 3;
+
+/// `make(c, n)`: the first instance of a heap kind's driver, built by constructor `c`.
+fn make(c: &Config, ct: &str) -> String {
+    if c.kind == Kind::Vec {
+        format!(
+            "fn make(c: u32, n: u32) -> {ct} {{\n    if c == {CTOR_WITH_CAPACITY} {{ return Vec::with_capacity(n); }}\n    if c == {CTOR_TRY_OR_UNSEEDED} {{ let r: Result<{ct}, AllocError> = Vec::try_with_capacity(n); match r {{ Ok(v) => {{ output(1); return v; }} Err(_) => {{ output(2); }} }} }}\n    return Vec::new();\n}}\n"
+        )
+    } else {
+        format!(
+            "fn make(c: u32, n: u32) -> {ct} {{\n    if c == {CTOR_WITH_CAPACITY} {{ return Map::with_capacity(n); }}\n    if c == {CTOR_TRY_OR_UNSEEDED} {{ return Map::new_unseeded(); }}\n    if c == {CTOR_WITH_CAPACITY_UNSEEDED} {{ return Map::with_capacity_unseeded(n); }}\n    return Map::new();\n}}\n"
+        )
+    }
+}
+
 /// A compiled driver.
 pub struct Driver {
     pub cfg: Config,
     pub src: String,
     pub module: Module,
     pub checks: DebugChecks,
+    /// The marked IR of the driver's own functions, for the loan tracker of RFC-0013 §11.4
+    /// (`Machine::enable_loan_tracker`). The generated functions have no markers: the
+    /// tracker runs them from the module being run, so a mutant of one is tracked as well.
+    pub loans: LoanFuncs,
 }
 
 /// Compile the driver of `c` (in its growth mode and with its `max_cap`).
 pub fn driver(c: &Config) -> Result<Driver, String> {
     let src = program(c);
-    let compile = || compile_with(&src, Candidate::A);
+    let compile = || borrowck::compile_marked(&src, Candidate::A);
     let limited = || {
         if c.max_cap != 0 {
             borrowck::test_only_max_cap(c.max_cap, compile)
@@ -496,13 +589,15 @@ pub fn driver(c: &Config) -> Result<Driver, String> {
     } else {
         limited()
     };
-    let module = m.map_err(|d| format!("{}: {}\n{src}", c.name(), d.to_json()))?;
+    let marked = m.map_err(|d| format!("{}: {}\n{src}", c.name(), d.to_json()))?;
     let checks = ref_params(&src).map_err(|d| d.to_json())?;
+    let loans = borrowck::loan_funcs(&marked);
     Ok(Driver {
         cfg: *c,
         src,
-        module,
+        module: marked.module,
         checks,
+        loans,
     })
 }
 
@@ -600,6 +695,38 @@ pub fn observed(module: &Module, checks: &DebugChecks, case: &Case) -> Outcome {
 
 /// [`observed`] with a heap limit of `heap` slots (0: none).
 pub fn observed_with(module: &Module, checks: &DebugChecks, case: &Case, heap: u32) -> Outcome {
+    observed_opts(
+        module,
+        checks,
+        case,
+        &Opts {
+            heap,
+            ..Opts::default()
+        },
+    )
+    .0
+}
+
+/// How a case is run besides its module and tape.
+#[derive(Clone, Copy, Default)]
+pub struct Opts<'a> {
+    /// The heap limit in slots (0: none).
+    pub heap: u32,
+    /// The loan tracker of RFC-0013 §11.4 as well as the debug checks.
+    pub loans: Option<&'a LoanFuncs>,
+    /// The `Map` seed the host gives (`None`: the interpreter's fixed one).
+    pub seed: Option<u64>,
+}
+
+/// [`observed`] with `opts`, and the number of IR instructions the run executed (generated
+/// functions included: a `Map`'s probe sequences show there, and nowhere in the output).
+pub fn observed_opts(
+    module: &Module,
+    checks: &DebugChecks,
+    case: &Case,
+    opts: &Opts,
+) -> (Outcome, u64) {
+    let heap = opts.heap;
     let host = TapeHost {
         case,
         pos: 0,
@@ -610,11 +737,14 @@ pub fn observed_with(module: &Module, checks: &DebugChecks, case: &Case, heap: u
     let mut vm = match Machine::new(module, host) {
         Ok(vm) => vm,
         Err(d) => {
-            return Outcome {
-                out: Vec::new(),
-                end: End::Fault(d.to_json()),
-                live: 0,
-            };
+            return (
+                Outcome {
+                    out: Vec::new(),
+                    end: End::Fault(d.to_json()),
+                    live: 0,
+                },
+                0,
+            );
         }
     };
     vm.step_limit = Some(STEPS);
@@ -622,7 +752,13 @@ pub fn observed_with(module: &Module, checks: &DebugChecks, case: &Case, heap: u
     if heap != 0 {
         vm.heap_limit = Some(heap as u64);
     }
+    if let Some(seed) = opts.seed {
+        vm.map_seed = seed;
+    }
     vm.enable_debug_checks(checks.clone());
+    if let Some(l) = opts.loans {
+        vm.enable_loan_tracker(l);
+    }
     let end = match vm.run_entry() {
         Ok(_) => End::Done,
         Err(d) if d.kind == "trap" => End::Trap,
@@ -633,11 +769,14 @@ pub fn observed_with(module: &Module, checks: &DebugChecks, case: &Case, heap: u
     } else {
         0
     };
-    Outcome {
-        out: std::mem::take(&mut vm.host.out),
-        end,
-        live,
-    }
+    (
+        Outcome {
+            out: std::mem::take(&mut vm.host.out),
+            end,
+            live,
+        },
+        vm.instructions(),
+    )
 }
 
 // ------------------------------------------------------------------ the reference model
@@ -700,6 +839,15 @@ impl World<'_> {
             for _ in 0..n {
                 self.step(2)?;
             }
+        }
+        Ok(())
+    }
+
+    /// `mk(x)` ran: a `FixedVec<Conn, 2>` element drops the value its full third `push` gave
+    /// back as it returns.
+    fn made(&mut self, x: u32) -> M<()> {
+        if self.cfg.elem == Elem::Nested && !self.cfg.heap() {
+            self.destroy(x + 200)?;
         }
         Ok(())
     }
@@ -845,6 +993,16 @@ impl World<'_> {
         let (h, op) = if op > H { (true, op - H) } else { (false, op) };
         let cfg = self.cfg;
         let heap = cfg.heap();
+        if op == ASSIGN_NEW && cfg.assign && !h {
+            // `G = FixedVec::new()`: the glue drops the old elements in place, in index order
+            // (a map's entries in insertion order); no destructor can reach `G` (ADR-0040).
+            let items = std::mem::take(&mut self.g.items);
+            for (_, x) in items {
+                self.drop_elem(x)?;
+            }
+            self.out.push(1);
+            return Ok(true);
+        }
         match cfg.kind {
             Kind::Vec | Kind::FixedVec => self.step_vec(src, h, op, heap)?,
             Kind::Map | Kind::FixedMap => self.step_map(src, h, op, heap)?,
@@ -872,6 +1030,7 @@ impl World<'_> {
                     let n = self.coll(h).items.len() as u32;
                     self.out.push(n);
                 }
+                CAPACITY => self.out.push(cfg.cap),
                 _ => {}
             },
             Kind::Ring => match op {
@@ -911,6 +1070,7 @@ impl World<'_> {
         match op {
             PUSH => {
                 let x = self.rd(src);
+                self.made(x)?;
                 if heap {
                     let n = len(self);
                     self.grow(h, n + 1, false)?;
@@ -922,6 +1082,18 @@ impl World<'_> {
                 } else {
                     self.coll(h).items.push((0, x));
                     self.out.push(1);
+                }
+            }
+            PUSH_DROP if !heap => {
+                let x = self.rd(src);
+                self.made(x)?;
+                // `let _ = r` keeps `r` to the end of the command's block, where `drop.Result`
+                // drops `Err(x)` (after the `output(1)`).
+                self.out.push(1);
+                if len(self) == cfg.cap {
+                    self.drop_elem(x)?;
+                } else {
+                    self.coll(h).items.push((0, x));
                 }
             }
             TRY_PUSH if heap => {
@@ -945,6 +1117,7 @@ impl World<'_> {
             },
             INSERT => {
                 let (i, x) = (self.rd(src), self.rd(src));
+                self.made(x)?;
                 let n = len(self);
                 if i > n {
                     return Err(Trap);
@@ -1085,6 +1258,25 @@ impl World<'_> {
                     None => self.out.push(2),
                 }
             }
+            INSERT_DROP if !heap => {
+                let (k, x) = (self.rd(src), self.rd(src));
+                // The result is dropped by its glue at the end of the command's block (after
+                // the `output(1)`): `Ok(Some(old))` drops the old value, `Err(Entry { key,
+                // value })` the new one.
+                self.out.push(1);
+                match find(self, k) {
+                    Some(i) => {
+                        let old = std::mem::replace(&mut self.coll(h).items[i].1, x);
+                        self.drop_elem(old)?;
+                    }
+                    None if self.coll(h).items.len() as u32 == cfg.cap => self.drop_elem(x)?,
+                    None => self.coll(h).items.push((k, x)),
+                }
+            }
+            CAPACITY if heap => {
+                let c = self.coll(h).cap;
+                self.out.push(c);
+            }
             REMOVE => {
                 let k = self.rd(src);
                 match find(self, k) {
@@ -1148,6 +1340,27 @@ impl World<'_> {
         Ok(())
     }
 
+    /// `make(c, n)`: the first instance of a heap kind's driver.
+    fn construct(&mut self) -> M<()> {
+        let (c, n) = (self.rd(0), self.rd(0));
+        match (self.cfg.kind, c) {
+            (Kind::Vec, CTOR_WITH_CAPACITY) => {
+                self.reserve(false, n, false)?;
+            }
+            (Kind::Vec, CTOR_TRY_OR_UNSEEDED) => {
+                // On failure `make` gives `Vec::new()`; nothing was allocated.
+                let ok = self.reserve(false, n, true)?;
+                self.out.push(if ok { 1 } else { 2 });
+            }
+            (Kind::Map, CTOR_WITH_CAPACITY | CTOR_WITH_CAPACITY_UNSEEDED) => {
+                // `Map::with_capacity(n)` is `reserve_total(n)` on the new map.
+                self.reserve_total(false, n, false)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// The driver's code after the command loop: print the state of a collection, empty it.
     fn dump(&mut self, h: bool) -> M<()> {
         let cfg = self.cfg;
@@ -1168,6 +1381,10 @@ impl World<'_> {
                 }
             }
             Kind::Map | Kind::FixedMap => {
+                if cfg.kind == Kind::Map {
+                    let c = self.coll(h).cap;
+                    self.out.push(c);
+                }
                 if cfg.copy() {
                     for i in 0..self.coll(h).items.len() {
                         let (k, x) = self.coll(h).items[i];
@@ -1229,6 +1446,9 @@ pub fn expected(cfg: &Config, case: &Case) -> (Outcome, u32) {
     };
     let mut before_dump = 0;
     let mut run = |w: &mut World| -> M<()> {
+        if cfg.heap() {
+            w.construct()?;
+        }
         while w.step(0)? {}
         before_dump = w.drops;
         if w.left {
@@ -1289,21 +1509,22 @@ fn commands(c: &Config, len: u32, new: u32) -> Vec<Vec<u32>> {
             }
             v.push(vec![CLEAR]);
             v.push(vec![LEN]);
+            if c.kind == Kind::FixedVec {
+                v.push(vec![PUSH_DROP, new]);
+            }
             if c.kind == Kind::Vec {
                 v.push(vec![CAPACITY]);
                 v.push(vec![TRY_PUSH, new]);
-                let big = if c.max_cap != 0 {
-                    c.max_cap
-                } else {
-                    0x7fff_ffff
-                };
+                let big = big(c);
                 for n in [
                     0,
                     1,
                     2,
+                    4,
                     5,
+                    8,
                     big.saturating_sub(len),
-                    big - len + 1,
+                    (big + 1).saturating_sub(len),
                     big,
                     u32::MAX,
                 ] {
@@ -1324,22 +1545,23 @@ fn commands(c: &Config, len: u32, new: u32) -> Vec<Vec<u32>> {
                 }
                 if c.kind == Kind::Map {
                     v.push(vec![TRY_INSERT, k, new]);
+                } else {
+                    v.push(vec![INSERT_DROP, k, new]);
                 }
             }
             v.push(vec![LEN]);
             if c.kind == Kind::Map {
-                let big = if c.max_cap != 0 {
-                    c.max_cap
-                } else {
-                    0x7fff_ffff
-                };
+                v.push(vec![CAPACITY]);
+                let big = big(c);
                 for n in [
                     0,
                     1,
                     2,
+                    4,
                     5,
+                    8,
                     big.saturating_sub(len),
-                    big - len + 1,
+                    (big + 1).saturating_sub(len),
                     big,
                     u32::MAX,
                 ] {
@@ -1354,6 +1576,7 @@ fn commands(c: &Config, len: u32, new: u32) -> Vec<Vec<u32>> {
             }
             v.push(vec![CLEAR]);
             v.push(vec![LEN]);
+            v.push(vec![CAPACITY]);
         }
         Kind::Ring => {
             v.push(vec![PUSH, new]);
@@ -1361,6 +1584,32 @@ fn commands(c: &Config, len: u32, new: u32) -> Vec<Vec<u32>> {
             v.push(vec![LEN]);
         }
     }
+    if c.assign {
+        v.push(vec![ASSIGN_NEW]);
+    }
+    v
+}
+
+/// The second command of a two-command case and of a two-command re-entry script in the deep
+/// variant: the commands of [`commands`] that change the collection, each with one argument
+/// at the front and one at the back (every pair of every command would make the deep variant
+/// hours long; the first command keeps every argument).
+fn followups(c: &Config, len: u32, new: u32) -> Vec<Vec<u32>> {
+    let edge = |a: u32| a == 0 || a == len;
+    let mut v: Vec<Vec<u32>> = commands(c, len, new)
+        .into_iter()
+        .filter(|cmd| match (c.kind, cmd[0]) {
+            (_, GET | INDEX | CONTAINS | ENTRY_AT | LEN | CAPACITY) => false,
+            (Kind::Map | Kind::FixedMap, INSERT | TRY_INSERT | INSERT_DROP | REMOVE) => {
+                edge(cmd[1])
+            }
+            (_, INSERT | TRUNCATE | REMOVE | SWAP_REMOVE) => edge(cmd[1]),
+            (_, SWAP) => cmd[1] == 0 && edge(cmd[2]),
+            (_, RESERVE | TRY_RESERVE) => cmd[1] == 5,
+            _ => true,
+        })
+        .collect();
+    v.dedup();
     v
 }
 
@@ -1396,8 +1645,32 @@ fn setup(c: &Config, len: u32, other: u32, stale: bool) -> Vec<u32> {
     t
 }
 
+/// A heap kind's tape starts with the constructor of its first instance and its argument.
+fn ctor_prefix(c: &Config) -> Vec<u32> {
+    if c.heap() {
+        vec![CTOR_NEW, 0]
+    } else {
+        Vec::new()
+    }
+}
+
+/// The largest argument a case gives a size: the injected `max_cap`, or past every real one.
+fn big(c: &Config) -> u32 {
+    if c.max_cap != 0 {
+        c.max_cap
+    } else {
+        0x7fff_ffff
+    }
+}
+
+/// The number of elements of the fill scope of a heap kind (when `n` is below it): a `Map`'s
+/// first index table has 8 slots, so only from 8 entries does a table sized for the entries
+/// instead of twice them fill up (and a probe for an absent key never end).
+pub const FILL: u32 = 8;
+
 /// Every single-command case of `c` up to `n` elements, and with `pairs` every two-command
-/// case as well.
+/// case as well. A heap kind also gets every constructor with every size argument, and its
+/// single-command cases at [`FILL`] elements.
 pub fn cases(c: &Config, n: u32, pairs: bool) -> Vec<Case> {
     let mut out = Vec::new();
     let top = if c.heap() || c.kind == Kind::FixedString {
@@ -1421,7 +1694,8 @@ pub fn cases(c: &Config, n: u32, pairs: bool) -> Vec<Case> {
             if stale && c.kind == Kind::FixedString {
                 continue;
             }
-            let pre = setup(c, len, other, stale);
+            let mut pre = ctor_prefix(c);
+            pre.extend(setup(c, len, other, stale));
             for (which, l) in [(0, len), (H, other)] {
                 for new in [77, 78] {
                     // 78 is `None` for `Option<Res>`; elsewhere one new id is enough.
@@ -1429,6 +1703,10 @@ pub fn cases(c: &Config, n: u32, pairs: bool) -> Vec<Case> {
                         continue;
                     }
                     for cmd in commands(c, l, new) {
+                        // Only the first global is assigned over.
+                        if which == H && cmd[0] == ASSIGN_NEW {
+                            continue;
+                        }
                         let mut first = cmd.clone();
                         first[0] += which;
                         let mut t = pre.clone();
@@ -1439,7 +1717,7 @@ pub fn cases(c: &Config, n: u32, pairs: bool) -> Vec<Case> {
                         });
                         if pairs && which == 0 && new == 77 {
                             // The second command sees a length one less, the same or one more.
-                            for cmd2 in commands(c, l + 1, 79) {
+                            for cmd2 in followups(c, l + 1, 79) {
                                 let mut t2 = t.clone();
                                 t2.extend(&cmd2);
                                 out.push(Case {
@@ -1450,6 +1728,46 @@ pub fn cases(c: &Config, n: u32, pairs: bool) -> Vec<Case> {
                         }
                     }
                 }
+            }
+        }
+    }
+    if c.heap() {
+        // Every constructor of the first instance, with every size argument, then a few
+        // elements and its capacity (the dump checks the contents and, for a map, every key).
+        let ctors: &[u32] = if c.kind == Kind::Vec {
+            &[CTOR_WITH_CAPACITY, CTOR_TRY_OR_UNSEEDED]
+        } else {
+            &[
+                CTOR_WITH_CAPACITY,
+                CTOR_TRY_OR_UNSEEDED,
+                CTOR_WITH_CAPACITY_UNSEEDED,
+            ]
+        };
+        let b = big(c);
+        for &k in ctors {
+            for arg in [0, 1, 2, 4, 5, 8, 9, b - 1, b, b.saturating_add(1), u32::MAX] {
+                for len in [0, 1, top] {
+                    let mut t = vec![k, arg];
+                    t.extend(setup(c, len, 1, false));
+                    t.push(CAPACITY);
+                    out.push(Case {
+                        tape: t,
+                        hook: None,
+                    });
+                }
+            }
+        }
+        // The fill scope: every command on the first instance at `FILL` elements.
+        if n < FILL {
+            let mut pre = ctor_prefix(c);
+            pre.extend(setup(c, FILL, 1, false));
+            for cmd in commands(c, FILL, 77) {
+                let mut t = pre.clone();
+                t.extend(cmd);
+                out.push(Case {
+                    tape: t,
+                    hook: None,
+                });
             }
         }
     }
@@ -1473,12 +1791,21 @@ pub fn cases(c: &Config, n: u32, pairs: bool) -> Vec<Case> {
     out
 }
 
-/// The scripts a destructor may run: every command on `g` with arguments up to `n + 1`, a few
-/// on `h`, and with `two` every pair of them.
-fn scripts(c: &Config, n: u32, two: bool) -> Vec<Vec<u32>> {
+/// The scripts a destructor may run: one command, every command on `g` with arguments up to
+/// `n + 1` and a few on `h` (an `assign` driver: every command on `h`); with `two`, also every
+/// pair of the [`followups`] (two-command scripts, which [`reentry_cases`] runs at the first
+/// and the last destructor call of a command).
+fn scripts(c: &Config, n: u32, two: bool) -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {
     let mut one: Vec<Vec<u32>> = commands(c, n, 88);
     // Reads change nothing; one of each is enough inside a destructor.
     one.retain(|cmd| !matches!(cmd[0], GET | INDEX | CONTAINS | ENTRY_AT) || cmd[1] == 0);
+    one.retain(|cmd| cmd[0] != ASSIGN_NEW);
+    if c.assign {
+        // The destructor reaches the second global only: every command on it.
+        for cmd in &mut one {
+            cmd[0] += H;
+        }
+    }
     let mut h_cmds: Vec<Vec<u32>> = match c.kind {
         Kind::Vec | Kind::FixedVec => vec![
             vec![PUSH, 89],
@@ -1490,25 +1817,42 @@ fn scripts(c: &Config, n: u32, two: bool) -> Vec<Vec<u32>> {
         Kind::Map | Kind::FixedMap => vec![vec![INSERT, 9, 89], vec![REMOVE, 1]],
         _ => Vec::new(),
     };
+    if c.assign {
+        h_cmds.clear();
+    }
     for cmd in &mut h_cmds {
         cmd[0] += H;
     }
-    one.extend(h_cmds);
-    let mut out = Vec::new();
+    one.extend(h_cmds.iter().cloned());
+    // The second command of a two-command script.
+    let mut second = followups(c, n, 87);
+    if c.assign {
+        for cmd in &mut second {
+            cmd[0] += H;
+        }
+    }
+    second.retain(|cmd| cmd[0] != ASSIGN_NEW);
+    if !c.assign {
+        second.extend(h_cmds.iter().cloned());
+    }
+    let mut singles = Vec::new();
     for a in &one {
         let mut s = vec![1];
         s.extend(a);
-        out.push(s);
-        if two {
-            for b in &one {
+        singles.push(s);
+    }
+    let mut pairs = Vec::new();
+    if two {
+        for a in &second {
+            for b in &second {
                 let mut s = vec![2];
                 s.extend(a);
                 s.extend(b);
-                out.push(s);
+                pairs.push(s);
             }
         }
     }
-    out
+    (singles, pairs)
 }
 
 /// The re-entry cases of a driver with global collections: every single-command case in
@@ -1518,7 +1862,7 @@ pub fn reentry_cases(c: &Config, n: u32, two: bool) -> Vec<Case> {
     if !c.global || !c.drops() {
         return Vec::new();
     }
-    let all = scripts(c, n, two);
+    let (singles, pairs) = scripts(c, n, two);
     let mut out = Vec::new();
     for base in cases(c, n, false) {
         let (_, drops) = expected(c, &base);
@@ -1529,7 +1873,9 @@ pub fn reentry_cases(c: &Config, n: u32, two: bool) -> Vec<Case> {
         pre.tape.truncate(last);
         let (_, before) = expected(c, &pre);
         for k in before..drops {
-            for s in &all {
+            // Two-command scripts at the first and the last destructor call of the command.
+            let ends = k == before || k + 1 == drops;
+            for s in singles.iter().chain(pairs.iter().filter(|_| ends)) {
                 out.push(Case {
                     tape: base.tape.clone(),
                     hook: Some((k, s.clone())),
@@ -1547,13 +1893,37 @@ fn last_command(c: &Config, tape: &[u32]) -> usize {
         last = i;
         let op = if tape[i] > H { tape[i] - H } else { tape[i] };
         i += 1 + match (c.kind, op) {
-            (Kind::Map | Kind::FixedMap, INSERT | TRY_INSERT) => 2,
+            (Kind::Map | Kind::FixedMap, INSERT | TRY_INSERT | INSERT_DROP) => 2,
             (_, INSERT | SWAP) => 2,
-            (_, POP | CLEAR | LEN | CAPACITY) => 0,
+            (_, POP | CLEAR | LEN | CAPACITY | ASSIGN_NEW) => 0,
             _ => 1,
         };
     }
     last
+}
+
+thread_local! {
+    static NO_TRACKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`validate`] runs the loan tracker (RFC-0013 §11.4) besides the debug checks: on,
+/// unless [`without_tracker`] turned it off for this thread.
+pub fn tracker() -> bool {
+    !NO_TRACKER.with(|c| c.get())
+}
+
+/// Turn the loan tracker of [`validate`] on or off for this thread.
+pub fn set_tracker(on: bool) {
+    NO_TRACKER.with(|c| c.set(!on));
+}
+
+/// Run `f` with the loan tracker off in [`validate`] (to measure what it costs, or to show
+/// that a mutant is killed by the model's comparison and not by the tracker).
+pub fn without_tracker<T>(f: impl FnOnce() -> T) -> T {
+    let old = NO_TRACKER.with(|c| c.replace(true));
+    let r = f();
+    NO_TRACKER.with(|c| c.set(old));
+    r
 }
 
 /// A case on which a module and the model disagree.
@@ -1601,10 +1971,16 @@ pub fn suite(c: &Config, n: u32, deep: bool) -> Suite {
     }
 }
 
-/// Run every case of `suite` on `module`; the first disagreement with the model, if any.
-pub fn validate(suite: &Suite, module: &Module, checks: &DebugChecks) -> Option<Mismatch> {
+/// Run every case of `suite` on `module` (the driver's own, or a mutant of it), with the
+/// debug checks and the loan tracker of `d`; the first disagreement with the model, if any.
+pub fn validate(suite: &Suite, module: &Module, d: &Driver) -> Option<Mismatch> {
+    let opts = Opts {
+        heap: suite.cfg.heap,
+        loans: tracker().then_some(&d.loans),
+        seed: None,
+    };
     for (case, want) in &suite.cases {
-        let got = observed_with(module, checks, case, suite.cfg.heap);
+        let got = observed_opts(module, &d.checks, case, &opts).0;
         if got != *want {
             return Some(Mismatch {
                 case: case.clone(),
@@ -1612,6 +1988,79 @@ pub fn validate(suite: &Suite, module: &Module, checks: &DebugChecks) -> Option<
                 got,
             });
         }
+    }
+    seed_probe(suite, module, d)
+}
+
+/// The `Map` seed (ADR-0030), which no output shows: the probe cases of a `Map` driver
+/// (the fill scope, and the unseeded constructors at the largest state) run again with two
+/// other host seeds. A seeded map's instructions must differ on some case (the seed reached
+/// the hash, so the probe sequences moved) and an unseeded map's on none (it hashes with
+/// seed 0 and never reads the host's). A mutant that drops the seed, or seeds an unseeded
+/// map, fails here.
+fn seed_probe(suite: &Suite, module: &Module, d: &Driver) -> Option<Mismatch> {
+    if suite.cfg.kind != Kind::Map {
+        return None;
+    }
+    let mut moved = false;
+    let mut seeded_probes = 0;
+    for (case, want) in &suite.cases {
+        let unseeded = matches!(
+            case.tape.first(),
+            Some(&(CTOR_TRY_OR_UNSEEDED | CTOR_WITH_CAPACITY_UNSEEDED))
+        );
+        let fill = case.tape.len() > 3 * FILL as usize + 2;
+        if !(fill || (unseeded && case.tape.len() > 8)) {
+            continue;
+        }
+        let run = |seed| {
+            observed_opts(
+                module,
+                &d.checks,
+                case,
+                &Opts {
+                    heap: suite.cfg.heap,
+                    loans: None,
+                    seed: Some(seed),
+                },
+            )
+        };
+        let ((a, ia), (b, ib)) = (run(0x5eed_0001), run(0x9e37_79b9_7f4a_7c15));
+        let fail = |got: Outcome, what: &str| {
+            Some(Mismatch {
+                case: case.clone(),
+                want: want.clone(),
+                got: Outcome {
+                    end: End::Fault(what.to_string()),
+                    ..got
+                },
+            })
+        };
+        if a != *want || b != *want {
+            return fail(
+                if a != *want { a } else { b },
+                "the output depends on the seed",
+            );
+        }
+        if unseeded && ia != ib {
+            return fail(a, "an unseeded map read the host's seed");
+        }
+        if !unseeded && a.end == End::Done {
+            seeded_probes += 1;
+            moved |= ia != ib;
+        }
+    }
+    if seeded_probes > 0 && !moved {
+        let (case, want) = suite.cases.last()?;
+        return Some(Mismatch {
+            case: case.clone(),
+            want: want.clone(),
+            got: Outcome {
+                out: Vec::new(),
+                end: End::Fault("no seeded map changed with the host's seed".into()),
+                live: 0,
+            },
+        });
     }
     None
 }
@@ -1622,24 +2071,36 @@ pub fn validate(suite: &Suite, module: &Module, checks: &DebugChecks) -> Option<
 fn limits(n: u32, kind: Kind, elem: Elem) -> Vec<(bool, u32, u32)> {
     // Without tight growth the first buffer has four slots: the limit is past that, so that
     // one growth with elements to copy happens below it.
-    let mut v = vec![
-        (false, 0, 0),
-        (true, 0, 0),
-        (false, n.max(4) + 2, 0),
-        (true, n, 0),
-    ];
+    let max = n.max(4) + 2;
+    let mut v = vec![(false, 0, 0), (true, 0, 0), (false, max, 0), (true, n, 0)];
     if elem != Elem::Nested {
         let es = match elem {
             Elem::Scalar | Elem::Res => 1,
             _ => 2,
         };
-        if kind == Kind::Map {
+        let (plain, tight) = if kind == Kind::Map {
             // Four entries and the first table (8) fit; eight entries do not.
-            v.push((false, 0, 4 * (es + 1) + 8 + 2));
-            v.push((true, 0, n * (es + 1) + 8));
+            (4 * (es + 1) + 8 + 2, n * (es + 1) + 8)
         } else {
-            v.push((false, 0, 6 * es));
-            v.push((true, 0, (n + 1) * es));
+            (6 * es, (n + 1) * es)
+        };
+        v.push((false, 0, plain));
+        v.push((true, 0, tight));
+        if kind == Kind::Map {
+            // A limit that admits the grown entries and refuses the index table: in plain
+            // growth, 4 entries and a table of 8 grow to 8 entries (12 entries live while they
+            // are copied) and then need a table of 16; in tight growth, 2 entries grow to 7
+            // (`reserve(5)`) and then need a table of 16. The `max_cap` texts run under the
+            // same limits, which leave room for a second map with entries, so a failed `try`
+            // growth of a map that has entries happens there.
+            let e = es + 1;
+            for (tight, max_cap) in [(false, 0), (true, 0), (false, max), (true, n)] {
+                v.push((tight, max_cap, if tight { 9 * e + 8 } else { 12 * e + 8 }));
+            }
+        } else {
+            // The `max_cap` text of `grow` with a failed allocation as well.
+            v.push((false, max, plain));
+            v.push((true, n, tight));
         }
     }
     v
@@ -1658,76 +2119,74 @@ pub fn configs(n: u32) -> Vec<Config> {
         Elem::OptRes,
         Elem::Nested,
     ];
-    for elem in elems {
-        for (tight, max_cap, heap) in limits(n, Kind::Vec, elem) {
-            out.push(Config {
-                kind: Kind::Vec,
-                elem,
-                cap: 0,
-                global: false,
-                tight,
-                max_cap,
-                heap,
-            });
-        }
-        for global in [true, false] {
-            out.push(Config {
-                kind: Kind::FixedVec,
+    let base = Config {
+        kind: Kind::Vec,
+        elem: Elem::Scalar,
+        cap: 0,
+        global: false,
+        assign: false,
+        tight: false,
+        max_cap: 0,
+        heap: 0,
+    };
+    // A fixed kind as globals (destructors re-enter either), as globals of which the first is
+    // assigned over (when its elements have destructors), and as locals.
+    let fixed = |out: &mut Vec<Config>, kind: Kind, elem: Elem| {
+        for (global, assign) in [(true, false), (true, true), (false, false)] {
+            let c = Config {
+                kind,
                 elem,
                 cap: n,
                 global,
-                tight: false,
-                max_cap: 0,
-                heap: 0,
+                assign,
+                ..base
+            };
+            if !assign || c.drops() {
+                out.push(c);
+            }
+        }
+    };
+    for elem in elems {
+        for (tight, max_cap, heap) in limits(n, Kind::Vec, elem) {
+            out.push(Config {
+                elem,
+                tight,
+                max_cap,
+                heap,
+                ..base
             });
         }
+        fixed(&mut out, Kind::FixedVec, elem);
     }
     for elem in [Elem::Scalar, Elem::Pair, Elem::Res, Elem::OptRes] {
         for (tight, max_cap, heap) in limits(n, Kind::Map, elem) {
             out.push(Config {
                 kind: Kind::Map,
                 elem,
-                cap: 0,
-                global: false,
                 tight,
                 max_cap,
                 heap,
+                ..base
             });
         }
-        for global in [true, false] {
-            out.push(Config {
-                kind: Kind::FixedMap,
-                elem,
-                cap: n,
-                global,
-                tight: false,
-                max_cap: 0,
-                heap: 0,
-            });
-        }
+        fixed(&mut out, Kind::FixedMap, elem);
     }
     // A ring has no generated function (its methods are lowered in place, on atomics); it is
     // driven like the others. Its capacity is a power of two.
     for global in [true, false] {
         out.push(Config {
             kind: Kind::Ring,
-            elem: Elem::Scalar,
             cap: n.next_power_of_two().max(2),
             global,
-            tight: false,
-            max_cap: 0,
-            heap: 0,
+            ..base
         });
     }
     for global in [true, false] {
         out.push(Config {
             kind: Kind::FixedString,
-            elem: Elem::Scalar,
             cap: n + 1,
             global,
-            tight: false,
-            max_cap: 0,
-            heap: 0,
+            ..base
         });
     }
     out
@@ -1737,8 +2196,28 @@ pub fn configs(n: u32) -> Vec<Config> {
 /// with its function names changed to that driver's. The scripts of `tests/data/holes` name
 /// the functions of the programs they were found on (`@Vec<u32>.pop`,
 /// `@FixedVec<Conn, 8>.truncate`); the drivers have the same functions for the same element
-/// types, a fixed type with capacity `n`.
+/// types, a fixed type with capacity `n`. A script with `# on NAME` lines is run on the drivers
+/// of [`configs`] with exactly those names instead (its mutant is on a path only they take:
+/// a heap limit, an injected `max_cap`, the tight growth mode).
 pub fn script_target(script: &str, n: u32) -> Option<(Config, String)> {
+    script_targets(script, n).map(|(mut v, text)| (v.swap_remove(0), text))
+}
+
+/// [`script_target`], with every driver a script with `# on NAME` lines names.
+pub fn script_targets(script: &str, n: u32) -> Option<(Vec<Config>, String)> {
+    let on: Vec<&str> = script
+        .lines()
+        .filter_map(|l| l.strip_prefix("# on "))
+        .map(str::trim)
+        .collect();
+    if !on.is_empty() {
+        let all = configs(n);
+        let picked: Vec<Config> = on
+            .iter()
+            .map(|name| all.iter().find(|c| c.name() == *name).copied())
+            .collect::<Option<_>>()?;
+        return Some((picked, script.to_string()));
+    }
     let name = script
         .lines()
         .find_map(|l| l.strip_prefix("fn @").or(l.strip_prefix("clone @")))?;
@@ -1770,6 +2249,7 @@ pub fn script_target(script: &str, n: u32) -> Option<(Config, String)> {
         elem,
         cap: if fixed { n } else { 0 },
         global: fixed,
+        assign: false,
         tight: false,
         max_cap: 0,
         heap: 0,
@@ -1784,26 +2264,33 @@ pub fn script_target(script: &str, n: u32) -> Option<(Config, String)> {
             }
         }
     }
-    Some((cfg, text))
+    Some((vec![cfg], text))
 }
 
 /// Whether the suite of the script's driver (up to `n` elements) kills the mutant the script
-/// makes: the case that does, `Ok(None)` when every case agrees with the model.
+/// makes: the case that does, `Ok(None)` when every case agrees with the model. A script with
+/// `# on` lines is killed when the suite of one of the drivers it names kills it.
 pub fn kills_script(script: &str, n: u32, deep: bool) -> Result<Option<Mismatch>, String> {
-    let (cfg, text) = script_target(script, n).ok_or("the script names no driver's function")?;
-    let d = driver(&cfg)?;
-    let suite = suite(&cfg, n, deep);
-    if let Some(m) = validate(&suite, &d.module, &d.checks) {
-        return Err(format!(
-            "{}: the driver disagrees with the model\n{}",
-            cfg.name(),
-            m.describe()
-        ));
+    let (cfgs, text) =
+        script_targets(script, n).ok_or("the script names no driver's function, or no driver")?;
+    for cfg in cfgs {
+        let d = driver(&cfg)?;
+        let suite = suite(&cfg, n, deep);
+        if let Some(m) = validate(&suite, &d.module, &d) {
+            return Err(format!(
+                "{}: the driver disagrees with the model\n{}",
+                cfg.name(),
+                m.describe()
+            ));
+        }
+        let mut m = d.module.clone();
+        crate::mutate::apply_script(&mut m, &text)?;
+        onuri_interp::check::check(&m).map_err(|e| e[0].to_json())?;
+        if let Some(k) = validate(&suite, &m, &d) {
+            return Ok(Some(k));
+        }
     }
-    let mut m = d.module.clone();
-    crate::mutate::apply_script(&mut m, &text)?;
-    onuri_interp::check::check(&m).map_err(|e| e[0].to_json())?;
-    Ok(validate(&suite, &m, &d.checks))
+    Ok(None)
 }
 
 /// The drivers of [`configs`] by family: one collection kind with one element class, in
@@ -1829,7 +2316,7 @@ pub fn family(configs: &[Config], n: u32, deep: bool) -> Option<Vec<(Driver, Sui
     for c in configs {
         let d = driver(c).ok()?;
         let s = suite(c, n, deep);
-        if validate(&s, &d.module, &d.checks).is_some() {
+        if validate(&s, &d.module, &d).is_some() {
             return None;
         }
         out.push((d, s));
