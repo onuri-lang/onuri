@@ -367,4 +367,24 @@ fn a_global_vec_of_resources_stays_illegal_until_it_is_driven() {
             ),
         }
     }
+    // A `Vec` of resources inside a fixed global is kept out by another rule: a fixed global
+    // needs integer elements (`all_ints` in the lowering; no rule name). Stage 4 may relax it
+    // (`FixedVec<Conn, 8>` globals are expected); then this fails until the model drives a
+    // fixed global of `Vec`s whose destructors re-enter.
+    for ty in ["FixedVec<Vec<Conn>, 2>", "FixedMap<u32, Vec<Conn>, 2>"] {
+        let src = format!(
+            "#[drop(close)] resource struct Conn {{ id: u32 }}\nfn close(c: Conn) {{ let _ = c.id; }}\nglobal var G: {ty} = {}::new();\n#[entry] fn main() {{ }}\n",
+            &ty[..ty.find('<').unwrap()]
+        );
+        match onuri_interp::front::compile_with(&src, onuri_interp::front::Candidate::A) {
+            Err(d) => assert!(
+                d.msg.contains("needs integer elements"),
+                "{ty}: {}",
+                d.to_json()
+            ),
+            Ok(_) => panic!(
+                "a global {ty} is legal now: a destructor can reach a `Vec` of resources by name; add drivers for it (model::configs) and read the `unobservable` survivors of `Vec.truncate` again"
+            ),
+        }
+    }
 }
