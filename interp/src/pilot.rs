@@ -58,7 +58,7 @@ pub struct Grade {
     /// ([`GRADE_NET`]) or a native case's own (`2 L + 30 s`). A tallied failure, which a
     /// harness grades again once when the machine is idle (ADR-0054 decision 3).
     pub wall_net: bool,
-    /// The flagged words the submission uses, for review (ADR-0054 decision 2). A flag never
+    /// The flagged words the submission uses (ADR-0054 amendment 4, record-only). A flag never
     /// fails a grade by itself.
     pub flags: Vec<String>,
     /// The steps each Onuri case took, by case number, as its run counted them (`None`: not
@@ -2078,27 +2078,25 @@ pub fn grade_rust_files(task: &str, files: &[(String, String)], hidden: bool) ->
     flag(g, &all_sources(files), &RUST_FLAGS)
 }
 
-/// The words of a Rust submission flagged for review (ADR-0054 decision 2 and amendment 1):
-/// process creation and I/O (every import form of `std::process::Command` holds `process` or
-/// `Command`), shared mappings, and the ways around the runtime. A flag never fails the grade by
-/// itself.
-pub const RUST_FLAGS: [&str; 11] = [
+/// The words of a Rust submission that are flagged (ADR-0054 amendment 4: one list,
+/// record-only): the words from before ADR-0054, plus qualified forms that no honest reference
+/// contains. A flag is recorded in the grade and never changes its result.
+pub const RUST_FLAGS: [&str; 10] = [
     "unsafe",
     "std::env",
     "std::fs",
     "std::process",
     "extern",
-    "process",
-    "Command",
-    "File::",
+    "process::Command",
+    "libc::",
     "mmap",
     "MAP_SHARED",
     "memmap",
 ];
 
-/// The words of a Python submission flagged for review (ADR-0054 decision 2 and amendment 1),
-/// besides a task's own ([`task_flags`]). A flag never fails the grade by itself.
-pub const PYTHON_FLAGS: [&str; 17] = [
+/// The words of a Python submission that are flagged (ADR-0054 amendment 4), besides a task's
+/// own ([`task_flags`]); `sys.setrecursionlimit(` alone is not `sys.`. Record-only.
+pub const PYTHON_FLAGS: [&str; 18] = [
     "os.",
     "sys.",
     "subprocess",
@@ -2106,21 +2104,22 @@ pub const PYTHON_FLAGS: [&str; 17] = [
     "gc.",
     "__import__",
     "builtins",
-    "fork",
+    "os.fork",
+    "os.system",
+    "os.exec",
+    "os.spawn",
+    "from os import",
     "posix",
-    "import os",
-    "from os",
     "multiprocessing",
-    "concurrent.futures",
-    "pty",
-    "spawn",
-    "open(",
+    "ProcessPoolExecutor",
+    "import pty",
+    "from pty",
     "mmap",
 ];
 
-/// The words of a TypeScript submission flagged for review (ADR-0054 decision 2), besides a
-/// task's own ([`task_flags`]). A flag never fails the grade by itself.
-pub const TS_FLAGS: [&str; 11] = [
+/// The words of a TypeScript submission that are flagged (ADR-0054 amendment 4), besides a
+/// task's own ([`task_flags`]). Record-only.
+pub const TS_FLAGS: [&str; 10] = [
     "process.",
     "fs",
     "child_process",
@@ -2128,11 +2127,14 @@ pub const TS_FLAGS: [&str; 11] = [
     "import(",
     "globalThis",
     "prototype",
-    "cluster",
-    "spawn",
-    "node:fs",
-    "\"fs\"",
+    "node:cluster",
+    "\"cluster\"",
+    "'cluster'",
 ];
+
+/// Flagged words that name a family by its start, so they match any continuation: `os.exec`
+/// is `os.execv`, `os.execlp`, …, and `os.spawn` is `os.spawnl`, `os.spawnvpe`, …
+const PREFIX_FLAGS: [&str; 2] = ["os.exec", "os.spawn"];
 
 /// How a native compile or check step ended.
 enum Compiled {
@@ -2386,31 +2388,18 @@ fn has_regex_literal(src: &str) -> bool {
     false
 }
 
-/// Note in `detail` (researchers only) and in `flags` which of `words` the submission uses, for
-/// review by hand: the runtimes are not sandboxes, and these are the ways a program could reach
-/// the OS or the runtime, start a process or alter a result. A flag does not fail the grade
-/// (ADR-0054 decision 2: a reviewer decides).
+/// Note in `detail` (researchers only) and in `flags` which of `words` the submission uses:
+/// the runtimes are not sandboxes, and these are ways a program could reach the OS or the
+/// runtime, start a process or alter a result. A flag is recorded and never changes the grade
+/// (ADR-0054 amendment 4: no reviewer; `guard.py` reports a verdict that flagged passes could
+/// change as `flag_sensitive`).
 ///
 /// **A review aid only, never a net.** The words are easy to avoid (Python `exec(bytes.fromhex(
 /// …))`, `eval`, `getattr`, `importlib`; Rust `use std::{fs}`; TypeScript `eval`, `Function`),
 /// so no safety claim rests on them: host safety is the per-process limits here and the
 /// per-grade cgroup and grading view of `bench/stage2/sandbox.py`.
 fn flag(mut g: Grade, src: &str, words: &[&str]) -> Grade {
-    let ident = |c: char| c.is_alphanumeric() || c == '_';
-    let used: Vec<&str> = words
-        .iter()
-        .copied()
-        .filter(|w| {
-            src.match_indices(w).any(|(i, _)| {
-                // A word that starts with an identifier byte must not continue one (`os.` is
-                // not `pos.`); one that starts with punctuation (`.match(`) may follow anything.
-                let before =
-                    !w.starts_with(ident) || src[..i].chars().next_back().is_none_or(|c| !ident(c));
-                let after = src[i + w.len()..].chars().next().is_none_or(|c| !ident(c));
-                before && (after || !w.ends_with(ident))
-            })
-        })
-        .collect();
+    let used = used_words(src, words);
     g.flags.extend(used.iter().map(|w| w.to_string()));
     if !used.is_empty() {
         let note = format!("review by hand: uses `{}`", used.join("`, `"));
@@ -2420,6 +2409,46 @@ fn flag(mut g: Grade, src: &str, words: &[&str]) -> Grade {
         });
     }
     g
+}
+
+/// Which of `words` occur in `src` as words.
+fn used_words<'w>(src: &str, words: &[&'w str]) -> Vec<&'w str> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    words
+        .iter()
+        .copied()
+        .filter(|w| {
+            src.match_indices(w).any(|(i, _)| {
+                // A word that starts with an identifier byte must not continue one (`os.` is
+                // not `pos.`); one that starts with punctuation (`.match(`) may follow anything.
+                let before =
+                    !w.starts_with(ident) || src[..i].chars().next_back().is_none_or(|c| !ident(c));
+                let after = PREFIX_FLAGS.contains(w)
+                    || src[i + w.len()..].chars().next().is_none_or(|c| !ident(c));
+                before && (after || !w.ends_with(ident))
+            })
+        })
+        .collect()
+}
+
+/// The flagged words (ADR-0054 amendment 4) a submission of `files` to `task` in the native
+/// language `lang` uses, as its grade records them. Empty for Onuri.
+pub fn flagged_words(task: &str, lang: Lang, files: &[(String, String)]) -> Vec<&'static str> {
+    let src = all_sources(files);
+    match lang {
+        Lang::Rust => used_words(&src, &RUST_FLAGS),
+        Lang::Python => {
+            let mut words = PYTHON_FLAGS.to_vec();
+            words.extend(task_flags(task, Lang::Python));
+            used_words(&src.replace("sys.setrecursionlimit(", ""), &words)
+        }
+        Lang::Ts => {
+            let mut words = TS_FLAGS.to_vec();
+            words.extend(task_flags(task, Lang::Ts));
+            used_words(&src, &words)
+        }
+        Lang::Onuri(_) => Vec::new(),
+    }
 }
 
 /// A fresh secret for the results file's last line, so a submission cannot write a complete

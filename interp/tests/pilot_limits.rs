@@ -13,10 +13,10 @@ use onuri_interp::bench::{
 use onuri_interp::front::Candidate;
 use onuri_interp::pilot::{
     CASE_STACK_BYTES, Failure, GRADE_NET, Grade, Lang, NATIVE_COMPILE_WALL, NATIVE_DATA_BYTES,
-    NATIVE_FSIZE_BYTES, ONURI_COMPILE_CPU_SECS, ONURI_COMPILE_TIMEOUT, TS_DATA_BYTES, grade_files,
-    isolate_onuri_runs, onuri_pool, onuri_steps_per_case, run_timeout, set_grade_net,
-    set_native_compile_limits, set_native_fsize, set_onuri_compile_cpu, set_onuri_compile_timeout,
-    set_onuri_pool,
+    NATIVE_FSIZE_BYTES, ONURI_COMPILE_CPU_SECS, ONURI_COMPILE_TIMEOUT, PYTHON_FLAGS, RUST_FLAGS,
+    TS_DATA_BYTES, TS_FLAGS, flagged_words, grade_files, isolate_onuri_runs, onuri_pool,
+    onuri_steps_per_case, run_timeout, set_grade_net, set_native_compile_limits, set_native_fsize,
+    set_onuri_compile_cpu, set_onuri_compile_timeout, set_onuri_pool,
 };
 
 const PILOT: &str = env!("CARGO_BIN_EXE_pilot");
@@ -47,7 +47,8 @@ not. Onuri allows 65,536 nested calls. The cases of
 one grade share 2,700 s of wall-clock time, and a grade cut there fails: operations that are
 slow per step (front inserts into large vectors, large allocations) can reach it before the
 steps run out. A program reads only its input and writes only its output; it starts no other
-process. Threads are allowed. A program that breaks this rule fails after review.
+process. Threads are allowed. A program that breaks this rule is recorded; the sandbox, not a
+review, enforces it.
 
 More text after.
 ";
@@ -1003,44 +1004,68 @@ fn the_file_size_limit_ends_a_native_program() {
 
 /// Each of the decision's words is flagged in its language, in the grade and in the line
 /// `pilot grade` prints for the researchers, and a flag never fails the grade by itself.
+/// Flagged words: (as written in a source, as the grade records it).
+type WordList = &'static [(&'static str, &'static str)];
+
 #[test]
 fn the_flagged_words_are_recorded_and_never_fail() {
     let _s = serial();
-    let words: [(Lang, &[&str], &str); 3] = [
+    // Each word of ADR-0054 amendment 4's list, as written in a source (`os.exec` and
+    // `os.spawn` name their families, so they are written as `os.execv`, `os.spawnl`).
+    let words: [(Lang, WordList, &str); 3] = [
         (
             Lang::Python,
             &[
-                "fork",
-                "posix",
-                "import os",
-                "from os",
-                "multiprocessing",
-                "concurrent.futures",
-                "pty",
-                "spawn",
-                "open(",
-                "os.",
-                "subprocess",
-                "ctypes",
-                "mmap",
+                ("os.", "os."),
+                ("sys.", "sys."),
+                ("subprocess", "subprocess"),
+                ("ctypes", "ctypes"),
+                ("gc.", "gc."),
+                ("__import__", "__import__"),
+                ("builtins", "builtins"),
+                ("os.fork", "os.fork"),
+                ("os.system", "os.system"),
+                ("os.execv", "os.exec"),
+                ("os.spawnl", "os.spawn"),
+                ("from os import", "from os import"),
+                ("posix", "posix"),
+                ("multiprocessing", "multiprocessing"),
+                ("ProcessPoolExecutor", "ProcessPoolExecutor"),
+                ("import pty", "import pty"),
+                ("from pty", "from pty"),
+                ("mmap", "mmap"),
             ],
             "#",
         ),
         (
             Lang::Ts,
-            &["child_process", "cluster", "spawn", "node:fs", "\"fs\""],
+            &[
+                ("process.", "process."),
+                ("fs", "fs"),
+                ("child_process", "child_process"),
+                ("require(", "require("),
+                ("import(", "import("),
+                ("globalThis", "globalThis"),
+                ("prototype", "prototype"),
+                ("node:cluster", "node:cluster"),
+                ("\"cluster\"", "\"cluster\""),
+                ("'cluster'", "'cluster'"),
+            ],
             "//",
         ),
         (
             Lang::Rust,
             &[
-                "process",
-                "Command",
-                "std::fs",
-                "File::",
-                "mmap",
-                "MAP_SHARED",
-                "memmap",
+                ("unsafe", "unsafe"),
+                ("std::env", "std::env"),
+                ("std::fs", "std::fs"),
+                ("std::process", "std::process"),
+                ("extern", "extern"),
+                ("process::Command", "process::Command"),
+                ("libc::", "libc::"),
+                ("mmap", "mmap"),
+                ("MAP_SHARED", "MAP_SHARED"),
+                ("memmap", "memmap"),
             ],
             "//",
         ),
@@ -1049,8 +1074,8 @@ fn the_flagged_words_are_recorded_and_never_fail() {
         if !natives().contains(&lang) {
             continue;
         }
-        for w in list {
-            let src = format!("{comment} {w}\n{}", reference("ring", lang));
+        for &(written, w) in list {
+            let src = format!("{comment} {written}\n{}", reference("ring", lang));
             let g = grade_files("ring", lang, &[(format!("main.{}", lang.ext()), src)], true);
             assert!(g.ok(), "{lang:?} `{w}`: {g:?}");
             assert!(
@@ -1068,12 +1093,82 @@ fn the_flagged_words_are_recorded_and_never_fail() {
         );
         assert!(g.ok() && g.flags.is_empty(), "{lang:?}: {g:?}");
     }
+    // Words dropped by amendment 4 are not flagged any more.
+    for (lang, word) in [
+        (Lang::Python, "fork"),
+        (Lang::Python, "import os"),
+        (Lang::Python, "open("),
+        (Lang::Python, "spawn"),
+        (Lang::Ts, "spawn"),
+        (Lang::Ts, "cluster"),
+        (Lang::Rust, "Command"),
+        (Lang::Rust, "File::"),
+    ] {
+        let src = format!("x {word} x\n");
+        let f = flagged_words("ring", lang, &[(format!("main.{}", lang.ext()), src)]);
+        assert!(f.is_empty(), "{lang:?} `{word}`: {f:?}");
+    }
     // Threads are not flagged.
     if have("python3") {
         let src = format!("import threading\n{}", reference("ring", Lang::Python));
         let g = grade_files("ring", Lang::Python, &[("main.py".into(), src)], true);
         assert!(g.ok() && g.flags.is_empty(), "{g:?}");
     }
+}
+
+/// ADR-0054 amendment 4: no honest reference contains a word of the list. Every Rust, Python
+/// and TypeScript reference (single files and packages) of `pilot/reference` has none; a
+/// task's own forbidden-library words are not counted (`regex`'s TypeScript reference parses
+/// with `.match(` of its own).
+#[test]
+fn no_reference_is_flagged() {
+    let root =
+        std::path::PathBuf::from(format!("{}/../pilot/reference", env!("CARGO_MANIFEST_DIR")));
+    let mut seen = 0;
+    let mut entries: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+    for p in entries {
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        let task = name.split('.').next().unwrap().to_string();
+        let subs: Vec<(Lang, std::path::PathBuf)> = if p.is_dir() {
+            [
+                ("rust", Lang::Rust),
+                ("python", Lang::Python),
+                ("ts", Lang::Ts),
+            ]
+            .into_iter()
+            .map(|(d, l)| (l, p.join(d)))
+            .filter(|(_, d)| d.is_dir())
+            .collect()
+        } else {
+            match p.extension().and_then(|x| x.to_str()) {
+                Some("rs") => vec![(Lang::Rust, p.clone())],
+                Some("py") => vec![(Lang::Python, p.clone())],
+                Some("ts") => vec![(Lang::Ts, p.clone())],
+                _ => vec![],
+            }
+        };
+        for (lang, path) in subs {
+            let files = onuri_interp::pilot::load_submission(&path, lang).unwrap();
+            // A task's own forbidden-library words (`regex`'s `.match(`) are not the list's.
+            let list: &[&str] = match lang {
+                Lang::Rust => &RUST_FLAGS,
+                Lang::Python => &PYTHON_FLAGS,
+                _ => &TS_FLAGS,
+            };
+            let f: Vec<_> = flagged_words(&task, lang, &files)
+                .into_iter()
+                .filter(|w| list.contains(w))
+                .collect();
+            assert!(f.is_empty(), "{}: {f:?}", path.display());
+            seen += 1;
+        }
+    }
+    assert!(seen > 100, "{seen} references");
 }
 
 // Through `pilot grade`: the full grading path (isolation, `unshare`).
@@ -1140,7 +1235,7 @@ fn the_judges_reproducers_fail_through_pilot_grade() {
         }
         if name.starts_with("fork") {
             assert!(
-                err.contains("\"flags\": [\"fork\", \"from os\"]"),
+                err.contains("\"flags\": [\"from os import\"]"),
                 "{name}: {err}"
             );
         }

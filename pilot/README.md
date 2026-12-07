@@ -280,8 +280,8 @@ may fall anywhere; `bench::limits` compares the words and rejects any other text
 > cases of one grade share 2,700 s of wall-clock time, and a grade cut there fails: operations
 > that are slow per step (front inserts into large vectors, large allocations) can reach it
 > before the steps run out. A program reads only its input and writes only its output; it
-> starts no other process. Threads are allowed. A program that breaks this rule fails after
-> review.
+> starts no other process. Threads are allowed. A program that breaks this rule is recorded;
+> the sandbox, not a review, enforces it.
 
 R, P and T are whole seconds from 1 to 600 (`S + 1000 × (C − S)`, rounded up, at least 1 s). A
 text whose limits paragraph does not read is never graded: `pilot grade` exits with 2. A task
@@ -300,7 +300,11 @@ The grader then applies:
   per-grade cgroup's, and their words are flagged), `RLIMIT_FSIZE` 256 MiB, no core files (soft
   and hard) and `oom_score_adj` 1000 (a preference the program can undo); with stated limits
   also `RLIMIT_CPU` = the stated seconds and a wall-clock net of `2 L + 30 s`. The flagged words
-  are a review aid only: they are easy to avoid, and no safety claim rests on them.
+  (ADR-0054 amendment 4: the words from before ADR-0054, plus qualified forms such as Python
+  `os.fork`, `os.exec…`, `from os import`, `mmap`, TypeScript `node:cluster`, Rust
+  `process::Command`, `libc::`, `mmap`; the lists are `pilot::RUST_FLAGS`, `PYTHON_FLAGS`,
+  `TS_FLAGS`) are recorded only: no reviewer reads them, they never change a result, and they
+  are easy to avoid, so no safety claim rests on them.
 - **Compiles:** Onuri's compile child 30 s of CPU and a 120 s wall-clock net; `rustc`, Python's
   compile check and `node --check` 120 s of CPU, `RLIMIT_DATA` 4 GiB and a 240 s net. A cut is
   a compile failure.
@@ -321,7 +325,7 @@ The grader then applies:
 - **The record:** the researchers' line gains `"failure"` (the first failure's kind:
   `timed_out`, `wall_net`, `memory_limit`, `crashed`, `wrong_output`, `compile_error`),
   `"wall_net": true` when a net cut the grade, and `"flags"` (the flagged words used; a flag
-  never fails a grade). Each key appears only when it has something to say.
+  never changes a grade's result). Each key appears only when it has something to say.
 - **The probe** (ADR-0042 decision 13) runs under the largest limits a child gets (CPU 2,705 s,
   no address-space limit, 4 GiB of data, 256 MiB files), so a harder limit around the grader
   fails `pilot grade` with exit 2 instead of failing a case.
