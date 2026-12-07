@@ -73,7 +73,10 @@ Layout of ATTEMPT (`work/` is the agent's `/work`; the rest only this script wri
   rounds/<n>/      the snapshot graded in round n, with its stdout and stderr
   agent.json       Claude Code's JSON result (tokens, cost, turns), in `agent` mode
   proxy.log        every connection the proxy allowed or refused
-  final.json       first-try and final grades on all cases, rounds used, rounds to pass
+  final.json       first-try and final grades on all cases, rounds used, rounds to pass;
+                   `harness_failure` names a grade the harness could not finish (the
+                   grader killed at GRADER_TIMEOUT, or its own deadline: `grade_timed_out`),
+                   whose `*_ok` is then null: never a failure of the language
 
 Environment:
   ONURI_NODE    Node.js directory (default ~/.nvm/versions/node/v24.11.1)
@@ -121,6 +124,10 @@ REQUEST = re.compile(r"[A-Za-z0-9_-]{1,64}\.req")
 MAX_FILES = 500
 MAX_BYTES = 16 << 20
 MAX_DEPTH = 16
+# Seconds one run of the grader may take before it is killed. The grader's own deadline
+# (`pilot::GRADE_DEADLINE`, 3,000 s) comes first and reports `grade_timed_out`; this is the
+# backstop. Either is a failure of the harness, not of the language (ADR-0042 decision 12).
+GRADER_TIMEOUT = 3600
 
 
 def node_dir():
@@ -702,8 +709,64 @@ def run_grader(attempt, sub, visible_only):
     cmd = grading_view(m["grader"], sub) + ["/opt/grader/grader", "grade", m["task"], m["lang"], "/sub"]
     if visible_only:
         cmd.append("--visible-only")
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=3600, env=host_env())
-    return p.stdout.strip(), p.stderr.strip()
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=GRADER_TIMEOUT, env=host_env())
+    return p.stdout.strip(), p.stderr.strip(), p.returncode
+
+
+def harness_failure(grade):
+    """Why `grade` (a parsed stdout line, or what `graded` made of a failed run) says nothing
+    about the program, or None: the grader passed its own deadline, met a fault of its own
+    (`harness_error`), or was killed or failed to run."""
+    if grade.get("harness_failure"):
+        return grade["harness_failure"]
+    if grade.get("grade_timed_out") is True:
+        return f"the grade passed the grader's deadline: {grade.get('error')}"
+    if grade.get("harness_error") is True:
+        return f"the grader met a fault of its own: {grade.get('error')}"
+    return None
+
+
+def classify(out, err, code):
+    """The grade a grader run gave, or why it is no grade (ADR-0042 decision 12): a run is a
+    grade only if the grader exited with 0 (every case passed) or 1 (a case failed or no
+    compile) and its first stdout line is a JSON object with boolean `compiled` and `ok`.
+    Anything else (exit 2: no isolation, usage, unreadable submission; 3: past the deadline or
+    a fault of the grader; a crash, a kill, or a line that does not parse) is a failure of the
+    harness. Returns (grade, why-or-None)."""
+    g = parse_grade(out)
+    line = (isinstance(g, dict) and isinstance(g.get("compiled"), bool)
+            and isinstance(g.get("ok"), bool))
+    if line and code in (0, 1):
+        # The grader prints exactly one line, and exits with 0 only when every case passed.
+        # Anything else was written by the submission (a native program that reached the
+        # grader's stdout) or is a grader bug: the program's failure, never a pass and never
+        # a harness failure, which a submission could otherwise choose (review round 2 of
+        # PR #216). `bench-hidden` exits 0 on a failed grade too, which stays a failure.
+        if "\n" in out or (g["ok"] and code != 0):
+            g = dict(g, ok=False, grade_mismatch=f"stdout is not one grade line agreeing with exit status {code}")
+        return g, harness_failure(g)
+    if line and code == 3 and harness_failure(g):
+        # Past the deadline or a fault of the grader: the line says which.
+        return g, harness_failure(g)
+    why = f"the grader gave no grade (exit status {code}): {err[:500]}"
+    return {"ok": None, "harness_failure": why}, why
+
+
+def graded(attempt, sub):
+    """Grade `sub` on every case: the parsed stdout and stderr lines. A grader that is killed
+    at GRADER_TIMEOUT or cannot run gives `{"harness_failure": ...}` instead of raising, so
+    `final` always writes final.json."""
+    try:
+        out, err, code = run_grader(attempt, sub, False)
+    except subprocess.TimeoutExpired:
+        why = f"the grader was killed after {GRADER_TIMEOUT} s"
+        return {"ok": None, "harness_failure": why}, {"harness_failure": why}
+    except Exception as e:  # noqa: BLE001 - a grader that cannot run is the harness's failure
+        why = f"the grader failed: {type(e).__name__}: {e}"[:500]
+        return {"ok": None, "harness_failure": why}, {"harness_failure": why}
+    g, why = classify(out, err, code)
+    detail = parse_grade(err) if not g.get("harness_failure") else {"harness_failure": why, "stderr": err[:500]}
+    return g, detail
 
 
 def grade_round(attempt, lock=threading.Lock()):
@@ -722,10 +785,12 @@ def grade_round(attempt, lock=threading.Lock()):
             shutil.rmtree(snap, ignore_errors=True)
             return json.dumps({"error": f"not graded (no round used): {type(e).__name__}: {e}"[:500]})
         try:
-            out, err = run_grader(attempt, os.path.join(snap, "sub"), True)
+            out, err, code = run_grader(attempt, os.path.join(snap, "sub"), True)
         except Exception as e:  # noqa: BLE001 - a grader timeout uses the round
-            out, err = json.dumps({"error": f"the grader failed: {type(e).__name__}"}), str(e)
-        for name, text in (("stdout", out), ("stderr", err), ("time", time.strftime("%Y-%m-%dT%H:%M:%S%z"))):
+            out, err, code = json.dumps({"error": f"the grader failed: {type(e).__name__}"}), str(e), None
+        # The exit status is kept, so `final` can tell a round the harness could not grade.
+        for name, text in (("stdout", out), ("stderr", err), ("code", str(code)),
+                           ("time", time.strftime("%Y-%m-%dT%H:%M:%S%z"))):
             with open(os.path.join(snap, name), "w") as f:
                 f.write(text + "\n")
         return out or json.dumps({"error": "the grader printed nothing"})
@@ -917,29 +982,51 @@ def final_attempt(attempt):
         shutil.rmtree(fdir, ignore_errors=True)
         res = {"final": {"ok": False, "error": f"not graded: {type(e).__name__}: {e}"[:500]}}
     else:
-        out, err = run_grader(attempt, os.path.join(fdir, "sub"), False)
-        res = {"final": parse_grade(out), "final_detail": parse_grade(err)}
+        res = dict(zip(("final", "final_detail"), graded(attempt, os.path.join(fdir, "sub"))))
     # First try: the program as the agent first submitted it to the grader, or the final one if
     # it never ran the grader.
     if rounds:
-        out, err = run_grader(attempt, os.path.join(rdir, str(rounds[0]), "sub"), False)
-        res["first_try"], res["first_try_detail"] = parse_grade(out), parse_grade(err)
+        res["first_try"], res["first_try_detail"] = graded(attempt, os.path.join(rdir, str(rounds[0]), "sub"))
     else:
         res["first_try"] = res["final"]
     res["rounds_used"] = len(rounds)
     res["rounds_to_pass"] = 6
+    # Rounds the harness could not grade (the grader killed, failed or past its deadline): the
+    # agent saw an error that says nothing about its program.
+    res["harness_rounds"] = []
     for n in rounds:
         with open(os.path.join(rdir, str(n), "stdout")) as f:
-            if parse_grade(f.read().strip()).get("ok") is True:
-                res["rounds_to_pass"] = n
-                break
+            out = f.read().strip()
+        try:
+            with open(os.path.join(rdir, str(n), "code")) as f:
+                c = f.read().strip()
+            code = int(c) if c.lstrip("-").isdigit() else None
+        except FileNotFoundError:
+            # A round graded before the exit status was kept: its line decides.
+            g0 = parse_grade(out)
+            code = 0 if isinstance(g0, dict) and g0.get("ok") is True else 1
+
+        g, why = classify(out, "", code)
+        if why:
+            res["harness_rounds"].append(n)
+        if g.get("ok") is True:
+            res["rounds_to_pass"] = n
+            break
     if res["rounds_to_pass"] == 6 and not rounds and res["final"].get("ok") is True:
         res["rounds_to_pass"] = 0
-    res["final_ok"] = res["final"].get("ok") is True
-    res["first_try_ok"] = res["first_try"].get("ok") is True
+    # A grade the harness could not finish has `*_ok` null and is named in `harness_failure`:
+    # a summary counts it apart, never as a failed attempt of the language (ADR-0042 decision 12).
+    failures = []
+    for key in ("final", "first_try"):
+        why = harness_failure(res[key])
+        res[f"{key}_ok"] = None if why else res[key].get("ok") is True
+        if why:
+            failures.append(f"{key}: {why}")
+    res["harness_failure"] = "; ".join(failures) or None
     with open(os.path.join(attempt, "final.json"), "w") as f:
         json.dump(res, f, indent=1)
-    print(json.dumps({k: res[k] for k in ("final_ok", "first_try_ok", "rounds_used", "rounds_to_pass")}))
+    print(json.dumps({k: res[k] for k in ("final_ok", "first_try_ok", "rounds_used", "rounds_to_pass",
+                                           "harness_failure")}))
     return 0
 
 

@@ -52,6 +52,38 @@ def sandbox(*args, check=True):
     return p
 
 
+def verdict_of(results):
+    """The guard's verdict on the attempts' `results`, the attempts that passed, and the tasks
+    whose attempt is a harness failure.
+
+    A run that broke, or a final grade the harness could not finish (`final.json`'s
+    `final_ok` null, `harness_failure` says why: the grader killed at its timeout or past its
+    own deadline), is not a
+    failure of the model or the language: it is counted apart, the verdict is `incomplete`,
+    and the task runs again (ADR-0042 decision 12)."""
+    passed = sum(r["final_ok"] is True for r in results)
+    errors = [r["task"] for r in results if "error" in r]
+    # The verdict goes by `final_ok` alone: a first try the harness could not grade stays in
+    # the attempt's `harness_failure` without making the guard incomplete.
+    harness = [r["task"] for r in results if "error" not in r and r["final_ok"] is None]
+    if any(r["isolated"] is False for r in results):
+        verdict = "invalid: an attempt was not isolated"
+    elif errors or harness:
+        parts = []
+        if errors:
+            parts.append(f"the runner failed on {', '.join(errors)}")
+        if harness:
+            parts.append(f"the grader did not finish on {', '.join(harness)}")
+        verdict = f"incomplete: {'; '.join(parts)} (harness failures, not counted as failed)"
+    elif passed == len(results):
+        verdict = "ceiling: make the tasks harder and run the guard again"
+    elif passed == 0:
+        verdict = "floor: make the tasks easier and run the guard again"
+    else:
+        verdict = "proceed to the pilot"
+    return verdict, passed, errors + harness
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("tasks", nargs="+")
@@ -124,6 +156,7 @@ def main():
                 "first_try_ok": fin["first_try_ok"],
                 "rounds_used": fin["rounds_used"],
                 "rounds_to_pass": fin["rounds_to_pass"],
+                "harness_failure": fin.get("harness_failure"),
                 "wall_s": round(time.time() - start, 1),
                 "usage": agent.get("usage"),
                 "cost_usd": agent.get("total_cost_usd"),
@@ -135,27 +168,16 @@ def main():
                     isolated = json.load(f).get("ok")
             except (OSError, ValueError):
                 pass
-            r = {"task": name, "kind": kind, "isolated": isolated, "final_ok": False,
-                 "first_try_ok": False, "error": f"{type(e).__name__}: {e}"[:500]}
+            r = {"task": name, "kind": kind, "isolated": isolated, "final_ok": None,
+                 "first_try_ok": None, "error": f"{type(e).__name__}: {e}"[:500]}
         results.append(r)
         print(json.dumps(r), flush=True)
 
-    passed = sum(r["final_ok"] for r in results)
-    errors = [r["task"] for r in results if "error" in r]
-    if any(r["isolated"] is False for r in results):
-        verdict = "invalid: an attempt was not isolated"
-    elif errors:
-        # A run that broke is not a model failure: fix it and run those tasks again.
-        verdict = f"incomplete: the runner failed on {', '.join(errors)} (recorded as failed)"
-    elif passed == len(results):
-        verdict = "ceiling: make the tasks harder and run the guard again"
-    elif passed == 0:
-        verdict = "floor: make the tasks easier and run the guard again"
-    else:
-        verdict = "proceed to the pilot"
+    verdict, passed, failures = verdict_of(results)
     summary = {
         "verdict": verdict,
-        "final_success": f"{passed}/{len(results)}",
+        "final_success": f"{passed}/{len(results) - len(failures)}",
+        "harness_failures": failures,
         "model": a.model,
         "mechanism": "bubblewrap namespace sandbox (bench/stage2/sandbox.py); see each check.json",
         "fake_agent": bool(a.fake_agent),
