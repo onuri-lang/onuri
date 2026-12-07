@@ -30,7 +30,7 @@ The rule `length_loan_conflict`, RFC-0013 §5.9.1 and the changed sentence of §
 
 ### 2. Issue #174's "done when" is reworded
 
-From "the reading is recorded in an ADR; the rule runs in `front::loans` …" to: **the generated collections are validated to N elements with adversarial re-entry and drop accounting, and the mutation survivors that change behaviour are 0.** N is 3 in CI and 4 in the nightly variant; raising it is free, lowering it needs an ADR.
+From "the reading is recorded in an ADR; the rule runs in `front::loans` …" to: **the generated collections are validated to N elements with adversarial re-entry and drop accounting, and the mutation survivors that change behaviour are 0.** N is 3 in CI and 4 in a manual run (`--n 4`); no workflow runs the deep variant (`--n 4 --deep`, an ignored test), and it has not completed a full run (decision 3). Raising N is free, lowering it needs an ADR.
 
 **Where this stands.** Agreement: met (decision 3). Survivors: not yet shown to be 0. Every survivor that was read changes nothing a program can observe, but not every survivor was read (decision 4 has the numbers). #174 stays open for that.
 
@@ -39,8 +39,9 @@ From "the reading is recorded in an ADR; the rule runs in `front::loans` …" to
 Test-only, no solver, no new dependency.
 
 - **Drivers.** One source program per configuration: a collection kind (`Vec`, `FixedVec`, `Map`, `FixedMap`, `FixedString`, `Ring`) with an element class (a scalar; a two-slot struct; a resource; `Option` of a resource; a nested collection, `Vec<Vec<u32>>` or `FixedVec<FixedVec<Conn, 2>, N>`), as two instances so that the second has another length than the first. The heap kinds also run in the tight growth mode, with an injected maximum capacity of N (`borrowck::test_only_max_cap`, for the `max_cap` paths of `grow`, `reserve` and `Map.rebuild`), and under a heap limit that lets the first buffer in and refuses the next (the failure paths of `try_push`, `try_reserve`, `try_insert`). The fixed kinds also run as globals. A driver reads commands from a tape and calls the method each names.
-- **Cases.** For every state up to N elements (and a "stale" variant in which a slot above the length once held a value): every method the kind has, with every argument in range and one past it, on either instance. Each case of a driver with locals runs twice: once with a final dump of both collections, once leaving them to their drop glue.
-- **Re-entry.** In a driver with globals whose elements have destructors, at each destructor call a case makes, a scripted destructor performs every public method on the same global (arguments up to N + 1) and some on the second global; the nightly variant performs every sequence of two.
+- **Cases.** For every state up to N elements (and a "stale" variant in which a slot above the length once held a value): every method the kind has that a driver calls (the methods not driven are listed below), with every argument in range and one past it, on either instance. Each case of a driver with locals runs twice: once with a final dump of both collections, once leaving them to their drop glue.
+- **Not driven:** `Vec::try_with_capacity`, `Vec::with_capacity`, `Map::capacity`, `Map::with_capacity`, `Map::new_unseeded`, `Map::with_capacity_unseeded` and `FixedString::capacity`. `Ring` has no generated function, so it has agreement cases only and no mutants.
+- **Re-entry.** In a driver with globals whose elements have destructors, at each destructor call a case makes, a scripted destructor performs every public method on the same global (arguments up to N + 1) and some on the second global; the deep variant (not run by any workflow) performs every sequence of two.
 - **The model** is plain Rust: element ids in order, a capacity, a drop log. It is compared with the run on: every result, the final contents of both instances, the order of every destructor call (so each value is dropped exactly once, in the model's order), how the run ended (done, or a trap the language allows), and the heap slots live at the end (a leak). Every run is under the debug checks with the drop accounting of decision 5.
 - **Where it runs.** On the interpreter. The x64 back end is not added: the functions under test are IR, the back ends run the same IR and are compared with the interpreter by the adversarial corpus (`tests/adversarial`, five back ends) and the differential fuzzers, and a second pass would test code generation, which is not the question here.
 
@@ -50,9 +51,9 @@ Test-only, no solver, no new dependency.
 |---|---|---|---|---|
 | CI (`cargo test -p onuri-fuzz-borrow --test model`, N = 3, with the mutant sample of decision 4) | 74 | 94,732 | 0 | 3 min 13 s inside the full workspace run (test profile; about 15 CPU-minutes) |
 | N = 4 (`oir-fuzz-borrow model --n 4`) | 74 | 151,099 | 0 | 1 min 46 s (10 CPU-minutes) |
-| Nightly (`--n 4 --deep`; the ignored test) | 47 of 74 finished | 3,596,495 | 0 | not finished: see below |
+| Deep (`--n 4 --deep`; the ignored test; no workflow runs it) | 47 of 74 finished | 3,596,495 | 0 | not finished: see below |
 
-The nightly variant was stopped after 25 minutes on 8 threads with 43 drivers done (2,343,875 runs). The global drivers with destructors were then run one each: `FixedVec<Res>` 694,536 runs in 20 min, `FixedVec<Option<Res>>` 512,795 in 17 min, `FixedMap<Res>` 22,745 and `FixedMap<Option<Res>>` 22,544 in under 2 min each, all agreeing, with every two-command re-entry script. `FixedVec<FixedVec<Conn, 2>, 4>` as a global did not finish in 25 minutes, and 26 other drivers (mostly `Map`) were not reached. The whole variant is an hour or more of an 8-core machine; its exact size is not measured.
+The deep variant has not completed a full run. It was stopped after 25 minutes on 8 threads with 43 of 74 drivers done (2,343,875 runs). The N = 4 figure quoted above is from the non-deep run (`--n 4`). The global drivers with destructors were then run one each: `FixedVec<Res>` 694,536 runs in 20 min, `FixedVec<Option<Res>>` 512,795 in 17 min, `FixedMap<Res>` 22,745 and `FixedMap<Option<Res>>` 22,544 in under 2 min each, all agreeing, with every two-command re-entry script. `FixedVec<FixedVec<Conn, 2>, 4>` as a global did not finish in 25 minutes, and 26 other drivers (mostly `Map`) were not reached. The whole variant is an hour or more of an 8-core machine; its exact size is not measured.
 
 - **To revert:** delete the two files; #174 is open again as written.
 
@@ -61,7 +62,7 @@ The nightly variant was stopped after 25 minutes on 8 threads with 43 drivers do
 A validation that passes says little unless it fails on wrong generators.
 
 - **The holes of the reviews** are fixed regression mutants: `fuzz-borrow/tests/data/holes/` holds the two of round 1 (three scripts) and the eight of round 2 (fourteen scripts) as edit scripts of a generated function, with the programs they were found on. `the_model_kills_the_holes_of_the_reviews` applies each to the driver with that function and requires a case that disagrees with the model. All seventeen are killed with at most two elements.
-- **The mutation mode** `oir-fuzz-borrow mutate --model` changes one generated function of a driver in one of sixteen ways (a shrinking store or call before an access, the same with the index laundered through a slot or `not(not(i))` or the base one step away, a hoisted or dropped length load, a length store moved behind a call, another header field for the length, a `grow` call, a deleted store, copy or bounds check, a constant off by one, a comparison off by one) and runs the driver's suite. A mutant no case kills is a survivor and is written out. `the_model_kills_the_mutants_of_the_generators` runs a fixed sample in CI.
+- **The mutation mode** `oir-fuzz-borrow mutate --model` changes one generated function of a driver in one of sixteen ways (a shrinking store or call before an access, the same with the index laundered through a slot or `not(not(i))` or the base one step away, a hoisted or dropped length load, a length store moved behind a call, another header field for the length, a `grow` call, a deleted store, copy or bounds check, a constant off by one, a comparison off by one) and runs the driver's suite. A mutant no case kills is a survivor and is written out. `the_generated_collections_agree_with_the_model_and_their_mutants_do_not` runs a fixed sample in CI.
 - **`generated_writes_shared`** (issue #200, found by the mutation mode) stays in the IR check: a generated function has no source signature to be checked against, so a body that may write through an argument its call lends as shared is an error at the call.
 - The mode's first form (`oir-fuzz-borrow mutate PATH…`: does the IR check reject the mutant, does it fault under the debug checks) is kept as a report. With no static rule, "accepted and faults" is expected there.
 
@@ -109,12 +110,25 @@ Round 2's eighth hole, which every earlier form of the oracle called clean, is a
 
 ADR-0049 was written by the decision agent in parallel and confirms the same choice with amendments. This implementation differs from it in these points, which are for the decision agent to accept or to send back:
 
-- **Scope shape** (ADR-0049 decision 2: every sequence of up to 4 method calls on up to 3 elements). This validation reaches every state up to N elements by a setup and then runs every single method on it (every pair in the nightly variant), with re-entry scripts of one command (two nightly). States are covered exhaustively; call sequences of length 3 and 4 are not.
+- **Scope shape** (ADR-0049 decision 2: every sequence of up to 4 method calls on up to 3 elements). This validation reaches every state up to N elements by a setup and then runs every single method on it (every pair in the deep variant, which no workflow runs), with re-entry scripts of one command (two in the deep variant). States are covered exhaustively; call sequences of length 3 and 4 are not.
 - **Who wrote the model** (decision 2: an agent that has not read the generators, from RFC-0007). This model was written by the agent that had read them. The mutation results are the evidence that it does not copy their mistakes; an independent second model is owed.
 - **"0 unkilled behaviour-changing mutants"** (decision 2): not shown yet (decision 4 above).
 - **One pull request** (decision 1: each kept part as its own). #186 is closed; the kept parts and the validation are one pull request, because the validation's tests use the mutation mode and the oracle, and the mutation mode's judge is the model.
 - **The pre-#71 `truncate` and the edited `swap`** are must-kill mutants of the validation, as decision 1 says (`r1_h1_*`, `r1_h2_*`), not IR tests of the check.
+- **Debug checks:** the model runs enable the debug checks but not the loan tracker, where ADR-0049 asks for both.
+- **Global drop glue:** no driver drops a whole global in place, so global drop glue under re-entry is not run.
+- **Campaign shape:** the mutation campaign is a sample per family, not every method with all its mutation kinds, and ill-formed draws are skipped (in the four Map families 72 of each 160 draws).
+- **Condition 2's claim test:** the two `Fixed`-type forms of RFC §6.3 (ADR-0049 condition 2) were checked by hand and are not in the claim test, and the claim test accepts any IR error rather than `borrow_conflict` specifically.
 - **Not done here:** decision 3 (no elided bounds check on a length that may have changed, with its measurement), decision 4 (the RFC amendment by its process; this ADR adds an "as implemented" note only), and the converse of `generated_writes_shared` (entry condition 3).
+
+## Known gaps found in review
+
+- Capacity-limit boundary cases use `0x7fff_ffff` rather than each element's real maximum, so `need > maxc` to `>=` survives on the plain text.
+- Map index-table sizing is invisible at N <= 4 (the smallest table has 8 slots).
+- Two failure paths no driver reaches: in tight mode `Map.rebuild` zeroes the table size before its `try` allocation, and `grow` on the `max_cap` text sets the capacity to 0 before allocating.
+- Survivor keys are positional and hold no hash of the function text.
+- Nothing ties `Vec.truncate`'s safety to the rule that forbids a global `Vec` of resources.
+- The CI mutant sample changes whenever a generator or the lowering changes.
 
 ## The record of ADR-0036 (PR #186, not merged)
 
@@ -127,7 +141,7 @@ ADR-0036 read §5.9 as a static rule, `length_loan_conflict`: a length loaded fr
 
 ## Consequences
 
-- #174 closes with this ADR's pull request. #200 is met for the direction it names; #201's three items are met in the oracle.
+- #174 stays open until the criterion of ADR-0049 is met (see the list in the comment on issue #174 dated 2026-12-07). #200 is met for the direction it names; #201's three items are met in the oracle.
 - Stage 4 (M2) no longer waits for a length rule. It leans on fact 1 of Context; the test named there fails if that fact stops being true.
 - **Checked for stage 4** with the view forms a test build can enable (the old checker off): `&fv[0..h(&mut fv)]` on a `FixedVec` and `for x in &fv` with a body that clears `fv` (the loop reads the length once and has no bounds check, O6) are rejected by the IR check with `borrow_conflict`, by the view pointer's loan; `fv[h(&mut fv)]` is accepted and checked against the length read after `h` (it traps); `let n = h(&mut fv); &fv[0..n]` traps at the range check. No source verdict depends on a length rule. Views of `Vec` and `Map` do not lower in any test mode yet ("cannot be viewed"), so the same check for the heap kinds is owed when stage 4 enables them.
 - The generators carry a proof obligation that only tests discharge. A new generated method needs a command in the drivers and a line in the model, or the mutation test fails on its mutants.
