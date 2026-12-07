@@ -7,8 +7,10 @@
 //! [`decode`] reads bytes it does not trust: every length is checked against the bytes left,
 //! types nest at most [`MAX_TYPE_DEPTH`] deep, and anything malformed (a bad tag, a bool other
 //! than 0 or 1, text that is not UTF-8, bytes left over) is an error, never a panic. It
-//! checks the form only: a decoded module must still pass `check::verify` and `check::check`
-//! before it is run, as the grader's case child does.
+//! checks the form only: a decoded module must still pass `check::verify` before it is run,
+//! which `Machine::new` does. The grader's case child runs no `check::check` on it: the module
+//! passed `check::check` in the compile child that wrote it (ADR-0042 decision 9, "What the
+//! case child trusts").
 //!
 //! Every match below names each variant, so a new field or variant of the IR does not compile
 //! until it has a place here; `decode(&encode(m)) == m` for every module

@@ -229,8 +229,11 @@ It exits with 0 when every case passed, 1 when a case failed or the program did 
 on a usage error, an unreadable submission, or when it cannot isolate its child processes (it
 then grades nothing: it never grades in its own process; ADR-0042 decision 13), and 3 when the
 grade passed its deadline of 3,000 s (`pilot::GRADE_DEADLINE`, compile and every case
-together): both lines then end with `"grade_timed_out": true`, a failure of the grader and not
-of the program, which a harness counts apart (ADR-0042 decision 12).
+together; both lines then end with `"grade_timed_out": true`) or the grader met a fault of its
+own (a child it could not start, a compiled module it could not write or read; `"harness_error":
+true`): a failure of the grader and not of the program, which a harness counts apart (ADR-0042
+decision 12). The grade's temp directory is made new with mode 0700 (an existing one is never
+used).
 
 Onuri cases run one per child process of `pilot`, with the same 30 s limit per case as the other
 languages: a program that never ends or overflows the stack fails that case, and after a timeout

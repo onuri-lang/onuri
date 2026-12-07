@@ -167,8 +167,14 @@ never passed). A grade the harness could not finish (the grader killed after
 `GRADER_TIMEOUT` = 3,600 s, a grader that cannot run, or a grade past the grader's own
 deadline of 3,000 s, `"grade_timed_out": true`) has its `final_ok` or `first_try_ok` **null**,
 and `harness_failure` says which and why (null otherwise); `harness_rounds` lists the fix
-rounds the harness could not grade. Such an attempt is a failure of the harness, never of the
-language: report it apart and run it again (ADR-0042 decision 12). `guard.py` does
+rounds the harness could not grade. A grader run is a grade only if it exited with 0 or 1 and
+printed a grade line (`compiled` and `ok`); exit 2 (no isolation), 3 (`grade_timed_out`, or
+`harness_error`: a fault of the grader, such as a child it could not start), a crash or a kill
+is the harness's. Such an attempt is a failure of the harness, never of the language: report
+it apart and run it again (ADR-0042 decision 12). An attempt whose grade ends past the
+deadline is not tallied: grading it again gives the same result, so it is reported by count,
+per language, in the run's record and goes to the decision agent. A program within every
+stated limit can reach the deadline: `regex` (107 cases of 30 s) is bounded at 3,240 s. `guard.py` does
 (`harness_failures`, verdict `incomplete`). `python3 bench/stage2/test_stage2.py`
 tests this without a sandbox. `agent.json` gives tokens, cost and turns as Claude Code reports them, and
 `wall_s`. Attempts of hidden tasks are stored in the harness, as ADR-0008 decision 2 says.
