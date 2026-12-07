@@ -520,8 +520,9 @@ fn a_freed_heap_object_gives_its_storage_back() {
     }
 }
 
-/// The stack objects of calls that returned are kept, so a run's memory grows with its calls.
-/// The run's memory limit ends it with an error instead of exhausting the host.
+/// The run's memory limit ends a run that holds too much with an error instead of
+/// exhausting the host. A call's stack objects are given back when it returns (#211), so
+/// only what the live calls hold counts.
 #[test]
 fn the_memory_limit_ends_a_run_that_keeps_too_much() {
     // The reviewer's source program: a `Vec` of 4,000,000 elements per turn, dropped at the
@@ -535,9 +536,21 @@ fn the_memory_limit_ends_a_run_that_keeps_too_much() {
     vm.step_limit = Some(1_000_000);
     vm.run_entry().unwrap();
     assert!(vm.mem_slots() < 4_100_000, "{}", vm.mem_slots());
-    // A callee with a large local, called in a loop: every call keeps its array.
+    // A callee with a large local, called in a loop: each call gives its array back. Before
+    // #211 every call kept it, and the 42nd call met the limit.
     let m = compile_with(
-        "fn f(i: u32) -> u32 {\n    var a = [0u32; 100000];\n    a[0] = i;\n    return a[0];\n}\n#[entry]\nfn main() {\n    var i = 0u32;\n    while i < 4000000000 {\n        i = f(i) + 1;\n    }\n}\n",
+        "fn f(i: u32) -> u32 {\n    var a = [0u32; 100000];\n    a[0] = i;\n    return a[0];\n}\n#[entry]\nfn main() {\n    var i = 0u32;\n    while i < 60 {\n        i = f(i) + 1;\n    }\n}\n",
+        Candidate::A,
+    )
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let mut vm = Machine::new(&m, TaskHost::new(vec![])).unwrap();
+    vm.step_limit = Some(2_000_000_000);
+    vm.mem_limit = Some(1 << 22);
+    vm.run_entry().unwrap();
+    assert!(vm.mem_slots() < 100, "{}", vm.mem_slots());
+    // The same local in calls that are all live at once (a recursion 60 deep) passes it.
+    let m = compile_with(
+        "fn f(i: u32) -> u32 {\n    var a = [0u32; 100000];\n    a[0] = i;\n    if i == 0 {\n        return a[0];\n    }\n    return f(i - 1) + a[0];\n}\n#[entry]\nfn main() {\n    let x = f(60);\n}\n",
         Candidate::A,
     )
     .unwrap_or_else(|d| panic!("{}", d.to_json()));

@@ -39,10 +39,14 @@ pub enum Val {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Loc {
-    /// Slot `idx` of memory object `obj`. Arrays are flattened into slots.
+    /// Slot `idx` of memory object `obj`. Arrays are flattened into slots. `epoch` is the
+    /// generation of the record `obj` the pointer was made for: the record of a stack object
+    /// is reused for a new object after its call returns, and a pointer of an older
+    /// generation is `use after return` (#211).
     Obj {
         obj: usize,
         idx: u64,
+        epoch: u32,
     },
     Mmio(u64),
 }
@@ -202,6 +206,9 @@ impl From<Diag> for Fault {
 struct Obj {
     slots: Vec<Option<Val>>,
     freed: bool,
+    /// How many objects this record held before the one it holds now ([`Loc::Obj`]'s `epoch`):
+    /// a stack object's record is reused once its call returned ([`Memory::release`]).
+    epoch: u32,
     /// A `rodata` global: every store into it is an error.
     readonly: bool,
     /// Returned by `heap.alloc*`: the only objects `heap.free` accepts.
@@ -345,8 +352,15 @@ impl TyCache {
 /// Program memory: stack, heap and global objects. Hosts read and write it through extern pointer arguments.
 #[derive(Default)]
 pub struct Memory {
-    // ponytail: objects are never reclaimed; fine for small stage-0 programs, add frame-scoped stacks when long-running loops allocate.
     objs: Vec<Obj>,
+    /// The stack objects of the calls that are running, innermost last (#211). A call gives
+    /// back those it made when it returns ([`Memory::release`]). Empty under the debug
+    /// checks, which free a call's stack objects themselves and keep their records.
+    stack: Vec<usize>,
+    /// Records of stack objects whose call returned, each with its generation already moved
+    /// on: the next object takes one of them instead of a new record, so the records of a
+    /// run are at most as many as the objects it holds at once (plus heap tombstones).
+    spare: Vec<usize>,
     /// The fuzzer's debug checks ([`Machine::enable_debug_checks`]); `None` in a normal run.
     dbg: Option<Box<dbg::Dbg>>,
     /// Work that is not an instruction, for the pace of the deadline check
@@ -389,15 +403,73 @@ fn leaf_tys<'t>(t: &'t Ty, out: &mut Vec<&'t Ty>) {
 impl Memory {
     fn alloc(&mut self, n: u64, init: Option<Val>) -> usize {
         self.work += n;
+        // A record given back by a call that returned holds the new object: its generation
+        // has moved on, so the pointers to the object it held before stay dead.
+        if let Some(obj) = self.spare.pop() {
+            self.retained += n;
+            let o = &mut self.objs[obj];
+            o.slots = vec![init; n as usize];
+            o.freed = false;
+            o.readonly = false;
+            o.heap = false;
+            o.ty = None;
+            return obj;
+        }
         self.retained += n + OBJ_RECORD_SLOTS;
         self.objs.push(Obj {
             slots: vec![init; n as usize],
             freed: false,
+            epoch: 0,
             readonly: false,
             heap: false,
             ty: None,
         });
         self.objs.len() - 1
+    }
+
+    /// What a new object's record adds to the memory held: nothing when it reuses a record
+    /// a returned call gave back ([`Memory::alloc`]).
+    fn record_slots(&self) -> u64 {
+        if self.spare.is_empty() {
+            OBJ_RECORD_SLOTS
+        } else {
+            0
+        }
+    }
+
+    /// A pointer to slot 0 of object `obj` as it is now.
+    fn ptr_to(&self, obj: usize, pointee: Arc<Ty>) -> Val {
+        Val::Ptr {
+            loc: Loc::Obj {
+                obj,
+                idx: 0,
+                epoch: self.objs[obj].epoch,
+            },
+            volatile: false,
+            pointee,
+            tag: 0,
+        }
+    }
+
+    /// The calls that made the stack objects past the first `mark` returned: their storage is
+    /// given back and their records are reused (#211). Each record's generation moves on, so a
+    /// pointer to an object a returned call made is `use after return` from now on, whichever
+    /// object its record holds later. A record whose generation would wrap is retired (kept,
+    /// never reused), so no two objects of a record ever share a generation.
+    fn release(&mut self, mark: usize) {
+        while self.stack.len() > mark {
+            let obj = self.stack.pop().unwrap();
+            let o = &mut self.objs[obj];
+            self.retained -= o.slots.len() as u64;
+            o.slots = Vec::new();
+            o.ty = None;
+            if let Some(g) = o.epoch.checked_add(1) {
+                o.epoch = g;
+                self.spare.push(obj);
+            } else {
+                o.freed = true;
+            }
+        }
     }
 
     /// [`Memory::alloc`] of one value of type `t`, whose layout the object remembers.
@@ -445,13 +517,17 @@ impl Memory {
             }
         }
         let Val::Ptr {
-            loc: Loc::Obj { obj, idx },
+            loc: Loc::Obj { obj, idx, epoch },
             ..
         } = p
         else {
             return None;
         };
         let o = &self.objs[*obj];
+        // A stack object of a call that returned: an access is `use after return`.
+        if o.epoch != *epoch {
+            return None;
+        }
         let t = o.ty.as_ref()?;
         // A freed heap object has given its slots back; its type still says how many it had.
         let len = match t {
@@ -472,7 +548,7 @@ impl Memory {
     fn resolve(&self, p: &Val, off: u64) -> Result<(usize, usize), String> {
         match p {
             Val::Ptr {
-                loc: Loc::Obj { obj, idx },
+                loc: Loc::Obj { obj, idx, epoch },
                 volatile,
                 ..
             } => {
@@ -480,6 +556,11 @@ impl Memory {
                     return Err("plain access through a volatile pointer (E7)".into());
                 }
                 let o = &self.objs[*obj];
+                // The record has held another object since (or holds none now): the call that
+                // made the object this pointer points into returned (#211).
+                if o.epoch != *epoch {
+                    return Err(USE_AFTER_RETURN.into());
+                }
                 if o.freed {
                     if self
                         .dbg
@@ -490,6 +571,11 @@ impl Memory {
                             "debug check: use after scope end (a stack object of a call that returned)"
                                 .into(),
                         );
+                    }
+                    // A retired record ([`Memory::release`]): only a heap object is freed
+                    // otherwise.
+                    if !o.heap {
+                        return Err(USE_AFTER_RETURN.into());
                     }
                     return Err("use after free".into());
                 }
@@ -540,12 +626,7 @@ impl Memory {
         for (k, v) in vals.into_iter().enumerate() {
             self.objs[obj].slots[k] = Some(v);
         }
-        Val::Ptr {
-            loc: Loc::Obj { obj, idx: 0 },
-            volatile: false,
-            pointee: elem,
-            tag: 0,
-        }
+        self.ptr_to(obj, elem)
     }
 
     /// Copy the slot `off` places after `src` to the same place after `dst`. An uninitialized
@@ -600,7 +681,7 @@ impl Memory {
             };
             let (obj, idx, hi, parent) = match &args[k] {
                 Val::Ptr {
-                    loc: Loc::Obj { obj, idx },
+                    loc: Loc::Obj { obj, idx, .. },
                     pointee,
                     tag,
                     ..
@@ -638,7 +719,7 @@ impl Memory {
     /// The slots `p` points at: one value of its pointee type, cut to its object.
     fn dbg_pointee(&self, p: &Val) -> Option<(usize, usize, usize)> {
         let Val::Ptr {
-            loc: Loc::Obj { obj, idx },
+            loc: Loc::Obj { obj, idx, .. },
             pointee,
             ..
         } = p
@@ -661,7 +742,7 @@ impl Memory {
     /// nested ones included). RFC-0013 §5.4, a deep access.
     fn dbg_under(&self, p: &Val, n: u64) -> Vec<(usize, usize, usize)> {
         let Val::Ptr {
-            loc: Loc::Obj { obj, idx },
+            loc: Loc::Obj { obj, idx, .. },
             pointee,
             ..
         } = p
@@ -709,7 +790,10 @@ impl Memory {
                     return;
                 };
                 let Some(Some(Val::Ptr {
-                    loc: Loc::Obj { obj: b, idx: bi },
+                    loc:
+                        Loc::Obj {
+                            obj: b, idx: bi, ..
+                        },
                     ..
                 })) = self.objs[obj].slots.get(at)
                 else {
@@ -739,7 +823,10 @@ impl Memory {
                 if n.starts_with("Map<")
                     && let Some(store) = fs.first()
                     && let Some(Some(Val::Ptr {
-                        loc: Loc::Obj { obj: b, idx: bi },
+                        loc:
+                            Loc::Obj {
+                                obj: b, idx: bi, ..
+                            },
                         ..
                     })) = self.objs[obj].slots.get(at + slots(store) as usize)
                     && self.objs[*b].heap
@@ -768,7 +855,7 @@ impl Memory {
     fn dbg_adopt(&mut self, v: &Val, by: u32) {
         let base = |m: &Memory, v: &Val| match v {
             Val::Ptr {
-                loc: Loc::Obj { obj, idx: 0 },
+                loc: Loc::Obj { obj, idx: 0, .. },
                 tag: 0,
                 ..
             } if m.objs[*obj].heap && !m.objs[*obj].freed => Some(*obj),
@@ -851,7 +938,7 @@ impl Memory {
     /// The slot that holds the length of the collection at `p`: (object, slot).
     fn dbg_len_slot(&self, p: &Val) -> Option<(usize, usize)> {
         let Val::Ptr {
-            loc: Loc::Obj { obj, idx },
+            loc: Loc::Obj { obj, idx, epoch },
             pointee,
             ..
         } = p
@@ -874,6 +961,7 @@ impl Memory {
                 loc: Loc::Obj {
                     obj: *obj,
                     idx: idx as u64,
+                    epoch: *epoch,
                 },
                 volatile: false,
                 pointee: Arc::new(fs.first()?.clone()),
@@ -905,7 +993,7 @@ impl Memory {
         let (
             Some(d),
             Val::Ptr {
-                loc: Loc::Obj { obj, idx },
+                loc: Loc::Obj { obj, idx, .. },
                 pointee,
                 ..
             },
@@ -977,7 +1065,7 @@ impl Memory {
     /// past the length.
     fn dbg_coll_range(&mut self, p: &Val, range: Option<(usize, usize)>) {
         let Val::Ptr {
-            loc: Loc::Obj { obj, idx },
+            loc: Loc::Obj { obj, idx, epoch },
             pointee,
             ..
         } = p
@@ -1018,7 +1106,9 @@ impl Memory {
                 return;
             };
             if let Some(Some(Val::Ptr {
-                loc: Loc::Obj { obj: b, idx: bi },
+                loc: Loc::Obj {
+                    obj: b, idx: bi, ..
+                },
                 ..
             })) = self.objs[obj].slots.get(idx)
             {
@@ -1045,6 +1135,7 @@ impl Memory {
                     loc: Loc::Obj {
                         obj,
                         idx: idx as u64,
+                        epoch: *epoch,
                     },
                     volatile: false,
                     pointee: Arc::new(st.clone()),
@@ -1167,9 +1258,8 @@ pub struct Machine<'m, H: Host> {
     targets_other: HashMap<usize, Targets>,
     /// The most slots the run's memory objects may hold at once; an allocation past it ends
     /// the run with `memory limit`. `None`: [`MEM_SLOTS`]. A freed heap object's slots are
-    /// given back (unless the debug checks are on, which keep them); the stack objects of a
-    /// call that returned are not, so a long run's memory grows with its calls, and this
-    /// bounds it (ADR-0042 decision 6).
+    /// given back, and so are a call's stack objects when it returns (#211), unless the debug
+    /// checks are on, which keep them (ADR-0042 decision 6).
     pub mem_limit: Option<u64>,
     /// The value `@rand_seed` gives (the `Map` hash seed). Tests vary it to show that a
     /// program's output does not depend on it (domains/web/VALUES.md W7).
@@ -1331,6 +1421,10 @@ pub const HEAP_LIVE_SLOTS: u64 = 1 << 24;
 /// ([`Machine::mem_limit`]). A slot is 40 bytes of the host's memory (an object's record
 /// about 56, counted as [`OBJ_RECORD_SLOTS`]): at most 1.9 GB at the limit.
 pub const MEM_SLOTS: u64 = 1 << 25;
+/// The runtime error of an access through a pointer to a stack object whose call returned
+/// (spec/ir-v0.md section 7): the object's storage was given back when the call returned.
+pub const USE_AFTER_RETURN: &str = "use after return (a stack object of a call that returned)";
+
 /// What the record of one memory object counts toward `mem_limit`, in slots, live or freed:
 /// a freed heap object gives its slots back but keeps its record (a tombstone, so that a
 /// later access is `use after free`), and a loop of `heap.alloc` and `heap.free` would
@@ -1761,13 +1855,13 @@ impl<'m, H: Host> Machine<'m, H> {
             .mem
             .retained
             .saturating_add(k)
-            .saturating_add(OBJ_RECORD_SLOTS)
+            .saturating_add(self.mem.record_slots())
             > limit
         {
             return Err(rt(
                 line,
                 format!(
-                    "memory limit: an object of {k} slot(s) would bring the run's memory past {limit} slots ({} are held; the stack objects of calls that returned are kept)",
+                    "memory limit: an object of {k} slot(s) would bring the run's memory past {limit} slots ({} are held)",
                     self.mem.retained
                 ),
             ));
@@ -1844,12 +1938,12 @@ impl<'m, H: Host> Machine<'m, H> {
         while let Some(o) = work.pop() {
             for v in self.mem.objs[o].slots.iter().flatten() {
                 if let Val::Ptr {
-                    loc: Loc::Obj { obj, .. },
+                    loc: Loc::Obj { obj, epoch, .. },
                     ..
                 } = v
                 {
                     let t = &self.mem.objs[*obj];
-                    if t.heap && !t.freed && seen.insert(*obj) {
+                    if t.epoch == *epoch && t.heap && !t.freed && seen.insert(*obj) {
                         held += t.slots.len() as u64;
                         work.push(*obj);
                     }
@@ -1904,8 +1998,12 @@ impl<'m, H: Host> Machine<'m, H> {
         if self.mem.dbg.is_some() {
             return self.exec_dbg(f, args);
         }
+        let mark = self.mem.stack.len();
         let mut fr = Frame::new(f, args);
-        match self.run_frame(f, &mut fr, false)? {
+        let r = self.run_frame(f, &mut fr, false);
+        // The call's stack objects are given back, also when it traps (#211).
+        self.mem.release(mark);
+        match r? {
             Stop::Returned(v) => Ok(v),
             Stop::Barrier => unreachable!("barriers are rejected outside kernel frames"),
         }
@@ -2054,7 +2152,7 @@ impl<'m, H: Host> Machine<'m, H> {
             return Ok(None);
         }
         let Some(Val::Ptr {
-            loc: Loc::Obj { obj, idx },
+            loc: Loc::Obj { obj, idx, .. },
             pointee,
             ..
         }) = args.first()
@@ -2075,7 +2173,7 @@ impl<'m, H: Host> Machine<'m, H> {
             return Ok(());
         }
         let Some(Val::Ptr {
-            loc: Loc::Obj { obj, idx },
+            loc: Loc::Obj { obj, idx, .. },
             pointee,
             ..
         }) = p
@@ -2106,7 +2204,9 @@ impl<'m, H: Host> Machine<'m, H> {
                 return Ok(());
             };
             let Some(Some(Val::Ptr {
-                loc: Loc::Obj { obj: b, idx: bi },
+                loc: Loc::Obj {
+                    obj: b, idx: bi, ..
+                },
                 ..
             })) = self.mem.objs[obj].slots.get(idx)
             else {
@@ -2174,7 +2274,7 @@ impl<'m, H: Host> Machine<'m, H> {
         let glue = f.name.starts_with("@drop.");
         let here = match args.first() {
             Some(Val::Ptr {
-                loc: Loc::Obj { obj, idx },
+                loc: Loc::Obj { obj, idx, .. },
                 pointee,
                 ..
             }) => Some((*obj, *idx, pointee.clone())),
@@ -2206,7 +2306,7 @@ impl<'m, H: Host> Machine<'m, H> {
         // A whole global as the receiver of a generated method: its loan stays valid when a
         // destructor changes the global by name (module docs of `interp::dbg`).
         if let Some(Val::Ptr {
-            loc: Loc::Obj { obj, idx: 0 },
+            loc: Loc::Obj { obj, idx: 0, .. },
             pointee,
             tag,
             ..
@@ -2797,8 +2897,11 @@ impl<'m, H: Host> Machine<'m, H> {
                 "the grid and the workgroup size must not be empty",
             ));
         }
-        // Always leave GPU state cleared, also when the launch fails.
+        // Always leave GPU state cleared, also when the launch fails; the invocations' stack
+        // objects are given back (#211).
+        let mark = self.mem.stack.len();
         let r = self.launch_groups(f, &args, groups, size);
+        self.mem.release(mark);
         self.gpu = None;
         self.atomic_scopes.clear();
         r
@@ -2816,6 +2919,7 @@ impl<'m, H: Host> Machine<'m, H> {
             Fault::Halt => Diag::new("runtime", f.line, "halt inside a kernel"),
         };
         let metered = self.step_limit.is_some() || self.deadline.is_some();
+        let mark = self.mem.stack.len();
         // ponytail: invocations run in id order within a phase and workgroups in grid order, so a
         // data race (no barrier between conflicting accesses) is not detected; randomize or
         // track per-phase access sets when a litmus needs race detection.
@@ -2848,6 +2952,8 @@ impl<'m, H: Host> Machine<'m, H> {
                         }
                     }
                     if at_barrier.is_empty() {
+                        // Every invocation of the workgroup returned (#211).
+                        self.mem.release(mark);
                         break;
                     }
                     if at_barrier.len() != frames.len()
@@ -2912,12 +3018,7 @@ impl<'m, H: Host> Machine<'m, H> {
         let obj = self.mem.alloc(k, None);
         self.mem.objs[obj].heap = true;
         self.mem.objs[obj].ty = Some(ObjTy::Array(r.clone(), n));
-        Ok(Some(Val::Ptr {
-            loc: Loc::Obj { obj, idx: 0 },
-            volatile: false,
-            pointee: r,
-            tag: 0,
-        }))
+        Ok(Some(self.mem.ptr_to(obj, r)))
     }
 
     fn new_obj(&mut self, t: &'m Ty, line: usize) -> Result<Val, Fault> {
@@ -2926,12 +3027,7 @@ impl<'m, H: Host> Machine<'m, H> {
         self.mem_room(n, line)?;
         let obj = self.mem.alloc(n, None);
         self.mem.objs[obj].ty = Some(ObjTy::One(r.clone()));
-        Ok(Val::Ptr {
-            loc: Loc::Obj { obj, idx: 0 },
-            volatile: false,
-            pointee: r,
-            tag: 0,
-        })
+        Ok(self.mem.ptr_to(obj, r))
     }
 
     /// `call @f(args)`.
@@ -3363,12 +3459,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     .get(g)
                     .ok_or_else(|| rt(line, format!("unknown global `{g}`")))?;
                 let ty = self.global_tys.get(g.as_str()).unwrap();
-                Val::Ptr {
-                    loc: Loc::Obj { obj: idx, idx: 0 },
-                    volatile: false,
-                    pointee: self.tys.get(ty, self.module),
-                    tag: 0,
-                }
+                self.mem.ptr_to(idx, self.tys.get(ty, self.module))
             }
             Op::FuncAddr(g) => {
                 let k = *self
@@ -3383,6 +3474,18 @@ impl<'m, H: Host> Machine<'m, H> {
             }
             Op::StackAlloc(t) => {
                 let v = self.new_obj(t, line)?;
+                // Given back when this call returns (`exec`); the debug checks free it
+                // themselves (`dbg_leave`).
+                if let (
+                    None,
+                    Val::Ptr {
+                        loc: Loc::Obj { obj, .. },
+                        ..
+                    },
+                ) = (&self.mem.dbg, &v)
+                {
+                    self.mem.stack.push(*obj);
+                }
                 if let (
                     Some(d),
                     Val::Ptr {
@@ -3522,7 +3625,7 @@ impl<'m, H: Host> Machine<'m, H> {
             Op::ElemAddr(p, i) => match (get(p)?, get(i)?) {
                 (
                     Val::Ptr {
-                        loc: Loc::Obj { obj, idx },
+                        loc: Loc::Obj { obj, idx, epoch },
                         volatile,
                         pointee,
                         tag,
@@ -3545,6 +3648,7 @@ impl<'m, H: Host> Machine<'m, H> {
                         loc: Loc::Obj {
                             obj,
                             idx: idx.wrapping_add(i.wrapping_mul(es)),
+                            epoch,
                         },
                         volatile,
                         pointee: elem,
@@ -3599,9 +3703,10 @@ impl<'m, H: Host> Machine<'m, H> {
                     let shape = self.tys.shape(&pointee);
                     let (off, ft) = shape.fields[*k as usize].clone();
                     let loc = match loc {
-                        Loc::Obj { obj, idx } => Loc::Obj {
+                        Loc::Obj { obj, idx, epoch } => Loc::Obj {
                             obj,
                             idx: idx + off,
+                            epoch,
                         },
                         // A field of a `#[layout(c)]` struct at a foreign address: IR structs
                         // are packed (the frontend wrote the padding), so the offset is the
@@ -3867,7 +3972,43 @@ fn at_call(e: Fault, f: &str, line: usize) -> Fault {
 
 #[cfg(test)]
 mod tests {
-    use super::with_stack_sizes;
+    use super::{Loc, Memory, Ty, USE_AFTER_RETURN, Val, with_stack_sizes};
+
+    /// A record whose generation cannot move on is retired, never reused: a pointer of its
+    /// last generation stays `use after return`, and the next object gets a new record (#211).
+    #[test]
+    fn a_record_at_the_last_generation_is_retired() {
+        let mut m = Memory::default();
+        let int = Ty::Int {
+            signed: false,
+            bits: 32,
+        };
+        let Val::Ptr {
+            loc: Loc::Obj { obj, .. },
+            ..
+        } = m.alloc_array(int.clone(), vec![Val::Unit])
+        else {
+            unreachable!()
+        };
+        m.objs[obj].epoch = u32::MAX;
+        let p = m.ptr_to(obj, std::sync::Arc::new(int.clone()));
+        assert_eq!(m.read(&p, 0), Ok(Val::Unit));
+        m.stack.push(obj);
+        m.release(0);
+        assert!(m.spare.is_empty());
+        assert_eq!(m.read(&p, 0), Err(USE_AFTER_RETURN.to_string()));
+        let q = m.alloc_array(int, vec![Val::Unit]);
+        assert!(matches!(&q, Val::Ptr { loc: Loc::Obj { obj: o, epoch: 0, .. }, .. } if *o != obj));
+        assert_eq!(m.read(&p, 0), Err(USE_AFTER_RETURN.to_string()));
+        assert_eq!(m.read(&q, 0), Ok(Val::Unit));
+    }
+
+    /// The generation fits in what was padding: a slot is still 40 bytes (ADR-0042
+    /// decisions 6 and 12).
+    #[test]
+    fn a_slot_is_40_bytes() {
+        assert_eq!(std::mem::size_of::<Option<Val>>(), 40);
+    }
 
     /// Too large for any 64-bit address space: the spawn fails.
     const HUGE: usize = 1 << 46;
