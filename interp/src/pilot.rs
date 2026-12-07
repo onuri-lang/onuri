@@ -1677,6 +1677,68 @@ fn key() -> String {
     format!("{:016x}{:016x}", h.hash_one(t), h.hash_one(!t))
 }
 
+/// Set by [`isolate_native_runs_checked`]: each case of a Rust, Python or TypeScript submission
+/// runs in a user and PID namespace of its own.
+static NATIVE_PIDNS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// `unshare`'s arguments for a case of a native submission: a new user namespace (no
+/// privilege needed), a new PID namespace whose first process is the program, a `/proc` of
+/// that namespace only, and the program killed when `unshare` dies (the grader kills `unshare`
+/// at the case's limit).
+const UNSHARE_ARGS: [&str; 5] = ["--user", "--pid", "--fork", "--mount-proc", "--kill-child"];
+
+/// `c` run by `unshare` in a namespace of its own and a process group of its own, after
+/// [`isolate_native_runs_checked`]: a native program sees no process of the grader, so it
+/// cannot signal it (`kill(getppid())`, `kill(0)`, `kill(-1)`) nor write to its stdout through
+/// `/proc/<pid>/fd/1` (review round 2 of PR #216, ADR-0042 decision 12). Unchanged otherwise
+/// (library use, tests).
+fn own_pidns(c: std::process::Command) -> std::process::Command {
+    if NATIVE_PIDNS.get().is_none() {
+        return c;
+    }
+    let mut w = std::process::Command::new("unshare");
+    w.args(UNSHARE_ARGS).arg(c.get_program()).args(c.get_args());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut w, 0);
+    w
+}
+
+/// For a binary that grades untrusted Rust, Python or TypeScript submissions: run each of
+/// their cases in its own user and PID namespace ([`own_pidns`]). Fails, and changes nothing,
+/// when such a namespace cannot be made here (no `unshare`, unprivileged user namespaces
+/// disabled): the caller must then not grade them (ADR-0042 decisions 12 and 13).
+pub fn isolate_native_runs_checked() -> Result<(), String> {
+    use std::io::Read;
+    let fail = |why: String| format!("cannot isolate native runs: {why}");
+    // In the new namespace the shell is process 1 and `/proc` shows only that namespace.
+    let mut child = std::process::Command::new("unshare")
+        .args(UNSHARE_ARGS)
+        .args([
+            "/bin/sh",
+            "-c",
+            "[ $$ = 1 ] && [ \"$(cat /proc/1/comm)\" = sh ] && [ ! -e /proc/2 ] && echo ok",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| fail(format!("`unshare` does not start: {e}")))?;
+    let status = wait_limited(&mut child, std::time::Duration::from_secs(10)).map_err(&fail)?;
+    let mut out = String::new();
+    if let Some(o) = child.stdout.as_mut() {
+        let _ = o.take(64).read_to_string(&mut out);
+    }
+    match status {
+        Some(s) if s.success() && out == "ok\n" => {
+            let _ = NATIVE_PIDNS.set(());
+            Ok(())
+        }
+        _ => Err(fail(
+            "a user and PID namespace of its own cannot be made here (`unshare --user --pid --mount-proc`)".into(),
+        )),
+    }
+}
+
 /// Run every case of a built submission: write `files` into a fresh temp dir per case (so one
 /// case cannot change what the next one runs), run `cmd(dir)` there with the input as
 /// arguments and the results file named by `PILOT_OUT` (with a fresh key in `PILOT_KEY` if
@@ -1694,7 +1756,7 @@ fn run_cases(
         let dir = temp_dir();
         write_files(&dir, files);
         let key = keyed.then(key);
-        let r = run_case(&dir, input, key.as_deref(), timeout, cmd(&dir));
+        let r = run_case(&dir, input, key.as_deref(), timeout, own_pidns(cmd(&dir)));
         let _ = std::fs::remove_dir_all(&dir);
         r
     })

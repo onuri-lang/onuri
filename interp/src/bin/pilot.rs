@@ -27,8 +27,8 @@ use std::process::ExitCode;
 
 use onuri_interp::bench::STAGE1;
 use onuri_interp::pilot::{
-    BENCH, Lang, TASKS, TASKS2, grade_outcome, is_task, isolate_onuri_runs_checked, prompt,
-    prompt_agentic, run_case_if_child,
+    BENCH, Lang, TASKS, TASKS2, grade_outcome, is_task, isolate_native_runs_checked,
+    isolate_onuri_runs_checked, prompt, prompt_agentic, run_case_if_child,
 };
 
 /// Fix rounds of an agentic attempt (ADR-0010 decision 5).
@@ -95,8 +95,15 @@ fn main() -> ExitCode {
             }
         }
         ("grade", [file] | [file, "--visible-only"]) => {
-            // Fail closed: no grade without isolation (ADR-0042 decision 13).
+            // Fail closed: no grade without isolation (ADR-0042 decision 13), and a native
+            // program never runs where it can reach the grader (decision 12).
             if let Err(e) = isolate_onuri_runs_checked(std::env::current_exe()) {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+            if !matches!(lang, Lang::Onuri(_))
+                && let Err(e) = isolate_native_runs_checked()
+            {
                 eprintln!("{e}");
                 return ExitCode::from(2);
             }

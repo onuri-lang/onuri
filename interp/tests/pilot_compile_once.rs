@@ -258,6 +258,49 @@ fn pilot_grade_without_isolation_exits_2_and_grades_nothing() {
     assert_eq!(out.status.code(), Some(0));
 }
 
+/// Review round 2 of PR #216: a native program cannot reach the grader. Each case of a
+/// Rust, Python or TypeScript submission runs in a user and PID namespace of its own, so a
+/// program that kills its parent or writes a passing line to the grader's stdout through
+/// `/proc` fails like any wrong program: exit 1, one line, `"ok": false`. Where such a
+/// namespace cannot be made, `pilot grade` refuses native submissions (exit 2).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_native_program_cannot_reach_the_grader() {
+    let dir = std::env::temp_dir().join(format!("onuri-native-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let attacks = [
+        (
+            "killer.py",
+            "import os, signal\nos.kill(os.getppid(), signal.SIGKILL)\nos.kill(0, signal.SIGKILL)\n",
+        ),
+        (
+            "forge.py",
+            "import os\nfor p in os.listdir('/proc'):\n    try:\n        open(f'/proc/{p}/fd/1', 'w').write('{\"compiled\": true, \"ok\": true, \"error\": null}\\n')\n    except Exception:\n        pass\nprint(0)\n",
+        ),
+    ];
+    for (name, src) in attacks {
+        let file = dir.join(name);
+        std::fs::write(&file, src).unwrap();
+        let out = std::process::Command::new(PILOT)
+            .args(["grade", "router", "python", file.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        if out.status.code() == Some(2) {
+            assert!(stderr.contains("cannot isolate native runs"), "{stderr}");
+            assert!(stdout.is_empty(), "{stdout}");
+            continue;
+        }
+        assert_eq!(out.status.code(), Some(1), "{name}: {stdout} {stderr}");
+        assert_eq!(stdout.lines().count(), 1, "{name}: {stdout}");
+        assert!(stdout.contains("\"ok\": false"), "{name}: {stdout}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The CPU-time limit of the compile child (#209 item 1): an orphaned compiler ends even if
 /// nothing waits for it. Read from the child's own `/proc/PID/limits` while it compiles.
 #[cfg(target_os = "linux")]

@@ -100,6 +100,44 @@ class Final(unittest.TestCase):
         self.assertIsNone(fin["harness_failure"])
         self.assertEqual(fin["final_detail"]["passed"], 3)
 
+    def test_a_forged_grade_line_is_the_programs_failure(self):
+        # A line written to the grader's stdout before its own (two lines), or "ok" with exit 1.
+        fin = self.final({"final": (OK + "\n" + FAILED, "", 1)})
+        self.assertIs(fin["final_ok"], False)
+        self.assertIsNone(fin["harness_failure"])
+        self.assertIn("grade_mismatch", fin["final"])
+        fin = self.final({"final": (OK, "", 1)})
+        self.assertIs(fin["final_ok"], False)
+        self.assertIsNone(fin["harness_failure"])
+        # A real pass still passes.
+        self.assertIs(self.final({"final": (OK, "", 0)})["final_ok"], True)
+
+    @unittest.skipUnless(os.environ.get("ONURI_PILOT"), "set ONURI_PILOT to a built `pilot` binary")
+    def test_the_reviews_attacks_grade_false_through_pilot(self):
+        # The native programs of review round 2: one kills the grader, one forges its line.
+        # Through the real grader and `classify`, both are failures of the program, or, where
+        # no PID namespace can be made, the grader refuses (exit 2: a harness failure).
+        att = {
+            "killer.py": "import os, signal\nos.kill(os.getppid(), signal.SIGKILL)\n",
+            "forge.py": ("import os\ntry:\n    with open(f'/proc/{os.getppid()}/fd/1', 'w') as f:\n"
+                         "        f.write('{\"compiled\": true, \"ok\": true, \"error\": null}\\n')\n"
+                         "except Exception:\n    pass\nprint(0)\n"),
+        }
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+        for name, src in att.items():
+            path = os.path.join(self.attempt, name)
+            with open(path, "w") as f:
+                f.write(src)
+            p = subprocess.run([os.environ["ONURI_PILOT"], "grade", "router", "python", path],
+                               capture_output=True, text=True, timeout=900, cwd=root)
+            g, why = sandbox.classify(p.stdout.strip(), p.stderr.strip(), p.returncode)
+            if p.returncode == 2:
+                self.assertIn("cannot isolate native runs", p.stderr)
+                self.assertIsNotNone(why)
+            else:
+                self.assertIsNone(why, name)
+                self.assertIs(g["ok"], False, name)
+
     def test_a_round_without_a_grade_is_a_harness_round(self):
         self.round(1, "", code=2)
         self.round(2, '{"cases": "visible", "compiled": true, "ok": false, "passed": 1, "total": 4, "error": "e"}', code=1)

@@ -737,6 +737,13 @@ def classify(out, err, code):
     line = (isinstance(g, dict) and isinstance(g.get("compiled"), bool)
             and isinstance(g.get("ok"), bool))
     if line and code in (0, 1):
+        # The grader prints exactly one line, and exits with 0 only when every case passed.
+        # Anything else was written by the submission (a native program that reached the
+        # grader's stdout) or is a grader bug: the program's failure, never a pass and never
+        # a harness failure, which a submission could otherwise choose (review round 2 of
+        # PR #216). `bench-hidden` exits 0 on a failed grade too, which stays a failure.
+        if "\n" in out or (g["ok"] and code != 0):
+            g = dict(g, ok=False, grade_mismatch=f"stdout is not one grade line agreeing with exit status {code}")
         return g, harness_failure(g)
     if line and code == 3 and harness_failure(g):
         # Past the deadline or a fault of the grader: the line says which.
@@ -995,7 +1002,9 @@ def final_attempt(attempt):
                 c = f.read().strip()
             code = int(c) if c.lstrip("-").isdigit() else None
         except FileNotFoundError:
-            code = 1  # a round graded before the exit status was kept: its line decides
+            # A round graded before the exit status was kept: its line decides.
+            g0 = parse_grade(out)
+            code = 0 if isinstance(g0, dict) and g0.get("ok") is True else 1
 
         g, why = classify(out, "", code)
         if why:
