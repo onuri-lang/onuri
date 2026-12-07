@@ -1,6 +1,6 @@
 # ADR-0020: Harder stage-2 build tasks after the ceiling guard (amends ADR-0010 decision 5)
 
-- **Status:** Accepted (decisions 1–4 and 6); decision 5 is a proposal that the mini guard (decision 4) settles. Revised after review on 2026-12-03 (fuzzing step, size rule, candidates, step accounting).
+- **Status:** Accepted (decisions 1–4 and 6); decision 4 is done (mini guard 2026-12-07: ceiling, 2/2, both on the first grade); decision 5 is not written: ADR-0053 (the decision agent) replaces the guard with a four-language probe of the active tasks and writes replacement tasks only if that probe gives a ceiling. Revised after review on 2026-12-03 (fuzzing step, size rule, candidates, step accounting).
 - **Date:** 2026-12-03
 - **Decided by:** the coordinator, under ADR-0007 principle 4 (the measurement lane's design questions settle by the principles: separation must come from fitness for AI authors, not from tricks). The hidden-task side is recorded in `onuri-lang/harness` (`docs/adr/0001-stage-2-harder-tasks.md`), which names what this public record may not.
 - **Amends:** ADR-0010 decision 5 (task shape, time limits). ADR-0010's guard, protocol, statistics and budget are unchanged.
@@ -68,9 +68,13 @@ Before the other 6 replacements are written, the smaller model runs the guard pr
 
 A difficulty estimate without a model run (by reasoning only) is recorded in the harness ADR. In short: the three independent reference authors (Opus-class agents) each passed `kvlog` on their first full grade, so it is probably still within reach of the primary model; for the smaller model the size (~900 lines of Python, against 282–495 in the guard) and the crash and recovery rules give it a fair chance of failing, but this is a guess.
 
+**Done (2026-12-07).** Mini guard 2026-12-07: ceiling, 2/2, both on the first grade; the shape is still too easy. The per-task record is in `onuri-lang/harness` (PR #17); the public record is the verdict and the count only (ADR-0008 decision 2). ADR-0053 decides what follows: a four-language probe of the 12 active tasks before any new task is written.
+
 To revert: skip the mini guard and run the full guard directly.
 
 ### 5. Proposal: the full replacement set (settled after decision 4)
+
+**Not written (ADR-0053 decision 3, 2026-12-07).** No replacement set before the 4b probe; if the probe gives a ceiling, shape A of ADR-0053 replaces this proposal.
 
 - **Retire all 8 build tasks of the first guard, and replace them** (ADR-0008's retire-and-replace rule, applied to a ceiling instead of a leak). Changing a task in place would make the 2026-12-03 results ambiguous; retired tasks stay registered so that past runs can be reproduced, as `prio` was for stage 1.
 - **8 new build tasks**: 5 public, 3 hidden. Public: `kvlog`, plus four new themes that upgrade the retired ones — a query engine with a planner and joins under a time limit (from `minidb`), an object linker with real relocation types and a binary image with checksums (from `linker`), a regular-expression engine whose time limit rules out exponential backtracking (from `regex`), and a replicated log with simulated message loss, reordering and partitions (from `transport` and `sched`). Hidden: the candidate of decision 3 and two more, named only in the harness.
