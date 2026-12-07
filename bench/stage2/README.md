@@ -346,7 +346,10 @@ the sandbox script) is a runner error too, rerun once, and stays untallied if it
 - **Flags are record-only** (ADR-0054 Amendment 4). A flag (a word of the grader's list, its
   `flags` field) never changes a result, and there is no reviewer. `guard.json`
   `flagged_attempts` lists each flagged attempt with its words and where they occur (file and
-  line, found in the final program); `by_language` and `public_summary` count, per language,
+  line, found in the final program by the grader's own word rule: identifier boundaries, Python's
+  `sys.setrecursionlimit(` left out; at most 10 places per word). Every entry of the grader's
+  `flags` counts, a heuristic's included, even with no location; an attempt with no result is
+  never a flagged pass. `by_language` and `public_summary` count, per language,
   flagged attempts and flagged passes (an indicator: the words can be evaded, and honest code
   uses some). Hidden tasks' flagged attempts are listed only in this record, which goes to the
   harness; `public_summary` lists the public ones.
@@ -354,9 +357,11 @@ the sandbox script) is a runner error too, rerun once, and stays untallied if it
   every tallied flagged pass counted as a failure (new and reused attempts for separation, only
   new ones for the floor). If it differs from the ordinary verdict, the verdict is
   `flag_sensitive`, with both (`verdict_ordinary`, `verdict_if_flagged_fail`) and the flagged
-  attempts: the coordinator does not act on it, the decision agent decides. For the full run,
+  attempts: the coordinator does not act on it, the decision agent decides. An incomplete probe
+  settles (`verdict_if_complete`) only when both ways settle on the same verdict. For the full run,
   `criterion_4b` gives 4b (the two-sided paired permutation test over tasks) as the rule says
-  and with flagged passes failed, `flag_sensitive` if the pass/fail outcome differs. 4c always
+  and with flagged passes failed, `flag_sensitive` if the pass/fail outcome differs, and the same
+  pair per language (ADR-0053 decision 2: reported, not gated). 4c always
   uses the ordinary counts (counting flagged native passes as failures would make it easier for
   Onuri).
 - `criterion_4c` (in `guard.json` and `public_summary`) gives 4c three ways: as the rule says;

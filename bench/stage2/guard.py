@@ -225,18 +225,29 @@ def probe_verdict(results, tasks):
         return out
     if bad:
         # The two extremes bound every outcome: failures only add tasks that can separate,
-        # passes only add new passes, and the verdict is monotone in both.
-        ends = set()
+        # passes only add new passes, and the verdict is monotone in both. The same, with every
+        # flagged pass counted as a failure (Amendment 4 item 5): a settled verdict needs both.
+        ends, flag_ends = set(), set()
         for ok in (True, False):
             filled = [dict({k: v for k, v in r.items() if k != "error"}, final_ok=ok) if untallied(r) else r
                       for r in results]
             s, p, n = probe_counts(filled, tasks)
             ends.add(probe_verdict_word(len(s), p, n))
-        settled = ends.pop() if len(ends) == 1 else None
-        out.update(verdict="incomplete", verdict_if_complete=settled,
+            s, p, n = probe_counts(as_flagged_fail(filled), tasks)
+            flag_ends.add(probe_verdict_word(len(s), p, n))
+        ordinary = next(iter(ends)) if len(ends) == 1 else None
+        flagged = next(iter(flag_ends)) if len(flag_ends) == 1 else None
+        settled = ordinary if ordinary is not None and ordinary == flagged else None
+        note = ""
+        if settled:
+            note = f"; the others already decide: {settled}"
+        elif ordinary is not None and flagged is not None:
+            note = (f"; the others already decide {ordinary} as the rule says and {flagged} with flagged passes "
+                    "failed: flag_sensitive once complete")
+        out.update(verdict="incomplete", verdict_if_complete=settled, verdict_ordinary=ordinary,
+                   verdict_if_flagged_fail=flagged,
                    text=(f"incomplete: no result for {', '.join(bad)} (harness failures, not tallied; "
-                         "grade or run them again after a fix)"
-                         + (f"; the others already decide: {settled}" if settled else "")))
+                         "grade or run them again after a fix)" + note))
         return out
     word = probe_verdict_word(len(sep), new_passed, new_total)
     # ADR-0054 Amendment 4 item 5: the verdict with every tallied flagged pass counted as a
@@ -847,11 +858,33 @@ def flagged_pass(r):
     return bool(r.get("flags")) and not untallied(r) and r.get("final_ok") is True
 
 
-def flag_locations(program, words, limit=20):
-    """Where each flagged word occurs in `program` (the final program's directory): [{word, file,
-    line}], at most `limit`. The grader's line names the words only."""
-    out = []
-    for d, _, files in os.walk(program or ""):
+def _ident(c):
+    return c.isalnum() or c == "_"
+
+
+def word_used(text, w):
+    """Whether `w` occurs in `text` as the grader matches a flagged word (`pilot::flag`): a word
+    that starts with an identifier character must not continue an identifier (`os.` is not in
+    `pos.`), and one that ends with an identifier character must not run on into one (`fs` is not
+    in `offset`); a word that starts or ends with punctuation (`.match(`) may touch anything there."""
+    i = text.find(w)
+    while i >= 0:
+        before = not _ident(w[0]) or i == 0 or not _ident(text[i - 1])
+        after = i + len(w) >= len(text) or not _ident(text[i + len(w)])
+        if before and (after or not _ident(w[-1])):
+            return True
+        i = text.find(w, i + 1)
+    return False
+
+
+def flag_locations(program, words, per_word=10):
+    """Where each flagged word occurs in `program` (the final program's directory), by the
+    grader's rule (`word_used`; in Python, `sys.setrecursionlimit(` is not a use of `sys.`):
+    [{word, file, line}], at most `per_word` for each word, files in sorted order. The grader's
+    line names the words only. A flag that is no literal word (a heuristic's) has no location."""
+    out, count = [], {w: 0 for w in words}
+    for d, dirs, files in os.walk(program or ""):
+        dirs.sort()
         for name in sorted(files):
             path = os.path.join(d, name)
             try:
@@ -860,8 +893,11 @@ def flag_locations(program, words, limit=20):
             except OSError:
                 continue
             for n, text in enumerate(lines, 1):
+                if name.endswith(".py"):
+                    text = text.replace("sys.setrecursionlimit(", "")
                 for w in words:
-                    if w in text and len(out) < limit:
+                    if count[w] < per_word and word_used(text, w):
+                        count[w] += 1
                         out.append({"word": w, "file": os.path.relpath(path, program), "line": n})
     return out
 
@@ -913,8 +949,17 @@ def criterion_4b(primary, smaller, alpha=0.05):
         return {"tasks": len(diffs), "tasks_that_differ": sum(d != 0 for d in diffs), "p": p, "met": p < alpha}
     plain = once(primary, smaller)
     flagged = once(as_flagged_fail(primary), as_flagged_fail(smaller))
+    # ADR-0053 decision 2: the record breaks the 4b result down by language (the pooled test is
+    # the criterion; a language's own test is reported, not gated).
+    langs = sorted({r.get("lang", "python") for r in primary + smaller})
+    by_lang = {}
+    for lang in langs:
+        p_l = [r for r in primary if r.get("lang", "python") == lang]
+        s_l = [r for r in smaller if r.get("lang", "python") == lang]
+        by_lang[lang] = {"as_the_rule_says": once(p_l, s_l),
+                         "with_flagged_passes_failed": once(as_flagged_fail(p_l), as_flagged_fail(s_l))}
     return {"as_the_rule_says": plain, "with_flagged_passes_failed": flagged,
-            "flag_sensitive": plain["met"] != flagged["met"]}
+            "flag_sensitive": plain["met"] != flagged["met"], "by_language": by_lang}
 
 
 # ---------------------------------------------------------------- criterion 4c, three ways

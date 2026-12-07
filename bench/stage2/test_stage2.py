@@ -1219,6 +1219,85 @@ class FlagSensitive(unittest.TestCase):
         next(r for r in rs if r["task"] == "t0" and r["lang"] == "onuri").update(flags=["x"])
         self.assertEqual(guard.probe_verdict(rs, TASKS12)["verdict"], "ceiling")
 
+    def test_incomplete_settles_only_when_the_flagged_ends_agree(self):
+        # 5 tasks separate, one attempt untallied on a task that cannot reach the floor or 6 by
+        # itself... and a flagged pass on an all-pass task: the ordinary ends say ceiling or
+        # stands; nothing is settled.
+        rs = probe(fail=[(t, "onuri") for t in TASKS12[:5]], null=[("t9", "ts")])
+        pv = guard.probe_verdict(rs, TASKS12)
+        self.assertEqual(pv["verdict"], "incomplete")
+        self.assertIsNone(pv["verdict_if_complete"])
+        # 6 separate and an untallied attempt: ordinary settles on stands; a flagged pass that
+        # could not change it keeps it settled.
+        rs = probe(fail=[(t, "onuri") for t in TASKS12[:6]], null=[("t9", "ts")])
+        next(r for r in rs if r["task"] == "t0" and r["lang"] == "rust").update(flags=["unsafe"])
+        pv = guard.probe_verdict(rs, TASKS12)
+        self.assertEqual((pv["verdict_if_complete"], pv["verdict_ordinary"], pv["verdict_if_flagged_fail"]),
+                         ("stands", "stands", "stands"))
+        # 5 separate, the untallied attempt on a separating task (it cannot change separation),
+        # and a flagged pass on an all-pass task: ordinary settles on ceiling, flagged on stands.
+        rs = probe(fail=[(t, "onuri") for t in TASKS12[:5]], null=[("t0", "ts")])
+        next(r for r in rs if r["task"] == "t7" and r["lang"] == "rust").update(flags=["unsafe"])
+        pv = guard.probe_verdict(rs, TASKS12)
+        self.assertEqual((pv["verdict_ordinary"], pv["verdict_if_flagged_fail"]), ("ceiling", "stands"))
+        self.assertIsNone(pv["verdict_if_complete"])
+        self.assertIn("flag_sensitive once complete", pv["text"])
+
+    def test_an_ungraded_flagged_attempt_is_no_flagged_pass(self):
+        rs = probe(null=[("t0", "ts")], error=[("t1", "ts")])
+        for r in rs:
+            if r["lang"] == "ts" and r["task"] in ("t0", "t1"):
+                r["flags"] = ["process."]
+        b = guard.by_language(rs)["ts"]
+        self.assertEqual((b["flagged"], b["flagged_passes"]), (2, 0))
+        self.assertEqual(guard.probe_verdict(rs, TASKS12)["verdict"], "incomplete")
+        self.assertFalse(any(f["passed"] for f in guard.flagged_attempts(rs)))
+
+    def test_the_public_summary_lists_no_hidden_flagged_attempt(self):
+        out = tempfile.mkdtemp(prefix="stage2-flags-")
+        try:
+            rs = probe(fail=[(t, "onuri") for t in TASKS12[:7]])
+            for r in rs:
+                r["kind"] = "public"
+            hid = next(r for r in rs if r["task"] == "t9" and r["lang"] == "rust")
+            hid.update(kind="hidden", task="secret9", flags=["unsafe"],
+                       flag_locations=[{"word": "unsafe", "file": "secret_mod.rs", "line": 4}])
+            pub = next(r for r in rs if r["task"] == "t8" and r["lang"] == "rust")
+            pub.update(flags=["unsafe"], flag_locations=[{"word": "unsafe", "file": "main.rs", "line": 2}])
+            names = [t if t != "t9" else "secret9" for t in TASKS12]
+            with contextlib.redirect_stdout(io.StringIO()):
+                s1 = guard.summarize({"mode": "probe", "task_names": names}, rs, out, {})
+            listed = s1["public_summary"]["flagged_public_attempts"]
+            self.assertEqual([f["task"] for f in listed], ["t8"])
+            self.assertNotIn("secret", json.dumps(s1["public_summary"]))
+            self.assertIn("secret9", [f["task"] for f in s1["flagged_attempts"]])
+        finally:
+            shutil.rmtree(out)
+
+    def test_flag_locations_follow_the_graders_word_rule(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-where-")
+        try:
+            with open(os.path.join(tmp, "main.ts"), "w") as f:
+                f.write("".join(f"const offset{i} = {i}; // offset\n" for i in range(25)))
+                f.write('import cluster from "node:cluster";\n')
+                f.write('import * as fs from "fs";\n')
+            os.makedirs(os.path.join(tmp, "b"))
+            with open(os.path.join(tmp, "b", "m.py"), "w") as f:
+                f.write("import sys\nsys.setrecursionlimit(10000)\npos.x = 1\nos.system('x')\n")
+            where = guard.flag_locations(tmp, ["fs", "node:cluster", "sys.", "os.", "os.system"])
+            got = {(w["word"], w["file"], w["line"]) for w in where}
+            self.assertEqual(got, {("node:cluster", "main.ts", 26), ("fs", "main.ts", 27),
+                                   ("os.", "b/m.py", 4), ("os.system", "b/m.py", 4)})
+            # The cap is per word: many hits of one word do not push out another's.
+            self.assertTrue(guard.word_used("x = offset;", "offset"))
+            self.assertFalse(guard.word_used("offset1", "offset"))
+            self.assertTrue(guard.word_used("a.match(b)", ".match("))
+            capped = guard.flag_locations(tmp, ["const", "node:cluster"], per_word=3)
+            self.assertEqual([w["word"] for w in capped].count("const"), 3)
+            self.assertIn("node:cluster", [w["word"] for w in capped])
+        finally:
+            shutil.rmtree(tmp)
+
     def test_4c_uses_the_ordinary_counts(self):
         rs = probe(fail=[(t, "onuri") for t in TASKS12[:3]])
         for r in rs:
@@ -1248,6 +1327,14 @@ class FlagSensitive(unittest.TestCase):
         self.assertFalse(c["with_flagged_passes_failed"]["met"])
         self.assertTrue(c["flag_sensitive"])
         self.assertEqual(guard.sign_flip_p([1, 1, 1, 1, 1, 1]), 2 / 64)
+        # Broken down by language (ADR-0053 decision 2).
+        primary += [rec(f"t{i}", "onuri", True) for i in range(8)]
+        smaller += [rec(f"t{i}", "onuri", True) for i in range(8)]
+        c = guard.criterion_4b(primary, smaller)
+        self.assertEqual(set(c["by_language"]), {"onuri", "rust"})
+        self.assertEqual(c["by_language"]["onuri"]["as_the_rule_says"]["tasks_that_differ"], 0)
+        self.assertEqual(c["by_language"]["rust"]["as_the_rule_says"]["tasks_that_differ"], 6)
+        self.assertEqual(c["by_language"]["rust"]["with_flagged_passes_failed"]["tasks_that_differ"], 4)
 
 
 class Prompts(unittest.TestCase):
