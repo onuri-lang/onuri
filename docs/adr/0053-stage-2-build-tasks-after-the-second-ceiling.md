@@ -4,7 +4,7 @@
 - **Date:** 2026-12-07
 - **Proposed by:** a benchmark-design agent for the coordinator, after the mini guard of ADR-0020 decision 4. The hidden side (per-task analysis, hidden themes) is harness ADR-0002 in `onuri-lang/harness` (PR #17); this record carries no hidden name or content (ADR-0008 decision 2).
 - **Decided by:** the decision agent (for Lumina), CONSTITUTION 6.7, under ADR-0044 decision 2 rules 2, 3 and 5. Prompt: `onuri-lang/harness` `agents/decision/AGENT.md@fa7333a`. Lumina's word on this case: none since ADR-0044. The coordinator's brief relays one instruction of hers from earlier on 2026-12-07, in its own English and not verbatim: Fable-model usage should be reduced, and agents should decide token-saving measures themselves.
-- **Amends:** ADR-0010 decision 5 ("Ceiling and floor guard"), which is replaced by decision 1; ADR-0020 decision 5 (the replacement set), which is not written now (decision 3). Criteria 4a–4c keep their text; decision 2 records one reading of 4b.
+- **Amends:** ADR-0010 decision 5 ("Ceiling and floor guard"), which is replaced by decision 1; ADR-0020 decision 5 (the replacement set), which is not written now (decision 3). Also overrides ADR-0016 decision 4 ("redesign the build tasks after the ceiling") and the 2/2 branch of ADR-0020 decision 4 ("raise the load before writing more"). Criteria 4a–4c keep their text; decision 2 records one reading of 4b.
 - **Sources read:** PR #210 at `049d375` (this file as proposed, ADR-0020, `bench/stage2/README.md`); harness PR #17 at `496ea0d` (harness ADR-0002, `bench-hidden/results/2026-12-07/mini-guard/`); ADR-0010, ADR-0016, ADR-0020, ADR-0044, ADR-0048 at `8af2ec4`; issue #209; `bench/stage2/guard.py@8af2ec4`, `interp/src/stage2/mod.rs@8af2ec4`.
 
 ## Context
@@ -76,7 +76,7 @@ Hardening first would be the expensive way to find out. Each hardening round cos
 - **Model and protocol.** The smaller model. One attempt per task × language, with fix rounds. ADR-0010 decision 5's protocol applies: isolated sandbox, visible-only rounds, final grade on every case.
 - **Set.** The 12 active tasks (`stage2::active()` and the harness's active hidden set): 8 build, 4 maintenance, in all four languages. The 8 Python build attempts of 2026-12-03 (harness PR #13, `claude-haiku-5-5`) are reused if the builder confirms that the Python grading path of those tasks is unchanged since then. Otherwise they are rerun. With reuse, the probe is **40 new attempts**: 24 build attempts (TypeScript, Rust, Onuri) and 16 maintenance attempts (all four languages).
 - **A task "can separate"** if at least one of its four smaller-model attempts fails final success.
-- **Ceiling:** fewer than 6 of the 12 tasks can separate. 4b cannot pass on this set, and decision 3's path (shape A) starts.
+- **Ceiling:** fewer than 6 of the 12 tasks can separate. 4b is unlikely to pass on this set, and decision 3's path (shape A) starts.
 - **Floor:** none of the 40 new attempts passes. The pilot's primary-model attempts (decision 5) then show whether the tasks are within reach. If the primary model also fails all of its pilot attempts, the tasks are made easier by a new ADR.
 - **Otherwise** the set stands. The full run (ADR-0010) runs on the 12 active tasks after the pilot's budget check.
 - **What is public.** The verdict, the count of tasks that can separate, and per-language totals. Per-task results of hidden tasks go only to the harness (ADR-0008 decision 2).
@@ -145,7 +145,7 @@ A full run that fails 4b counts against the stop line "2 designs fail criterion 
 
 ## Measurements and cost
 
-- **Evidence used.** Mini guard of 2026-12-07: 2/2, both on the first grade, 357 s and 304 s, about USD 0.06 each, 0 of 19 designed mistakes made (harness ADR-0002 at `496ea0d`). First guard: 8/8 (ADR-0020). Neither guard has produced a single attempt in a language other than Python, or on a maintenance task.
+- **Evidence used.** Mini guard of 2026-12-07: 2/2, both on the first grade; the public candidate in 357 s, about USD 0.06, none of its 10 designed mistakes made (the hidden candidate's record is in the harness, harness ADR-0002 at `496ea0d`). First guard: 8/8 (ADR-0020). Neither guard has produced a single attempt in a language other than Python, or on a maintenance task.
 - **Cost of this decision.** 40 smaller-model attempts and 8 primary-model attempts. Smaller-model cost in languages other than Python is unmeasured; more turns are expected. Primary-model cost is unmeasured; the pilot exists to measure it. All of it is within the Max plan (ADR-0007 principle 5). Builder work: two pull requests and one check. No task is authored.
 - **Cost against the proposal.** The proposal would author two shape-A candidates first (four references each, naive and half-measure variants in four languages, a fuzz of at least 10,000 cases), then six more tasks, before any evidence on the pooled set.
 - **What gives.** Progress: the probe waits for the #209 fix (safety first). If the probe gives a ceiling, shape-A authoring starts one session later than it would have under the proposal.
