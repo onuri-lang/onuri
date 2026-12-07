@@ -104,6 +104,27 @@ To revert: define one layout of a struct of device registers (packed, as the int
 
 Tracked in issue #190: memory is still untyped behind pointers (an in-bounds `copy.bytes` or `elem.addr` can reach a slot of another type inside one object, and `inttoptr` makes any pointer type); aggregate types as function or block parameters and results; the width of `inttoptr`'s source; pointer leaves of a `global` outside a struct; whether an extern's signature is the one the host implements (each backend checks its own list).
 
+### 12. Memory inside a struct that holds a function pointer is reached only in bounds (#221)
+
+The bounds rules of `pointer_steps` (RFC-0011 section 4.2) covered memory whose own type holds a function pointer. The other direction was open with fielded structs only: `Q {[u64; 1], fnptr<() -> unit>}` and `O {[u64; 1], fnptr<() -> unit, cap(no_heap)>}`. A `cap(no_heap)` function read Q's plain function pointer as a `u64` at index 1 of Q's array, wrote it at index 1 of O's array, which is O's `cap(no_heap)` field, and called through that field. `verify` and `check` accepted it. The interpreter and cg-a64 trapped `fnptr_class` (ADR-0022), so no back end called a heap-using function from `cap(no_heap)` code. cg-x64, cg-thumb and cg-wasm refuse function pointers.
+
+Decision: a pointer that a function derives from a pointer to a struct holding a function pointer in any field is "near" a function pointer. The derivation is `field.addr` from the struct, then any chain of `field.addr`, `elem.addr` and block arguments. The struct may be written by name only; its definition counts. A near pointer is under the same rules as memory that holds a function pointer:
+
+- `elem.addr` into an array takes a constant index in `0..len`, or an index checked by a dominating `bounds.check` against a constant no larger than the length. This also forbids a negative signed index into an array after the function-pointer field.
+- Stepping from an element pointer is not allowed.
+- `copy.bytes` copies a constant count of at most the pointee's slots.
+
+Any field counts, before or after the array. That is the smallest rule that needs no layout reasoning and covers every element type. A struct without a function pointer is unaffected, and neither is a pointer the function cannot trace (a parameter, a load, a call result). The frontend's slices are such pointers. Treating them as near would forbid stepping a slice.
+
+So these rules are early errors, not the soundness argument. A pointer laundered through a call, memory or a callee's parameter (ADR-0022's P3) still reaches the field and still traps `fnptr_class`. Tests:
+
+- `interp/tests/verify_types.rs`, `arrays_inside_a_struct_with_a_function_pointer_stay_in_bounds`: ten routes plus the accepted controls.
+- `cg-a64/tests/fnptr.rs`, `relabelled_memory_traps_fnptr_class`: P2 and P4 are now refused, P3 still traps.
+
+The set of struct names whose definition holds a function pointer is computed once per module (`Module::structs`), without recursion over names. `Structs::has_fnptr` looks names up in that set, and `Structs::any_inside` is a worklist with a hash set. Before, a chain of 4000 names under 4000 `elem.addr` took 462 s to verify in a debug build, and a chain of 20000 names overflowed a 2 MiB stack (#220).
+
+To revert: drop the `near` set in `check::pointer_steps` and its three uses (the array index, the element step and `copy.bytes`). The variants of `arrays_inside_a_struct_with_a_function_pointer_stay_in_bounds`, and P2 and P4 in cg-a64's `relabelled_memory_traps_fnptr_class`, are then accepted again and trap `fnptr_class` at run time. The class check still holds them. Keep the precomputed name set; it changes no answer.
+
 ## Consequences
 
 - A module that fails these rules is a bug in whoever produced it (section 8). The producers found emitting such IR when the rules were turned on are listed in the PR, each fixed at the producer.

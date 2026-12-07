@@ -539,10 +539,12 @@ fn relabel(value: &str, write: &str, fields: Vec<Ty>) -> Module {
     )
 }
 
-/// P2 (a constant index past a `[u64; 1]` field), P3 (a step inside a callee on a `ptr<u64>`
-/// parameter) and P4 (`copy.bytes` over a `u64` field) each put integer bits in a
+/// P3 (a step inside a callee on a `ptr<u64>` parameter) puts integer bits in a
 /// `cap(no_heap)` field: an export's address, null, a forged address. The class check traps
-/// every call, on the interpreter and natively.
+/// every call, on the interpreter and natively. The callee cannot see that its parameter
+/// points into a struct, so no address rule refuses it (ADR-0022 decision 4). P2 (a constant
+/// index past a `[u64; 1]` field) and P4 (`copy.bytes` over a `u64` field) write the same
+/// bits in the function that holds the struct: `verify` refuses them since #221.
 #[test]
 fn relabelled_memory_traps_fnptr_class() {
     let nh = fnptr(true, false);
@@ -556,19 +558,31 @@ fn relabelled_memory_traps_fnptr_class() {
         ("forged", "    %x = const u64 4198400"),
     ];
     for (what, value) in values {
-        for (name, write, fields) in [
-            ("P2", p2, vec![arr.clone(), nh.clone()]),
-            ("P3", p3, vec![U64, nh.clone()]),
-            ("P4", p4, vec![U64, nh.clone()]),
+        let m = relabel(value, p3, vec![U64, nh.clone()]);
+        let (i, n) = both(&m);
+        assert_eq!(i, Err("fnptr_class".into()), "P3 {what} on the interpreter");
+        assert_eq!(n, Err("fnptr_class".into()), "P3 {what} on a64-sim");
+        for (name, write, fields, msg) in [
+            (
+                "P2",
+                p2,
+                vec![arr.clone(), nh.clone()],
+                "elem.addr %f0, %one: an array inside a struct that holds a function pointer",
+            ),
+            (
+                "P4",
+                p4,
+                vec![U64, nh.clone()],
+                "copy.bytes %f0, %b, %two: memory inside a struct that holds a function pointer",
+            ),
         ] {
             let m = relabel(value, write, fields);
-            let (i, n) = both(&m);
-            assert_eq!(
-                i,
-                Err("fnptr_class".into()),
-                "{name} {what} on the interpreter"
+            let errs = onuri_interp::check::verify(&m).expect_err(name);
+            assert!(
+                errs.iter().any(|d| d.msg.contains(msg)),
+                "{name} {what}: {errs:?}"
             );
-            assert_eq!(n, Err("fnptr_class".into()), "{name} {what} on a64-sim");
+            assert!(lower(&m).is_err(), "{name} {what}: lowered");
         }
     }
 }
