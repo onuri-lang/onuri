@@ -290,20 +290,25 @@ Before anything costs a token, the guard checks, and refuses to start when one f
 
 **Not results.** An attempt whose final grade the harness could not finish, or whose runner
 broke, is never tallied: it is counted apart per language and the verdict is `incomplete` until
-it is run again. An agent run counts as the runner's fault only on positive evidence: an API
-error status in `agent.json` (an expired or rate-limited token, a service fault), or no result
-before the model acted (no turn in the result, no fix round used, `solution/` as it started);
-its grade is kept as `graded_final_ok`. The agent's own commands run as the same user in the
-same PID namespace as Claude Code and can end it (`kill $PPID`, `pkill node`, a program the OOM
-killer answers by ending `claude`), so a run that ends without its normal result after the
-model acted is tallied on its grade and flagged `agent_crashed`, counted per language in
-`by_language` and `public_summary`: never re-rolled. A runner's own failure (bwrap, the proxy,
-the sandbox script) is a runner error.
+it is run again. `sandbox.py agent` runs Claude Code with `--output-format stream-json` and
+appends every line, as it arrives, to `agent.stream.jsonl` on the host, outside the agent's
+view; `agent.json` carries a summary (`host_stream`). No command of the agent runs before its
+tool call is in that record, and a line the agent writes into Claude Code's stdout can add
+events but not remove one. An agent run counts as the runner's fault only on positive
+evidence: no normal result while that record shows no tool call, or an API error status with
+API retry events in it. Such an attempt is run again **once**; a second runner error on the
+same task and language is tallied on what was graded (`graded_final_ok`), since an agent can
+fake those lines after it acted (its commands share Claude Code's user and PID namespace).
+Any other run without its normal result (`kill $PPID`, `pkill node`, a program the OOM killer
+answers by ending `claude`) is tallied on its grade and flagged `agent_crashed`.
+`by_language` and `public_summary` count, per language, crashes, runner errors seen, reruns,
+and attempts tallied after a second runner error. A runner's own failure (bwrap, the proxy,
+the sandbox script) is a runner error too, rerun once, and stays untallied if it breaks again.
 
 **Where the output goes.** Everything the guard prints, refusals and tracebacks included, goes
 in full to `RUN/probe/guard.log`; the console shows hidden task names as `hidden-<n>`, so a
-terminal capture carries none. `--out` in any clone or worktree of the public repository is
-refused. The
+terminal capture carries none. `--out` in any clone, worktree or fork's clone of the public repository
+(any remote naming it, or its root commit) is refused. The
 log and `guard.json` name hidden tasks: both go to the harness with the attempts.
 
 `RUN/probe/guard.json` holds `verdict`, `verdict_text`, `tasks_that_can_separate`,

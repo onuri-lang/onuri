@@ -64,18 +64,21 @@ Each attempt goes to DIR/<task>.<language>/ and the summary to DIR/guard.json:
 harness rounds), and in the probe `by_task` and `public_summary`.
 
 **Not results.** An attempt is never tallied, is counted apart per language, and makes the
-verdict `incomplete` (ADR-0042 decision 12, ADR-0053 decision 4) when: its final grade is one
-the harness could not finish (`final_ok` null); the runner broke; or there is positive evidence
-that the harness or the service ended the agent run (`agent_ending`: an API error status, or no
-result before the model acted; the grade is kept in `graded_final_ok`). A run that ended
-without its normal result after the model acted (the agent's own commands can end Claude Code)
-is tallied on its grade and flagged `agent_crashed`, counted per language.
-`verdict_if_complete` says when the tallied attempts already decide the verdict however the
-others end.
+verdict `incomplete` (ADR-0042 decision 12, ADR-0053 decision 4) when its final grade is one
+the harness could not finish (`final_ok` null) or its runner broke. An agent run is the
+runner's fault only on positive evidence (`agent_ending`): no normal result while the runner's
+own record of Claude Code's stream (`agent.stream.jsonl`, host side) shows no tool call, or an
+API error status with API retries in that record. Such an attempt is run again **once**
+(`run_with_rerun`); a second runner error is tallied on what was graded (`graded_final_ok`).
+The agent's own commands share Claude Code's user and PID namespace and can end it or write
+into its stdout, so any other run without its normal result is tallied on its grade, flagged
+`agent_crashed`. Per language, `by_language` and `public_summary` count crashes, runner errors
+seen, reruns, and attempts tallied after a second runner error. `verdict_if_complete` says
+when the tallied attempts already decide the verdict however the others end.
 
 Where results go (ADR-0008 decision 2): DIR holds per-task results, hidden ones included. It
 must be outside every work tree of the public onuri repository (the guard refuses a path in
-any clone or worktree whose `origin` is it) and outside the harness clone
+any clone, worktree or fork's clone with a remote naming it or its root commit) and outside the harness clone
 (the sandbox's protected path); copy it into `onuri-lang/harness`
 (`bench-hidden/results/<date>/`) afterwards. Everything the guard prints, refusals and
 tracebacks included, goes in full to DIR/guard.log; the console shows hidden task names as
@@ -235,8 +238,10 @@ def by_language(results):
     """Per language: attempts (new, reused), passes, failures, harness failures (no result:
     the grader could not finish, `harness_failures`, or the runner broke, `runner_errors`),
     failure kinds of the failures (`sandbox.FAILURE_KINDS`), and the fix rounds the harness
-    could not grade (`harness_rounds`, and the attempts with any), and the tallied attempts
-    whose agent run ended without its normal result after the model acted (`agent_crashed`)."""
+    could not grade (`harness_rounds`, and the attempts with any), the tallied attempts whose
+    agent run ended without its normal result after the model acted (`agent_crashed`), and
+    the runner errors: all seen (a rerun's first run included), reruns, and attempts tallied
+    after a second runner error (`run_with_rerun`)."""
     out = {}
     for r in results:
         lang = r.get("lang", "python")
@@ -245,9 +250,13 @@ def by_language(results):
             "harness_failures": 0, "runner_errors": 0,
             "failure_kinds": {k: 0 for k in sbx.FAILURE_KINDS},
             "harness_rounds": 0, "attempts_with_harness_rounds": 0, "agent_crashed": 0,
+            "runner_errors_seen": 0, "reruns": 0, "tallied_after_second_runner_error": 0,
         })
         b["attempts"] += 1
         b["agent_crashed"] += bool(r.get("agent_crashed"))
+        b["reruns"] += "rerun_of" in r
+        b["runner_errors_seen"] += ("rerun_of" in r) + ("error" in r or "runner_error_tallied" in r)
+        b["tallied_after_second_runner_error"] += "runner_error_tallied" in r
         b["reused" if r.get("reused") else "new"] += 1
         if "error" in r:
             b["runner_errors"] += 1
@@ -289,7 +298,8 @@ def public_summary(pv, results, tasks):
         "untallied_attempts": len(pv["untallied"]),
         "by_language": {k: {x: v[x] for x in ("attempts", "new", "reused", "passed", "failed",
                                               "harness_failures", "runner_errors", "failure_kinds",
-                                              "harness_rounds", "agent_crashed")}
+                                              "harness_rounds", "agent_crashed", "runner_errors_seen",
+                                              "reruns", "tallied_after_second_runner_error")}
                         for k, v in langs.items()},
     }
 
@@ -538,26 +548,40 @@ def agent_ending(agent, acted):
     """How the agent run of agent.json (`agent`) ended: ("normal", None), ("crashed", why) or
     ("runner", why).
 
-    Only positive evidence of a fault of the harness or the service makes a runner error, which
-    is not tallied (review round 2, R2-B1): an API error status (an expired or revoked token, a
-    rate limit), or a run that ended without a result before the model acted (`acted`: no turn
-    in the result, no fix round used, `solution/` as it started). The agent's own commands run
-    as the same user in the same PID namespace as Claude Code, so a run can end itself (`kill
-    $PPID`, `pkill node`, a program the OOM killer answers by ending `claude`): a run that ends
-    without its normal result after the model acted is tallied on its grade and flagged
-    `agent_crashed`, never re-rolled. A failure of the runner itself (bwrap, the proxy, the
-    sandbox script) never writes agent.json: `run_attempt` records it as an error."""
+    The model acted if the runner's own record of Claude Code's stream (`host_stream`, written
+    on the host as the events arrived, outside the agent's view) shows a tool call, or a fix
+    round was used, or `solution/` differs from its start, or the result records a turn
+    (`acted` carries the last two). No command of the agent runs before its tool call is in the
+    host record, and a line the agent writes into Claude Code's stdout can add events, never
+    remove one: so an agent cannot make a run look as if it never acted.
+
+    A runner error (not tallied, run again once: `run_with_rerun`) needs positive evidence of a
+    fault of the harness or the service (review rounds 2 and 3):
+    - no normal result and the model never acted: whatever ended the run, it was not the
+      agent's code;
+    - or an API error status in the result together with `api_retry` events in the host
+      record. After the model acted these lines can be forged by the agent (its commands share
+      Claude Code's user and PID namespace), which is why a runner error is rerun at most once.
+    Anything else that ends without the normal result (`kill $PPID`, `pkill node`, the OOM
+    killer, an API error with no retry events) is tallied on its grade, flagged
+    `agent_crashed`."""
     if not isinstance(agent, dict):
         agent = {}
-    if agent.get("api_error_status") is not None:
-        return "runner", f"API error status {agent['api_error_status']}"
+    host = agent.get("host_stream") if isinstance(agent.get("host_stream"), dict) else {}
     parsed = "subtype" in agent and "raw_stdout" not in agent
     if parsed and agent["subtype"] in AGENT_ENDINGS and not (agent["subtype"] == "success" and agent.get("is_error")):
-        return "normal", None
+        if agent.get("api_error_status") is None:
+            return "normal", None
+    acted = acted or bool(host.get("acted")) or (parsed and (agent.get("num_turns") or 0) > 0)
     why = (f"the run ended with {agent['subtype']!r}" + (" (an error result)" if agent.get("is_error") else "")
            if parsed else "agent.json holds no Claude Code result")
-    if not acted and not (parsed and (agent.get("num_turns") or 0) > 0):
+    status = agent.get("api_error_status")
+    if status is not None:
+        why += f", API error status {status}"
+    if not acted:
         return "runner", f"{why}, before the model acted"
+    if status is not None and host.get("api_retry_statuses"):
+        return "runner", f"{why}, with API retries {host['api_retry_statuses'][:5]} in the runner's record"
     return "crashed", why
 
 
@@ -588,6 +612,7 @@ def attempt_record(base, agent, fin, chk, wall_s, acted=True):
     ending, why = agent_ending(agent, acted or (fin.get("rounds_used") or 0) > 0)
     if ending == "runner":
         r.update(error=f"the agent run did not end normally: {why}", graded_final_ok=r["final_ok"],
+                 graded_first_try_ok=r["first_try_ok"], graded_failure_kind=r["failure_kind"],
                  final_ok=None, first_try_ok=None, failure_kind=None)
     elif ending == "crashed":
         r.update(agent_crashed=True, agent_crash=why)
@@ -615,10 +640,31 @@ def model_acted(attempt, start):
     return tree_of(sub) != (tree_of(start) if start else {})
 
 
-def run_attempt(a, kind, name, lang, grader, prompt, maintenance, roots, grading):
+def run_with_rerun(run_once):
+    """An attempt with at most one rerun for a runner error (review round 3, R3-B1, the
+    coordinator's decision): `run_once(suffix)` makes one attempt and gives its record. A
+    first runner error (`error` set) is run again once (suffix `.rerun`); the first record is
+    kept in `rerun_of`. A second runner error is tallied on what was graded
+    (`graded_final_ok`), its error kept in `runner_error_tallied`, so no evaluated program can
+    re-roll itself more than once. A second error with no grade at all (the runner itself
+    broke twice) stays untallied."""
+    first = run_once("")
+    if "error" not in first:
+        return first
+    second = run_once(".rerun")
+    second["rerun_of"] = first
+    if "error" in second and second.get("graded_final_ok") is not None:
+        second["runner_error_tallied"] = second.pop("error")
+        second["final_ok"] = second["graded_final_ok"]
+        second["first_try_ok"] = second.get("graded_first_try_ok")
+        second["failure_kind"] = second.get("graded_failure_kind")
+    return second
+
+
+def run_attempt(a, kind, name, lang, grader, prompt, maintenance, roots, grading, suffix=""):
     """One new attempt: lay out, run the agent (or the fake), grade. The attempt record."""
     glang = LANGS[lang][0]
-    adir = f"{name}.{lang}"
+    adir = f"{name}.{lang}{suffix}"
     attempt = os.path.join(os.path.abspath(a.out), adir)
     base = {"task": name, "kind": kind, "lang": lang, "dir": adir, "maintenance": maintenance,
             "reused": False, "grading": grading,
@@ -762,9 +808,17 @@ def inactive(tasks, roots, revs, exact):
 PUBLIC_REPO = re.compile(r"onuri-lang/onuri(\.git)?/?$")
 
 
-def public_work_tree(path, checkouts=()):
+def root_commits(path):
+    """The root commits of the repository at `path` (empty if none)."""
+    p = subprocess.run(["git", "-C", path, "rev-list", "--max-parents=0", "HEAD"], capture_output=True, text=True)
+    return set(p.stdout.split()) if p.returncode == 0 else set()
+
+
+def public_work_tree(path, checkouts=(), public_roots=()):
     """Why `path` must not hold the guard's output, or None: it lies in one of `checkouts`, or
-    in any git work tree (a clone or a worktree) whose `origin` is the public onuri repository."""
+    in a git work tree (a clone, a worktree, a fork's clone) of the public onuri repository:
+    one with any remote that names it, or with a root commit of it (`public_roots`, from the
+    guard's own checkout)."""
     path = os.path.realpath(path)
     for repo in checkouts:
         repo = os.path.realpath(repo)
@@ -777,9 +831,13 @@ def public_work_tree(path, checkouts=()):
     if p.returncode != 0:
         return None
     top = p.stdout.strip()
-    url = subprocess.run(["git", "-C", top, "remote", "get-url", "origin"], capture_output=True, text=True).stdout.strip()
-    if PUBLIC_REPO.search(url):
-        return f"inside {top}, a work tree of the public repository ({url})"
+    remotes = subprocess.run(["git", "-C", top, "remote", "-v"], capture_output=True, text=True).stdout.split()
+    for url in remotes:
+        if PUBLIC_REPO.search(url):
+            return f"inside {top}, a work tree of the public repository (remote {url})"
+    shared = root_commits(top) & set(public_roots)
+    if shared:
+        return f"inside {top}, which shares the public repository's root commit {sorted(shared)[0][:12]}"
     return None
 
 
@@ -851,7 +909,8 @@ def main():
     roots = {"onuri": os.path.abspath(a.onuri), "harness": os.path.abspath(a.harness) if a.harness else None}
     graders = {"public": os.path.realpath(a.pilot), "hidden": os.path.realpath(a.bench_hidden) if a.bench_hidden else None}
     out = os.path.realpath(a.out)
-    why = public_work_tree(out, [roots["onuri"], git(HERE, "rev-parse", "--show-toplevel").strip()])
+    own = git(HERE, "rev-parse", "--show-toplevel").strip()
+    why = public_work_tree(out, [roots["onuri"], own], root_commits(own) | root_commits(roots["onuri"]))
     if why:
         sys.exit(f"--out {out}: {why}; per-task results and the log stay out of it")
     os.makedirs(out, exist_ok=True)
@@ -955,7 +1014,8 @@ def main():
             grading = {"onuri_rev": revs.get("onuri"), "harness_rev": revs.get("harness") if kind == "hidden" else None,
                        "task_digest": task_digest(roots, revs, kind, name, lang),
                        "grader_sha256": sha256_file(graders[kind])}
-            r = run_attempt(a, kind, name, lang, graders[kind], prompts[(name, lang)], maint[name], roots, grading)
+            r = run_with_rerun(lambda suffix: run_attempt(a, kind, name, lang, graders[kind], prompts[(name, lang)],
+                                                          maint[name], roots, grading, suffix))
             results.append(r)
             CONSOLE.say(json.dumps({k: r.get(k) for k in ("task", "lang", "final_ok", "failure_kind",
                                                           "harness_failure", "error", "cost_usd")}))

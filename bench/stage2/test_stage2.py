@@ -615,11 +615,31 @@ class AgentRun(unittest.TestCase):
         self.assertIs(r["graded_final_ok"], False)
         self.assertTrue(guard.untallied(r))
 
-    def test_an_api_error_is_a_runner_error_even_after_the_model_acted(self):
+    def test_an_api_error_before_the_model_acted_is_a_runner_error(self):
         for status in (401, 429, 529):
-            for acted in (False, True):
-                self.runner_error(self.rec({"type": "result", "subtype": "success", "is_error": True,
-                                            "api_error_status": status, "num_turns": 3}, acted=acted))
+            self.runner_error(self.rec({"type": "result", "subtype": "success", "is_error": True,
+                                        "api_error_status": status, "num_turns": 0,
+                                        "host_stream": {"acted": False, "api_retry_statuses": []}}))
+
+    def test_an_api_error_after_the_model_acted_needs_the_runners_record(self):
+        # Review round 3, R3-B1: the agent can write a result line with an API error into
+        # Claude Code's stdout and end it. Without `api_retry` events in the runner's record,
+        # that is a crash after the model acted: tallied.
+        forged = {"type": "result", "subtype": "success", "is_error": True, "api_error_status": 429,
+                  "host_stream": {"acted": True, "api_retry_statuses": []}}
+        r = self.rec(forged, acted=True)
+        self.assertIs(r["final_ok"], False)
+        self.assertIs(r["agent_crashed"], True)
+        # With retry events in the runner's record it is a runner error, run again once at most.
+        self.runner_error(self.rec(dict(forged, host_stream={"acted": True, "api_retry_statuses": [429, 429]}),
+                                   acted=True))
+
+    def test_the_runners_record_of_a_tool_call_means_the_model_acted(self):
+        # `solution/` emptied (or restored) and Claude Code ended before any turn was counted:
+        # the tool call that did it is already in the runner's record.
+        r = self.rec({"raw_stdout": "", "host_stream": {"acted": True, "api_retry_statuses": []}}, acted=False)
+        self.assertIs(r["final_ok"], False)
+        self.assertIs(r["agent_crashed"], True)
 
     def test_no_result_before_the_model_acted_is_a_runner_error(self):
         for agent in ({"raw_stdout": "", "exit": 1}, {},
@@ -680,6 +700,112 @@ class AgentRun(unittest.TestCase):
             self.assertTrue(guard.model_acted(att, start))
             shutil.rmtree(os.path.join(att, "final"))
             self.assertTrue(guard.model_acted(att, None))  # something could not be copied
+        finally:
+            shutil.rmtree(tmp)
+
+
+class Rerun(unittest.TestCase):
+    """Review round 3, R3-B1: a runner error is run again at most once."""
+
+    def run_seq(self, *records):
+        seq, calls = list(records), []
+
+        def once(suffix):
+            calls.append(suffix)
+            return dict(seq.pop(0))
+        return guard.run_with_rerun(once), calls
+
+    OK = {"task": "t", "lang": "ts", "isolated": True, "final_ok": True}
+    RUNNER = {"task": "t", "lang": "ts", "isolated": True, "final_ok": None, "error": "the agent run did not end "
+              "normally: x", "graded_final_ok": False, "graded_first_try_ok": False, "graded_failure_kind": "other"}
+    BROKEN = {"task": "t", "lang": "ts", "isolated": None, "final_ok": None, "error": "SystemExit: bwrap"}
+
+    def test_no_rerun_without_a_runner_error(self):
+        r, calls = self.run_seq(self.OK)
+        self.assertEqual(calls, [""])
+        self.assertNotIn("rerun_of", r)
+
+    def test_one_rerun(self):
+        r, calls = self.run_seq(self.RUNNER, self.OK)
+        self.assertEqual(calls, ["", ".rerun"])
+        self.assertIs(r["final_ok"], True)
+        self.assertIn("did not end normally", r["rerun_of"]["error"])
+
+    def test_a_second_runner_error_is_tallied_on_its_grade(self):
+        r, calls = self.run_seq(self.RUNNER, self.RUNNER)
+        self.assertEqual(calls, ["", ".rerun"])
+        self.assertIs(r["final_ok"], False)
+        self.assertEqual(r["failure_kind"], "other")
+        self.assertNotIn("error", r)
+        self.assertIn("did not end normally", r["runner_error_tallied"])
+        self.assertFalse(guard.untallied(r))
+        b = guard.by_language([r, dict(self.run_seq(self.RUNNER, self.OK)[0]), dict(self.OK)])["ts"]
+        self.assertEqual((b["runner_errors_seen"], b["reruns"], b["tallied_after_second_runner_error"]), (3, 2, 1))
+        self.assertEqual((b["passed"], b["failed"], b["runner_errors"]), (2, 1, 0))
+        pub = guard.public_summary(guard.probe_verdict([r], ["t"]), [r], ["t"])
+        self.assertEqual(pub["by_language"]["ts"]["reruns"], 1)
+        self.assertEqual(pub["by_language"]["ts"]["tallied_after_second_runner_error"], 1)
+
+    def test_a_runner_that_broke_twice_stays_untallied(self):
+        r, calls = self.run_seq(self.BROKEN, self.BROKEN)
+        self.assertEqual(calls, ["", ".rerun"])
+        self.assertTrue(guard.untallied(r))
+        self.assertEqual(guard.by_language([r])["ts"]["runner_errors"], 1)
+
+
+class HostStream(unittest.TestCase):
+    """The runner's own record of Claude Code's stream (`sandbox.stream_event`)."""
+
+    def fold(self, *events):
+        st = sandbox.new_stream_state()
+        for e in events:
+            sandbox.stream_event(st, e if isinstance(e, str) else json.dumps(e))
+        return st
+
+    def test_events(self):
+        st = self.fold({"type": "system", "subtype": "init"},
+                       {"type": "system", "subtype": "api_retry", "error_status": 429},
+                       {"type": "assistant", "message": {"content": [{"type": "text", "text": "hi"}]}})
+        self.assertFalse(st["acted"])
+        self.assertEqual(st["api_retry_statuses"], [429])
+        st = self.fold({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash"}]}},
+                       "not json", {"type": "result", "subtype": "success", "num_turns": 2})
+        self.assertTrue(st["acted"])
+        self.assertEqual(st["unparsed_lines"], 1)
+        self.assertEqual(st["result"]["num_turns"], 2)
+
+    FAKE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata", "fake_claude.py")
+
+    @unittest.skipUnless(shutil.which("bwrap") and os.environ.get("ONURI_SANDBOX_TESTS"),
+                         "set ONURI_SANDBOX_TESTS=1 (needs bwrap; runs a stand-in for Claude Code, no model)")
+    def test_a_forged_result_after_a_tool_call_is_a_crash_through_the_real_runner(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-fake-claude-", dir=os.environ.get("ONURI_SANDBOX_TMP"))
+        try:
+            tok = os.path.join(tmp, "tok")
+            with open(tok, "w") as f:
+                f.write("not-a-token-0123456789\n")
+            out = {}
+            for mode in ("normal", "api401", "spoof"):
+                prompt = os.path.join(tmp, f"{mode}.md")
+                with open(prompt, "w") as f:
+                    f.write(f"Task. MODE: {mode}\n")
+                att = os.path.join(tmp, mode)
+                env = dict(os.environ, ONURI_CLAUDE=self.FAKE)
+                sb = os.path.join(os.path.dirname(self.FAKE), "..", "sandbox.py")
+                subprocess.run([sys.executable, sb, "new", att, "--task", "t", "--lang", "python",
+                                "--grader", "/bin/true", "--prompt", prompt], check=True, capture_output=True)
+                subprocess.run([sys.executable, sb, "agent", att, "--model", "fake", "--token-file", tok],
+                               env=env, capture_output=True, timeout=300)
+                with open(os.path.join(att, "agent.json")) as f:
+                    out[mode] = json.load(f)
+                with open(os.path.join(att, sandbox.STREAM_FILE)) as f:
+                    self.assertNotIn("not-a-token", f.read())
+            self.assertEqual(guard.agent_ending(out["normal"], False)[0], "normal")
+            self.assertEqual(guard.agent_ending(out["api401"], False)[0], "runner")
+            # The forged line is what agent.json parsed, but the runner saw the tool call first.
+            self.assertEqual(out["spoof"]["api_error_status"], 429)
+            self.assertTrue(out["spoof"]["host_stream"]["acted"])
+            self.assertEqual(guard.agent_ending(out["spoof"], False)[0], "crashed")
         finally:
             shutil.rmtree(tmp)
 
@@ -763,6 +889,20 @@ class OutputPlace(unittest.TestCase):
             self.assertIn("public repository", guard.public_work_tree(os.path.join(tmp, "pub", "results", "x")))
             self.assertIn("public repository", guard.public_work_tree(os.path.join(tmp, "pub2")))
             self.assertIsNone(guard.public_work_tree(os.path.join(tmp, "priv", "results")))
+            # A public remote by another name, and a clone whose root commit is the public one's.
+            up = os.path.join(tmp, "up")
+            subprocess.run(["git", "init", "-q", up], check=True)
+            subprocess.run(["git", "-C", up, "remote", "add", "origin", "git@github.com:someone/fork.git"], check=True)
+            subprocess.run(["git", "-C", up, "remote", "add", "upstream", "https://github.com/onuri-lang/onuri.git"],
+                           check=True)
+            self.assertIn("public repository", guard.public_work_tree(os.path.join(up, "x")))
+            fork = os.path.join(tmp, "fork")
+            subprocess.run(["git", "init", "-q", fork], check=True)
+            git(fork, "commit", "-q", "--allow-empty", "-m", "root")
+            roots = guard.root_commits(fork)
+            self.assertEqual(len(roots), 1)
+            self.assertIn("root commit", guard.public_work_tree(os.path.join(fork, "out"), public_roots=roots))
+            self.assertIsNone(guard.public_work_tree(os.path.join(fork, "out"), public_roots={"0" * 40}))
             self.assertIsNone(guard.public_work_tree(os.path.join(tmp, "plain")))
             self.assertIn("onuri checkout", guard.public_work_tree(os.path.join(tmp, "plain", "x"),
                                                                     [os.path.join(tmp, "plain")]))

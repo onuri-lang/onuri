@@ -75,7 +75,10 @@ Layout of ATTEMPT (`work/` is the agent's `/work`; the rest only this script wri
                    be longer; see `Proxy`
   check.json       the isolation check
   rounds/<n>/      the snapshot graded in round n, with its stdout and stderr
-  agent.json       Claude Code's JSON result (tokens, cost, turns), in `agent` mode
+  agent.json       Claude Code's JSON result (tokens, cost, turns), in `agent` mode, with
+                   `host_stream`: what the runner recorded of its stream-json events
+  agent.stream.jsonl  every stdout line of Claude Code, appended as it arrived (token redacted)
+  agent.stderr     its stderr (token redacted)
   proxy.log        every connection the proxy allowed or refused
   final.json       first-try and final grades on all cases, rounds used, rounds to pass;
                    `harness_failure` names a grade the harness could not finish (the
@@ -152,7 +155,8 @@ def rust_dir():
 
 
 def claude_bin():
-    exe = shutil.which("claude")
+    # ONURI_CLAUDE: another Claude Code binary (tests use a script that stands in for it).
+    exe = os.environ.get("ONURI_CLAUDE") or shutil.which("claude")
     return os.path.realpath(exe) if exe else None
 
 
@@ -1013,37 +1017,104 @@ def agent(args):
             "--setenv", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1",
             "--setenv", "ENABLE_CLAUDEAI_MCP_SERVERS", "false",
             "/usr/bin/python3", "-I", "-c", LAUNCHER,
-            "-p", "--model", args.model, "--output-format", "json",
+            "-p", "--model", args.model, "--output-format", "stream-json", "--verbose",
             "--tools", tools, "--allowedTools", tools, "--permission-mode", "bypassPermissions",
             "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands",
             "--max-turns", str(args.max_turns), "--append-system-prompt", note,
         ]
         start = time.time()
-
-        def run():
-            try:
-                return subprocess.run(cmd, input=task, capture_output=True, text=True,
-                                      pass_fds=(rfd,), env=host_env())
-            finally:
-                os.close(rfd)
-
-        p = with_server(attempt, run)
+        p = with_server(attempt, lambda: run_streamed(attempt, cmd, task, rfd, tok))
     finally:
         proxy.close()
-    try:
-        res = json.loads(p.stdout)
-    except ValueError:
-        res = {"raw_stdout": p.stdout[-4000:]}
+    stream = p["stream"]
+    res = dict(stream["result"]) if stream["result"] else {"raw_stdout": p["tail"][-4000:]}
     res["wall_s"] = round(time.time() - start, 1)
-    res["exit"] = p.returncode
-    res["stderr_tail"] = p.stderr[-4000:]
+    res["exit"] = p["code"]
+    res["stderr_tail"] = p["stderr"][-4000:]
     res["model_flag"] = args.model
+    # What the runner saw on Claude Code's stdout as it arrived (`agent.stream.jsonl`), outside
+    # the agent's view: a later kill cannot remove it (review round 3, R3-B1).
+    res["host_stream"] = {k: v for k, v in stream.items() if k != "result"}
     # The agent can read its token, so it may have printed it anywhere in its result.
     res = json.loads(json.dumps(res).replace(json.dumps(tok)[1:-1], "<token>"))
     with open(os.path.join(attempt, "agent.json"), "w") as f:
         json.dump(res, f, indent=1)
     print(json.dumps({k: res.get(k) for k in ("exit", "wall_s", "num_turns", "total_cost_usd", "usage", "result")}, indent=1))
-    return 0 if p.returncode == 0 else 1
+    return 0 if p["code"] == 0 else 1
+
+
+STREAM_FILE = "agent.stream.jsonl"
+
+
+def stream_event(state, line):
+    """Fold one line of Claude Code's stream-json output into `state` (`new_stream_state`):
+    events, whether the model acted (an assistant `tool_use` or a `tool_result`: no command of
+    the agent runs before its `tool_use` event is written), the API error statuses of
+    `api_retry` events, and the last `result` event. A line the agent writes into the same
+    stdout can add events, never remove one the runner already recorded."""
+    try:
+        ev = json.loads(line)
+    except ValueError:
+        state["unparsed_lines"] += 1
+        return
+    if not isinstance(ev, dict):
+        state["unparsed_lines"] += 1
+        return
+    state["events"] += 1
+    t = ev.get("type")
+    content = (ev.get("message") or {}).get("content") if isinstance(ev.get("message"), dict) else None
+    blocks = content if isinstance(content, list) else []
+    kinds = {b.get("type") for b in blocks if isinstance(b, dict)}
+    if (t == "assistant" and "tool_use" in kinds) or (t == "user" and "tool_result" in kinds):
+        if not state["acted"]:
+            state["acted"] = True
+            state["first_action_event"] = state["events"]
+    if t == "system" and ev.get("subtype") == "api_retry" and ev.get("error_status") is not None:
+        state["api_retry_statuses"].append(ev.get("error_status"))
+    if t == "result":
+        state["result"] = ev
+        state["results"] += 1
+
+
+def new_stream_state():
+    return {"events": 0, "unparsed_lines": 0, "acted": False, "first_action_event": None,
+            "api_retry_statuses": [], "results": 0, "result": None}
+
+
+def run_streamed(attempt, cmd, task, rfd, tok):
+    """Run the agent's bwrap command `cmd` with `task` on stdin and append every stdout line, as
+    it arrives and with the token redacted, to `<attempt>/agent.stream.jsonl` (host side: not in
+    the agent's view). Returns {"code", "stream", "stderr", "tail"}."""
+    state = new_stream_state()
+    secret = json.dumps(tok)[1:-1]
+    err_path = os.path.join(attempt, "agent.stderr")
+    tail = ""
+    with open(err_path, "w") as err, open(os.path.join(attempt, STREAM_FILE), "a") as out:
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
+                                    text=True, pass_fds=(rfd,), env=host_env())
+        finally:
+            os.close(rfd)
+
+        def feed():
+            try:
+                proc.stdin.write(task)
+                proc.stdin.close()
+            except OSError:
+                pass
+        threading.Thread(target=feed, daemon=True).start()
+        for line in proc.stdout:
+            line = line.replace(tok, "<token>").replace(secret, "<token>")
+            out.write(line if line.endswith("\n") else line + "\n")
+            out.flush()
+            tail = (tail + line)[-8000:]
+            stream_event(state, line)
+        code = proc.wait()
+    with open(err_path) as f:
+        stderr = f.read().replace(tok, "<token>").replace(secret, "<token>")
+    with open(err_path, "w") as f:
+        f.write(stderr)
+    return {"code": code, "stream": state, "stderr": stderr[-8000:], "tail": tail}
 
 
 def parse_grade(out):
