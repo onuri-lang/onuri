@@ -427,3 +427,144 @@ fn source_cannot_return_a_reference_to_a_local() {
     .unwrap_err();
     assert_eq!(e.kind, "type", "{}", e.to_json());
 }
+
+/// A machine for IR text driven from outside (exports, launches).
+fn machine(m: &Module, mem_limit: u64) -> Machine<'_, TaskHost> {
+    let mut vm = Machine::new(m, TaskHost::new(vec![])).unwrap();
+    vm.mem_limit = Some(mem_limit);
+    vm
+}
+
+/// A call that traps gives its stack objects back too: 1000 trapping export calls hold
+/// nothing more than one, and a pointer one of them left in a global is dead afterwards.
+#[test]
+fn a_call_that_traps_gives_its_stack_objects_back() {
+    let m = ir("global @keep: ptr<u32, private> = 0
+fn @f() -> unit {
+^entry:
+    %p = stack.alloc [u32; 8]
+    %z = const u64 0
+    %q = elem.addr %p, %z
+    %v = const u32 7
+    store %q, %v
+    %g = global.addr @keep
+    store %g, %q
+    trap
+}
+export(\"bad\")
+fn @bad() -> unit {
+^entry:
+    %a = call @f()
+    ret
+}
+export(\"rd\")
+fn @rd() -> u32 {
+^entry:
+    %q = stack.alloc u32
+    %v = const u32 99
+    store %q, %v
+    %g = global.addr @keep
+    %p = load %g
+    %r = load %p
+    ret %r
+}
+");
+    with_stack(|| {
+        let mut vm = machine(&m, 64);
+        for _ in 0..1000 {
+            let e = vm.call_export("bad", vec![]).unwrap_err();
+            assert_eq!(e.kind, "trap", "{}", e.msg);
+        }
+        assert!(vm.mem_slots() <= 4, "{} slots held", vm.mem_slots());
+        let e = vm.call_export("rd", vec![]).unwrap_err();
+        assert_eq!(e.msg, USE_AFTER_RETURN);
+    });
+}
+
+/// A kernel invocation's stack objects are given back when its workgroup ends: a launch of
+/// 1000 workgroups holds one workgroup's objects at a time.
+#[test]
+fn a_launch_gives_each_workgroups_stack_objects_back() {
+    let m = ir("cap(gpu)
+handler(kernel)
+fn @k() -> unit {
+^entry:
+    %p = stack.alloc [u32; 8]
+    %z = const u64 0
+    %q = elem.addr %p, %z
+    %v = const u32 1
+    store %q, %v
+    ret
+}
+");
+    let mut vm = machine(&m, 64);
+    vm.launch("@k", vec![], [1000, 1], [4, 1]).unwrap();
+    assert!(vm.mem_slots() <= 40, "{} slots held", vm.mem_slots());
+}
+
+/// A pointer to a stack object of workgroup 0, kept in a global, is dead in workgroup 1,
+/// whose own object took the record.
+#[test]
+fn a_kernel_pointer_kept_past_its_workgroup_is_dead() {
+    let m = ir("global @keep: ptr<u32, private> = 0
+global @set: u32 = 0
+cap(gpu)
+handler(kernel)
+fn @k() -> unit {
+^entry:
+    %p = stack.alloc u32
+    %v = const u32 99
+    store %p, %v
+    %s = global.addr @set
+    %f = load %s
+    %zero = const u32 0
+    %first = eq %f, %zero
+    cond_br %first, ^keep, ^use
+^keep:
+    %one = const u32 1
+    store %s, %one
+    %g = global.addr @keep
+    store %g, %p
+    ret
+^use:
+    %g2 = global.addr @keep
+    %q = load %g2
+    %r = load %q
+    ret
+}
+");
+    let mut vm = machine(&m, 1 << 16);
+    let e = vm.launch("@k", vec![], [2, 1], [1, 1]).unwrap_err();
+    assert_eq!(e.msg, USE_AFTER_RETURN);
+}
+
+/// G7 is decided per object, not per record: workgroup 1's private local reuses workgroup
+/// 0's record, and a `workgroup`-scope atomic on it is not an atomic of two workgroups on one
+/// object (review of #219).
+#[test]
+fn a_workgroup_atomic_on_a_reused_record_is_not_shared_between_workgroups() {
+    let m = ir("cap(gpu)
+handler(kernel)
+fn @k() -> unit {
+^entry:
+    %p = stack.alloc u32
+    %z = const u32 0
+    store %p, %z
+    %one = const u32 1
+    %o = atomic.rmw add %p, %one, relaxed, workgroup
+    ret
+}
+");
+    let mut vm = machine(&m, 1 << 16);
+    vm.launch("@k", vec![], [2, 1], [1, 1]).unwrap();
+    let m = source(
+        "#[cap(gpu)] #[handler(kernel)] fn k(n: u32) { var c = [0u32; 1]; gpu::atomic_add(c[0], n, relaxed, workgroup); }\n#[entry] fn main() {}\n",
+    );
+    let mut vm = machine(&m, 1 << 16);
+    let n = onuri_interp::interp::Val::Int {
+        v: 1,
+        signed: false,
+        bits: 32,
+    };
+    vm.launch("@k", vec![n], [2, 1], [1, 1]).unwrap();
+}

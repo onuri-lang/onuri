@@ -1205,7 +1205,7 @@ pub struct Machine<'m, H: Host> {
     gpu: Option<GpuCtx>,
     /// Per launch: for each slot updated by an atomic, the first workgroup that did so and
     /// whether any atomic on it used `workgroup` scope (G7).
-    atomic_scopes: HashMap<(usize, usize), ([u32; 2], bool)>,
+    atomic_scopes: HashMap<(usize, u32, usize), ([u32; 2], bool)>,
     /// Handlers running (interrupts are not nested) and open critical sections (interrupts masked).
     irq_depth: u64,
     critical: u64,
@@ -3583,7 +3583,10 @@ impl<'m, H: Host> Machine<'m, H> {
                 // A `workgroup`-scope atomic only orders the workgroup's own invocations, so
                 // memory updated from several workgroups needs `device` (or `system`) scope.
                 if let Some(g) = &self.gpu {
-                    let e = self.atomic_scopes.entry(loc).or_insert((g.group, false));
+                    // Keyed by the object, not only its record: a workgroup's stack objects
+                    // reuse the records of the workgroup before it (#211).
+                    let key = (loc.0, self.mem.objs[loc.0].epoch, loc.1);
+                    let e = self.atomic_scopes.entry(key).or_insert((g.group, false));
                     e.1 |= scope == "workgroup";
                     if e.1 && e.0 != g.group {
                         return Err(rt(
