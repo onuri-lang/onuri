@@ -3529,7 +3529,20 @@ impl<'m, H: Host> Machine<'m, H> {
             Op::HeapFree(p) => {
                 self.stats.heap_ops += 1;
                 let p = get(p)?;
-                let (o, i) = self.mem.resolve(&p, 0).map_err(|m| rt(line, m))?;
+                // A free is no access of a slot: an object of zero slots (`heap.alloc_n T, 0`,
+                // `heap.alloc [T; 0]`, a struct without fields) is freed like any other (#207).
+                // Everything else (volatile, freed, out of bounds, a stale generation: #211)
+                // reports what `resolve` does.
+                let (o, i) = match &p {
+                    Val::Ptr {
+                        loc: Loc::Obj { obj, idx: 0, epoch },
+                        volatile: false,
+                        ..
+                    } if !self.mem.objs[*obj].freed && self.mem.objs[*obj].epoch == *epoch => {
+                        (*obj, 0)
+                    }
+                    _ => self.mem.resolve(&p, 0).map_err(|m| rt(line, m))?,
+                };
                 if i != 0 || !self.mem.objs[o].heap {
                     return Err(rt(
                         line,
@@ -4007,7 +4020,7 @@ mod tests {
     }
 
     /// The generation fits in what was padding: a slot is still 40 bytes (ADR-0042
-    /// decisions 6 and 12).
+    /// decisions 6 and 14).
     #[test]
     fn a_slot_is_40_bytes() {
         assert_eq!(std::mem::size_of::<Option<Val>>(), 40);

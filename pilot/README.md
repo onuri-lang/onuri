@@ -225,6 +225,18 @@ files and runs `grade` (stage 2, `../bench/stage2/README.md`).
 
 `grade` prints on stdout one JSON line (`compiled`, `ok`, `error`) that may be given to the
 agent as is in a retry round, and on stderr the researchers' data (`passed`, `total`, `detail`).
+It exits with 0 when every case passed, 1 when a case failed or the program did not compile, 2
+on a usage error, an unreadable submission, or when it cannot isolate its child processes (it
+then grades nothing: it never grades in its own process; ADR-0042 decision 13), and 3 when the
+grade passed its deadline of 3,000 s (`pilot::GRADE_DEADLINE`, compile and every case
+together; both lines then end with `"grade_timed_out": true`) or the grader met a fault of its
+own (a child it could not start, a compiled module it could not write or read; `"harness_error":
+true`): a failure of the grader and not of the program, which a harness counts apart (ADR-0042
+decision 12). The grade's temp directory is made new with mode 0700 (an existing one is never
+used). Each case of a Rust, Python or TypeScript submission runs in a user and PID
+namespace of its own (`unshare --user --pid --mount-proc`), so it cannot signal the grader or
+write to its output; where that namespace cannot be made, `grade` refuses such submissions
+(exit 2).
 
 Onuri cases run one per child process of `pilot`, with the same 30 s limit per case as the other
 languages: a program that never ends or overflows the stack fails that case, and after a timeout
@@ -238,9 +250,12 @@ loop that does not end (ADR-0042); no other program's count is affected. A run a
 a memory limit: 2^25 interpreter slots, an object's record counting one, globals included
 (the error `memory limit`), and the child process of a case 4 GiB of address space on Unix (a
 failure of that case that names the limit). Before the cases, another child process of `pilot`
-compiles and checks the submission under the same address-space limit and 30 s: its first
-error is the grade's error, as text, and a compile past a limit is `compile exceeded the time
-limit …` or `… the memory limit …` (ADR-0042 decision 9). A const holds at most 2^16 values and
+compiles and checks the submission, once, under the same address-space limit and 30 s: its
+first error is the grade's error, as text, and a compile past a limit is `compile exceeded the
+time limit …` or `… the memory limit …`. It writes the checked module (`ir::wire`, a binary
+form of the whole module) that each case's child loads and verifies, so a submission is not
+compiled again per case (ADR-0042 decision 9). Every child also has a CPU-time limit (its wall
+limit plus 5 s), so it ends even if the grader is killed (decision 12). A const holds at most 2^16 values and
 a type at most 2^14 parts (compile errors, decision 10). The `pilot` process itself never
 compiles a submission; grade submissions you do not trust through the `pilot` binary, not in
 process (ADR-0042 decisions 6 and 9). A task

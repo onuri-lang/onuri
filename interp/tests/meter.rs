@@ -520,6 +520,30 @@ fn a_freed_heap_object_gives_its_storage_back() {
     }
 }
 
+/// `heap.free` of an object of zero slots frees it (#207, item 3): a free accesses no slot.
+/// It was the runtime error "out-of-bounds memory access: slot 0 of 0" here, while x64, a64
+/// and wasm ran it. A second free is still `use after free`.
+#[test]
+fn a_heap_object_of_zero_slots_is_freed() {
+    for alloc in [
+        "%n = const u64 0\n    %a = heap.alloc_n u32, %n",
+        "%a = heap.alloc [u32; 0]",
+    ] {
+        let m = main_of(&format!(
+            "^entry:\n    {alloc}\n    heap.free %a\n    ret\n"
+        ));
+        let mut vm = Machine::new(&m, TaskHost::new(vec![])).unwrap();
+        vm.run_entry()
+            .unwrap_or_else(|d| panic!("{alloc}: {}", d.to_json()));
+        let m = main_of(&format!(
+            "^entry:\n    {alloc}\n    heap.free %a\n    heap.free %a\n    ret\n"
+        ));
+        let mut vm = Machine::new(&m, TaskHost::new(vec![])).unwrap();
+        let d = vm.run_entry().unwrap_err();
+        assert!(d.msg.contains("use after free"), "{alloc}: {}", d.msg);
+    }
+}
+
 /// The run's memory limit ends a run that holds too much with an error instead of
 /// exhausting the host. A call's stack objects are given back when it returns (#211), so
 /// only what the live calls hold counts.
