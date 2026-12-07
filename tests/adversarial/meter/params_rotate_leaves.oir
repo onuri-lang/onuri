@@ -1,0 +1,23 @@
+onuri.ir 0
+; Adversarial corpus (#191, ADR-0042): the meter and cycles of blocks without instructions.
+; A cycle without instructions that ends: four values rotate until the switch sees the 1.
+; It is not divergent, so every backend runs it; the interpreter charges only a run under
+; a budget for the branches past the first repeat (interp/tests/meter.rs).
+extern fn @output(u32) -> unit
+entry
+fn @main() -> unit {
+^entry:
+    %a = const u32 0
+    %b = const u32 0
+    %c = const u32 5
+    %d = const u32 1
+    br ^l(%a, %b, %c, %d)
+^l(%w: u32, %x: u32, %y: u32, %z: u32):
+    switch %w, ^l(%x, %y, %z, %w), 1: ^out, 5: ^five
+^five:
+    %u = call_extern @output(%w)
+    br ^l(%x, %y, %z, %w)
+^out:
+    %v = call_extern @output(%z)
+    ret
+}

@@ -116,6 +116,42 @@ fn reducer_keeps_the_mismatch() {
     });
 }
 
+/// A candidate of the reducer can degenerate into a cycle of blocks without instructions
+/// (`^l: br ^l`). The interpreter's step budget ends it (ADR-0042; it used to hang the
+/// worker), so it is a timeout and the reducer refuses it.
+#[test]
+fn a_program_that_spins_in_an_empty_block_is_a_timeout_not_a_hang() {
+    let m = onuri_interp::parse::parse(
+        "onuri.ir 0\nextern fn @output(u32) -> unit\nentry\nfn @main() -> unit {\n^entry:\n    %x = const u32 7\n    call_extern @output(%x)\n    br ^l\n^l:\n    br ^l\n}\n",
+    )
+    .unwrap();
+    let w = irsmith::with_stack(|| run::interp(&m, &[]));
+    assert_eq!(w.end, End::Timeout);
+    assert_eq!(w.out, [7]);
+    struct Never;
+    impl run::Backend for Never {
+        fn name(&self) -> &'static str {
+            "never"
+        }
+        fn accepts(&self, _: Profile) -> bool {
+            true
+        }
+        fn run(
+            &self,
+            _: &onuri_interp::ir::Module,
+            _: &[Vec<u32>],
+        ) -> Result<Vec<run::Outcome>, String> {
+            panic!("a program the interpreter does not end is not sent to a backend")
+        }
+    }
+    let t = irsmith::reduce::Target {
+        backend: &Never,
+        case: vec![],
+        class: "out".into(),
+    };
+    assert!(!irsmith::with_stack(|| t.holds(&m)));
+}
+
 #[test]
 fn smoke() {
     // A loaded CI host must not turn a slow run into a failure: a generous process limit.

@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::Diag;
 use crate::ir::*;
@@ -26,7 +27,9 @@ pub enum Val {
     Ptr {
         loc: Loc,
         volatile: bool,
-        pointee: Ty,
+        /// Shared, never copied per pointer: a pointer step costs the same for a type of any
+        /// size (ADR-0042 decision 11). An `Arc`, so that a value can cross threads.
+        pointee: Arc<Ty>,
         /// The borrow tag of the debug checks ([`Machine::enable_debug_checks`]) this pointer
         /// was derived from; 0 for none. Only the debug checks set it, so it is always 0 in a
         /// normal run.
@@ -144,6 +147,11 @@ struct Frame<'m> {
     block: usize,
     inst: usize,
     env: HashMap<&'m str, Val>,
+    /// Branches this frame took in a row with no instruction between them (counted only in a
+    /// metered run), and the machine's `raw` at the last of them: `raw` moves with every
+    /// instruction, so an unchanged `raw` means that none ran. See [`Machine::idle_branch`].
+    idle: usize,
+    idle_raw: u64,
 }
 
 impl<'m> Frame<'m> {
@@ -152,6 +160,8 @@ impl<'m> Frame<'m> {
             block: 0,
             inst: 0,
             env: f.params.iter().map(|(n, _)| n.as_str()).zip(args).collect(),
+            idle: 0,
+            idle_raw: 0,
         }
     }
 }
@@ -202,25 +212,133 @@ struct Obj {
     ty: Option<ObjTy>,
 }
 
+/// The block index of every branch target of a function, by block: `[target]` for `br`,
+/// `[then, else]` for `cond_br`, `[default, case...]` for `switch`; `usize::MAX` for a label
+/// the function does not have.
+type Targets = Rc<[Box<[usize]>]>;
+
 /// The allocation type of an [`Obj`]: one value, or `n` values in a row (a heap block, a
 /// host's buffer), of a type shared by every object allocated as it.
 #[derive(Clone)]
 enum ObjTy {
-    One(Rc<Ty>),
-    Array(Rc<Ty>, u64),
+    One(Arc<Ty>),
+    Array(Arc<Ty>, u64),
 }
 
-/// Allocation types by the address of the IR type an allocation names. The type is borrowed
-/// from the module for the machine's whole life (`'m`), so an address names one type.
+/// What a pointer step needs to know of a type, computed once per type (ADR-0042 decision
+/// 11): `field.addr` and `elem.addr` read offsets here instead of summing the slots of the
+/// fields before, and take the field's or element's type as a shared [`Arc`].
+struct Shape {
+    slots: u64,
+    /// An array's element type.
+    elem: Option<Arc<Ty>>,
+    /// A struct's fields: the slot offset and type of each.
+    fields: Box<[(u64, Arc<Ty>)]>,
+    /// A struct's fields at a foreign address: the bytes of the sized fields before each.
+    bytes: Box<[u64]>,
+    /// [`Ty::size`].
+    size: Option<u64>,
+}
+
+/// A hasher for addresses (the keys of [`TyCache`]): a multiply, not SipHash, since a pointer
+/// step looks a type up.
 #[derive(Default)]
-struct TyCache(HashMap<usize, Rc<Ty>>);
+struct AddrHasher(u64);
+
+impl std::hash::Hasher for AddrHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ b as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.0 = (n as u64)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(29);
+    }
+}
+
+type AddrMap<V> = HashMap<usize, V, std::hash::BuildHasherDefault<AddrHasher>>;
+
+/// The interpreter's types, each shared: by the address of the IR type an instruction names
+/// (borrowed from the module for the machine's whole life, `'m`, so an address names one
+/// type), and by the address of every [`Arc`] the machine made, which the cache holds so that
+/// the address stays that type's. A type is copied once into an `Arc`, and once more for each
+/// field or element type a pointer step reaches, never per instruction (ADR-0042 decision 11).
+#[derive(Default)]
+struct TyCache {
+    by_ir: AddrMap<Arc<Ty>>,
+    /// Every `Arc` made here, and its shape once a pointer step needed it.
+    made: AddrMap<(Arc<Ty>, Option<Rc<Shape>>)>,
+    /// A struct written by name only, resolved to the module's definition, by name.
+    named: HashMap<String, Arc<Ty>>,
+}
 
 impl TyCache {
-    fn get<'m>(&mut self, t: &'m Ty, _module: &'m Module) -> Rc<Ty> {
-        self.0
-            .entry(t as *const Ty as usize)
-            .or_insert_with(|| Rc::new(t.clone()))
-            .clone()
+    fn get<'m>(&mut self, t: &'m Ty, _module: &'m Module) -> Arc<Ty> {
+        if let Some(r) = self.by_ir.get(&(t as *const Ty as usize)) {
+            return r.clone();
+        }
+        let r = self.keep(Arc::new(t.clone()));
+        self.by_ir.insert(t as *const Ty as usize, r.clone());
+        r
+    }
+
+    /// Hold `r`, so that its address names its type for the machine's life.
+    fn keep(&mut self, r: Arc<Ty>) -> Arc<Ty> {
+        self.made
+            .entry(Arc::as_ptr(&r) as usize)
+            .or_insert_with(|| (r.clone(), None));
+        r
+    }
+
+    /// The shape of `t`. A type the cache made is measured once and keeps its shape (and the
+    /// cache keeps the field and element types it gives); any other (a host's) is measured
+    /// each time, which costs its size.
+    fn shape(&mut self, t: &Arc<Ty>) -> Rc<Shape> {
+        let key = Arc::as_ptr(t) as usize;
+        match self.made.get(&key) {
+            Some((_, Some(s))) => s.clone(),
+            Some((_, None)) => {
+                let s = Rc::new(self.measure(t, true));
+                self.made.get_mut(&key).expect("made").1 = Some(s.clone());
+                s
+            }
+            None => Rc::new(self.measure(t, false)),
+        }
+    }
+
+    fn measure(&mut self, t: &Ty, keep: bool) -> Shape {
+        let mut rc = |t: &Ty| {
+            let r = Arc::new(t.clone());
+            if keep { self.keep(r) } else { r }
+        };
+        let (elem, fields, bytes) = match t {
+            Ty::Array(e, _) => (Some(rc(e)), Vec::new(), Vec::new()),
+            Ty::Struct(_, fs) => {
+                let (mut at, mut by) = (0u64, 0u64);
+                let mut fields = Vec::with_capacity(fs.len());
+                let mut bytes = Vec::with_capacity(fs.len());
+                for f in fs {
+                    fields.push((at, rc(f)));
+                    bytes.push(by);
+                    at = at.saturating_add(slots(f));
+                    by = by.wrapping_add(f.size().unwrap_or(0));
+                }
+                (None, fields, bytes)
+            }
+            _ => (None, Vec::new(), Vec::new()),
+        };
+        Shape {
+            slots: slots(t),
+            elem,
+            fields: fields.into(),
+            bytes: bytes.into(),
+            size: t.size(),
+        }
     }
 }
 
@@ -231,6 +349,14 @@ pub struct Memory {
     objs: Vec<Obj>,
     /// The fuzzer's debug checks ([`Machine::enable_debug_checks`]); `None` in a normal run.
     dbg: Option<Box<dbg::Dbg>>,
+    /// Work that is not an instruction, for the pace of the deadline check
+    /// ([`Machine::check_limits`], ADR-0042): one per slot allocated or copied, per branch of
+    /// a metered frame, and per marker and slot the loan tracker handles.
+    work: u64,
+    /// Slots of every object whose storage is still held (all of them, but heap objects that
+    /// were freed in a run without debug checks), plus one per object for its record, which
+    /// stays when the object is freed ([`Machine::mem_limit`], [`OBJ_RECORD_SLOTS`]).
+    retained: u64,
 }
 
 /// The debug tag of a pointer value (0 for anything else).
@@ -242,10 +368,11 @@ fn tag_of(p: &Val) -> u32 {
 }
 
 /// Number of slots a value of this type occupies (arrays are flattened).
+/// Saturating: a type of IR text can name more than `u64::MAX` slots, which no limit admits.
 pub(crate) fn slots(t: &Ty) -> u64 {
     match t {
-        Ty::Array(e, n) => slots(e) * n,
-        Ty::Struct(_, fs) => fs.iter().map(slots).sum(),
+        Ty::Array(e, n) => slots(e).saturating_mul(*n),
+        Ty::Struct(_, fs) => fs.iter().fold(0u64, |a, f| a.saturating_add(slots(f))),
         _ => 1,
     }
 }
@@ -261,6 +388,8 @@ fn leaf_tys<'t>(t: &'t Ty, out: &mut Vec<&'t Ty>) {
 
 impl Memory {
     fn alloc(&mut self, n: u64, init: Option<Val>) -> usize {
+        self.work += n;
+        self.retained += n + OBJ_RECORD_SLOTS;
         self.objs.push(Obj {
             slots: vec![init; n as usize],
             freed: false,
@@ -272,7 +401,7 @@ impl Memory {
     }
 
     /// [`Memory::alloc`] of one value of type `t`, whose layout the object remembers.
-    fn alloc_ty(&mut self, t: Rc<Ty>) -> usize {
+    fn alloc_ty(&mut self, t: Arc<Ty>) -> usize {
         let obj = self.alloc(slots(&t), None);
         self.objs[obj].ty = Some(ObjTy::One(t));
         obj
@@ -324,7 +453,13 @@ impl Memory {
         };
         let o = &self.objs[*obj];
         let t = o.ty.as_ref()?;
-        if *idx >= o.slots.len() as u64 {
+        // A freed heap object has given its slots back; its type still says how many it had.
+        let len = match t {
+            _ if !o.freed => o.slots.len() as u64,
+            ObjTy::One(t) => slots(t),
+            ObjTy::Array(t, n) => slots(t) * n,
+        };
+        if *idx >= len {
             return Some(0);
         }
         let k = match t {
@@ -400,7 +535,8 @@ impl Memory {
     pub fn alloc_array(&mut self, elem: Ty, vals: Vec<Val>) -> Val {
         let n = vals.len() as u64;
         let obj = self.alloc(n, None);
-        self.objs[obj].ty = Some(ObjTy::Array(Rc::new(elem.clone()), n));
+        let elem = Arc::new(elem);
+        self.objs[obj].ty = Some(ObjTy::Array(elem.clone(), n));
         for (k, v) in vals.into_iter().enumerate() {
             self.objs[obj].slots[k] = Some(v);
         }
@@ -671,6 +807,7 @@ impl Memory {
         cause: dbg::Cause,
     ) -> Result<(), String> {
         let under = self.dbg_under(p, n);
+        self.work += under.iter().map(|&(_, a, b)| (b - a) as u64).sum::<u64>();
         let Some(d) = self.dbg.as_mut() else {
             return Ok(());
         };
@@ -715,10 +852,13 @@ impl Memory {
     fn dbg_len_slot(&self, p: &Val) -> Option<(usize, usize)> {
         let Val::Ptr {
             loc: Loc::Obj { obj, idx },
-            pointee: Ty::Struct(n, fs),
+            pointee,
             ..
         } = p
         else {
+            return None;
+        };
+        let Ty::Struct(n, fs) = &**pointee else {
             return None;
         };
         let idx = *idx as usize;
@@ -736,7 +876,7 @@ impl Memory {
                     idx: idx as u64,
                 },
                 volatile: false,
-                pointee: fs.first()?.clone(),
+                pointee: Arc::new(fs.first()?.clone()),
                 tag: 0,
             })
         } else {
@@ -838,10 +978,13 @@ impl Memory {
     fn dbg_coll_range(&mut self, p: &Val, range: Option<(usize, usize)>) {
         let Val::Ptr {
             loc: Loc::Obj { obj, idx },
-            pointee: Ty::Struct(n, fs),
+            pointee,
             ..
         } = p
         else {
+            return;
+        };
+        let Ty::Struct(n, fs) = &**pointee else {
             return;
         };
         let (obj, idx, by) = (*obj, *idx as usize, tag_of(p));
@@ -904,7 +1047,7 @@ impl Memory {
                         idx: idx as u64,
                     },
                     volatile: false,
-                    pointee: st.clone(),
+                    pointee: Arc::new(st.clone()),
                     tag: by,
                 },
                 range,
@@ -986,23 +1129,48 @@ pub struct Machine<'m, H: Host> {
     /// The most steps one `call_export` (or `run_entry`) may take; past it the call fails with
     /// `step budget`. `None`: no budget. The Web tests set it so that an export that spins
     /// (W1) fails instead of hanging; the benchmark's Onuri time limits are step budgets
-    /// (ADR-0020). What a step is: see [`std_call_cost`].
+    /// (ADR-0020). What a step is: see [`std_call_cost`]. Every run of a program's own code
+    /// spends it, a loop of blocks without instructions included (ADR-0042).
     pub step_limit: Option<u64>,
     /// The shared allocation types of the memory's objects (`Obj::ty`).
     tys: TyCache,
     steps: u64,
     /// Words moved by copies and not yet charged (one step per [`WORDS_PER_STEP`]).
     moved: u64,
-    /// Instructions run in every frame while metering, to check `deadline` every
-    /// [`DEADLINE_EVERY`] of them.
+    /// The interpreter's work while metering, to check `deadline` every [`DEADLINE_EVERY`]
+    /// units of it: one per instruction run in any frame (std frames too) and per charged
+    /// branch ([`Machine::idle_branch`]), and one per slot an allocation makes or a
+    /// `copy.bytes` moves, so that instructions that are slow by size reach the check as
+    /// soon as the same time spent in small ones would. It only grows during a call, and it
+    /// grows with every instruction: a frame reads it to see whether one ran.
     raw: u64,
-    /// A wall-clock deadline for the run, checked every [`DEADLINE_EVERY`] instructions: past
-    /// it the run fails with `deadline`. Std frames are charged a fixed cost, not their
-    /// instructions, so the step budget alone does not bound their time; this does.
+    /// The work (`raw + mem.work`) at which `deadline` is read next.
+    deadline_at: u64,
+    /// A wall-clock deadline for the run, checked every [`DEADLINE_EVERY`] units of work
+    /// (`raw`): past it the run fails with `deadline`. Std frames are charged a fixed cost,
+    /// not their instructions, so the step budget alone does not bound their time; this does.
     pub deadline: Option<std::time::Instant>,
     /// The per-call step cost of each std collection function of the module, by IR name
-    /// ([`std_call_cost`]).
+    /// ([`std_call_cost`]). Empty unless the frontend generated them (`Module::std_colls`): a
+    /// function of IR text that only has such a name is metered like any other.
     std_costs: HashMap<&'m str, u64>,
+    /// The module's functions by name and by code address ([`code_addr`]), and its globals'
+    /// types: a call, a `call_indirect`, a `func.addr` and a `global.addr` do not search the
+    /// module.
+    fn_ix: HashMap<&'m str, usize>,
+    addr_ix: HashMap<u64, usize>,
+    global_tys: HashMap<&'m str, &'m Ty>,
+    /// The branch targets of each function that ran ([`Machine::targets`]): a branch does not
+    /// search the function's blocks. By the function's index in the module, and by address
+    /// for a function that is not the module's (the loan tracker's marked copies).
+    targets: Vec<Option<Targets>>,
+    targets_other: HashMap<usize, Targets>,
+    /// The most slots the run's memory objects may hold at once; an allocation past it ends
+    /// the run with `memory limit`. `None`: [`MEM_SLOTS`]. A freed heap object's slots are
+    /// given back (unless the debug checks are on, which keep them); the stack objects of a
+    /// call that returned are not, so a long run's memory grows with its calls, and this
+    /// bounds it (ADR-0042 decision 6).
+    pub mem_limit: Option<u64>,
     /// The value `@rand_seed` gives (the `Map` hash seed). Tests vary it to show that a
     /// program's output does not depend on it (domains/web/VALUES.md W7).
     pub map_seed: u64,
@@ -1023,7 +1191,8 @@ pub const CALL_DEPTH_LIMIT: u64 = 1 << 16;
 /// (ADR-0020): a compiled `memcpy` moves about a cache line per cycle-sized step.
 pub const WORDS_PER_STEP: u64 = 8;
 
-/// A metered run checks its `deadline` every this many instructions (in every frame).
+/// A metered run checks its `deadline` every this many units of work: instructions (in every
+/// frame), charged branches, and slots allocated or copied.
 pub const DEADLINE_EVERY: u64 = 1 << 20;
 
 /// An allocation or a free inside a std function: about what a compiled allocator call costs.
@@ -1043,6 +1212,12 @@ pub const STD_HEAP_OP_COST: u64 = 20;
 ///   below; inside it, every stored word costs 1/[`WORDS_PER_STEP`] of a step (so the element
 ///   shift of `insert`/`remove` and the copy of a growing buffer cost by size), and every
 ///   allocation or free [`STD_HEAP_OP_COST`].
+/// - A terminator is not a step, except in a cycle of blocks that runs no instruction
+///   (`^l: br ^l`, the source `loop { }`), which would otherwise never spend a budget: a
+///   frame's branches in a row without an instruction, past the number of blocks of its
+///   function, are one step each (ADR-0042, `Machine::idle_branch`). A run that never
+///   repeats a block without running an instruction is not charged for any branch. A kernel
+///   invocation that runs no instruction is one step of its launch.
 ///
 /// The costs model what compiled code does in each call, in simple operations (an add, a
 /// compare, a load, a store), not what the interpreter does: the interpreter runs these
@@ -1152,6 +1327,18 @@ fn with_stack_sizes<T: Send>(
 pub const HEAP_OBJ_SLOTS: u64 = 1 << 22;
 /// The most heap slots live at once when the run sets no `heap_limit`.
 pub const HEAP_LIVE_SLOTS: u64 = 1 << 24;
+/// The most slots a run's memory objects hold at once when it sets no `mem_limit`
+/// ([`Machine::mem_limit`]). A slot is 40 bytes of the host's memory (an object's record
+/// about 56, counted as [`OBJ_RECORD_SLOTS`]): at most 1.9 GB at the limit.
+pub const MEM_SLOTS: u64 = 1 << 25;
+/// What the record of one memory object counts toward `mem_limit`, in slots, live or freed:
+/// a freed heap object gives its slots back but keeps its record (a tombstone, so that a
+/// later access is `use after free`), and a loop of `heap.alloc` and `heap.free` would
+/// otherwise grow the host's memory by its records without limit (ADR-0042 decision 6).
+pub const OBJ_RECORD_SLOTS: u64 = 1;
+/// The most invocations of one workgroup of a launch (`size[0] * size[1]`): they are all
+/// alive at once, between barriers. Vulkan's `maxComputeWorkGroupInvocations` is far lower.
+pub const WORKGROUP_INVOCATIONS: u64 = 1 << 16;
 
 /// An allocation failure traps (RFC-0007 F3).
 fn alloc_failed(line: usize, inst: &str) -> Fault {
@@ -1281,12 +1468,35 @@ impl<'m, H: Host> Machine<'m, H> {
             steps: 0,
             moved: 0,
             raw: 0,
+            deadline_at: DEADLINE_EVERY,
             deadline: None,
             std_costs: module
                 .fns
                 .iter()
+                .filter(|_| module.std_colls)
                 .filter_map(|f| std_call_cost(&f.name).map(|c| (f.name.as_str(), c)))
                 .collect(),
+            // The first function or global of a name, as `Module::func` finds it.
+            fn_ix: module
+                .fns
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(k, f)| (f.name.as_str(), k))
+                .collect(),
+            addr_ix: (0..module.fns.len())
+                .rev()
+                .map(|k| (code_addr(k), k))
+                .collect(),
+            global_tys: module
+                .globals
+                .iter()
+                .rev()
+                .map(|g| (g.name.as_str(), &g.ty))
+                .collect(),
+            targets: vec![None; module.fns.len()],
+            targets_other: HashMap::new(),
+            mem_limit: None,
             map_seed: MAP_SEED,
             seed_reads: 0,
         };
@@ -1295,11 +1505,25 @@ impl<'m, H: Host> Machine<'m, H> {
             .iter()
             .filter(|g| kept.globals.contains(g.name.as_str()))
         {
+            // Globals are memory objects of the run like any other: under `mem_limit` (the
+            // default here; a caller sets its own after `new`), so a huge one is the clean
+            // `memory limit` error, not an allocation that aborts the process (ADR-0042).
+            let k = match (&g.bytes, &g.elems) {
+                (Some(bs), _) => bs.len() as u64,
+                (_, Some(es)) => es.len() as u64,
+                _ => slots(&g.ty),
+            };
+            if let Err(f) = m.mem_room(k, 0) {
+                return Err(match f {
+                    Fault::Err(d) => d,
+                    Fault::Halt => unreachable!("mem_room only fails"),
+                });
+            }
             if let Some(bs) = &g.bytes {
                 let idx = m.mem.alloc(bs.len() as u64, None);
                 let o = &mut m.mem.objs[idx];
                 o.ty = Some(ObjTy::Array(
-                    Rc::new(Ty::Int {
+                    Arc::new(Ty::Int {
                         signed: false,
                         bits: 8,
                     }),
@@ -1330,7 +1554,7 @@ impl<'m, H: Host> Machine<'m, H> {
                 let idx = m.mem.alloc(vals.len() as u64, None);
                 let o = &mut m.mem.objs[idx];
                 if slots(&g.ty) == o.slots.len() as u64 {
-                    o.ty = Some(ObjTy::One(Rc::new(g.ty.clone())));
+                    o.ty = Some(ObjTy::One(Arc::new(g.ty.clone())));
                 }
                 for (slot, v) in o.slots.iter_mut().zip(vals) {
                     *slot = Some(v);
@@ -1371,7 +1595,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     Err(Fault::Halt) => unreachable!(),
                 });
             }
-            let idx = m.mem.alloc_ty(Rc::new(g.ty.clone()));
+            let idx = m.mem.alloc_ty(Arc::new(g.ty.clone()));
             for (k, s) in m.mem.objs[idx].slots.iter_mut().enumerate() {
                 *s = vals[k % vals.len()].clone();
             }
@@ -1453,7 +1677,7 @@ impl<'m, H: Host> Machine<'m, H> {
                 ));
             }
         }
-        (self.steps, self.moved, self.raw) = (0, 0, 0);
+        self.reset_meter();
         match self.call(&f.name, args, f.line) {
             Ok(v) => Ok(Outcome::Returned(v)),
             Err(Fault::Halt) => Ok(Outcome::Halted),
@@ -1471,10 +1695,8 @@ impl<'m, H: Host> Machine<'m, H> {
     /// a code address (a thread's start routine) reaches it. Only exact [`code_addr`] values.
     pub fn fn_at(&self, addr: u64) -> Option<&'m Func> {
         let module = self.module;
-        let k = (0..module.fns.len()).find(|&k| code_addr(k) == addr)?;
-        let f = &module.fns[k];
-        (f.attrs.export.is_some() || module.address_taken().iter().any(|g| g.name == f.name))
-            .then_some(f)
+        let f = &module.fns[*self.addr_ix.get(&addr)?];
+        (f.attrs.export.is_some() || self.taken.contains(f.name.as_str())).then_some(f)
     }
 
     /// Calls the function at code address `addr` ([`Machine::fn_at`]) as foreign code would,
@@ -1499,7 +1721,7 @@ impl<'m, H: Host> Machine<'m, H> {
                 ),
             ));
         }
-        (self.steps, self.moved, self.raw) = (0, 0, 0);
+        self.reset_meter();
         match self.call(&f.name, args, f.line) {
             Ok(v) => Ok(Outcome::Returned(v)),
             Err(Fault::Halt) => Ok(Outcome::Halted),
@@ -1512,8 +1734,83 @@ impl<'m, H: Host> Machine<'m, H> {
 
     /// Steps taken so far, counted while a `step_limit` or a `deadline` is set (the
     /// benchmark's time limits are calibrated with it, ADR-0020; see [`std_call_cost`]).
+    /// A run that ended on its budget has counted the instruction that passed it: `limit + 1`
+    /// for an instruction of one step, and up to `limit + 2^19` for one that is charged by
+    /// size (a `copy.bytes` of a whole heap object, 2^22 slots at 8 slots a step). The count
+    /// is what was charged, not clamped to the limit.
     pub fn steps(&self) -> u64 {
         self.steps
+    }
+
+    /// A new call from outside (`call_export`, `call_at`): its budget starts at zero.
+    fn reset_meter(&mut self) {
+        (self.steps, self.moved, self.raw) = (0, 0, 0);
+        self.deadline_at = self.mem.work + DEADLINE_EVERY;
+    }
+
+    /// Slots held by the run's memory objects ([`Machine::mem_limit`]).
+    pub fn mem_slots(&self) -> u64 {
+        self.mem.retained
+    }
+
+    /// Room for an object of `k` slots (and its record), or the `memory limit` error that
+    /// ends the run.
+    fn mem_room(&self, k: u64, line: usize) -> Result<(), Fault> {
+        let limit = self.mem_limit.unwrap_or(MEM_SLOTS);
+        if self
+            .mem
+            .retained
+            .saturating_add(k)
+            .saturating_add(OBJ_RECORD_SLOTS)
+            > limit
+        {
+            return Err(rt(
+                line,
+                format!(
+                    "memory limit: an object of {k} slot(s) would bring the run's memory past {limit} slots ({} are held; the stack objects of calls that returned are kept)",
+                    self.mem.retained
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The branch targets of `f`, resolved when `f` first runs.
+    fn targets(&mut self, f: &'m Func) -> Targets {
+        let build = || -> Targets {
+            // The first block of a label, as a search would find it.
+            let index: HashMap<&str, usize> = f
+                .blocks
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(k, b)| (b.label.as_str(), k))
+                .collect();
+            let at = |l: &String| index.get(l.as_str()).copied().unwrap_or(usize::MAX);
+            f.blocks
+                .iter()
+                .map(|b| match &b.term {
+                    Term::Br(l, _) => [at(l)].into(),
+                    Term::CondBr(_, t, e) => [at(&t.0), at(&e.0)].into(),
+                    Term::Switch(_, d, cases) => std::iter::once(at(&d.0))
+                        .chain(cases.iter().map(|c| at(&c.1.0)))
+                        .collect(),
+                    Term::Ret(_) | Term::Trap(_) => [].into(),
+                })
+                .collect()
+        };
+        // Its index, when `f` is one of the module's functions.
+        let fns = self.module.fns.as_ptr_range();
+        let p = f as *const Func;
+        if fns.contains(&p) {
+            let k = (p as usize - fns.start as usize) / std::mem::size_of::<Func>();
+            self.targets[k].get_or_insert_with(build).clone()
+        } else {
+            self.targets_other
+                .entry(p as usize)
+                .or_insert_with(build)
+                .clone()
+        }
     }
 
     /// The module being run.
@@ -1525,8 +1822,10 @@ impl<'m, H: Host> Machine<'m, H> {
     /// code address (a NativeActivity callback table) finds the function it calls.
     pub fn export_at(&self, addr: u64) -> Option<&'m str> {
         let module = self.module;
-        let k = (0..module.fns.len()).find(|&k| code_addr(k) == addr)?;
-        module.fns[k].attrs.export.as_deref()
+        module.fns[*self.addr_ix.get(&addr)?]
+            .attrs
+            .export
+            .as_deref()
     }
 
     /// Heap slots allocated and not yet freed.
@@ -1565,6 +1864,8 @@ impl<'m, H: Host> Machine<'m, H> {
     // `CALL_DEPTH_LIMIT` frames fit `STACK_BYTES` even unoptimized.
     fn call(&mut self, name: &str, args: Vec<Val>, line: usize) -> Result<Val, Fault> {
         let f = self.callee(name, args.len(), line)?;
+        // A call's time grows with its arguments: work for the pace of the deadline check.
+        self.mem.work += args.len() as u64;
         self.depth += 1;
         self.stats.max_call_depth = self.stats.max_call_depth.max(self.depth);
         let r = self.exec(f, args);
@@ -1576,8 +1877,10 @@ impl<'m, H: Host> Machine<'m, H> {
     /// past the call-depth limit, the `stack overflow` trap.
     fn callee(&self, name: &str, n: usize, line: usize) -> Result<&'m Func, Fault> {
         let module = self.module;
-        let f = module
-            .func(name)
+        let f = self
+            .fn_ix
+            .get(name)
+            .map(|&k| &module.fns[k])
             .ok_or_else(|| rt(line, format!("unknown function `{name}`")))?;
         if !self.kept.contains(name) {
             return Err(rt(
@@ -1773,10 +2076,13 @@ impl<'m, H: Host> Machine<'m, H> {
         }
         let Some(Val::Ptr {
             loc: Loc::Obj { obj, idx },
-            pointee: Ty::Struct(n, fs),
+            pointee,
             ..
         }) = p
         else {
+            return Ok(());
+        };
+        let Ty::Struct(n, fs) = &**pointee else {
             return Ok(());
         };
         let (obj, idx) = (*obj, *idx as usize);
@@ -2042,6 +2348,7 @@ impl<'m, H: Host> Machine<'m, H> {
     ) -> Result<Stop, Fault> {
         let metered = self.step_limit.is_some() || self.deadline.is_some();
         let std = metered && self.std_costs.contains_key(f.name.as_str());
+        let targets = self.targets(f);
         loop {
             let b = &f.blocks[fr.block];
             while fr.inst < b.insts.len() {
@@ -2049,6 +2356,10 @@ impl<'m, H: Host> Machine<'m, H> {
                 let act = lf.map_or(&LoanAct::Run, |l| &l.acts[fr.block][fr.inst]);
                 fr.inst += 1;
                 if !matches!(act, LoanAct::Run | LoanAct::Call(_)) {
+                    // A marker is not an instruction: no step, and `raw` does not move, so a
+                    // cycle of blocks that hold only markers is still one without
+                    // instructions (`idle_branch`). It is work for the deadline's pace.
+                    self.mem.work += 1;
                     self.loan_marker(f, inst, act, fr)?;
                     continue;
                 }
@@ -2076,7 +2387,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     fr.env.insert(d.as_str(), v);
                 }
             }
-            if let Some(stop) = self.terminate(f, fr)? {
+            if let Some(stop) = self.terminate(f, fr, &targets, metered)? {
                 return Ok(stop);
             }
         }
@@ -2144,7 +2455,7 @@ impl<'m, H: Host> Machine<'m, H> {
         // A view is passed as its pointer and its length: lowering names the length's
         // parameter after the pointer's (`%arg.s`, `%arg.s.len`).
         let callee = match &inst.op {
-            Op::Call(g, _) => self.module.func(g),
+            Op::Call(g, _) => self.fn_ix.get(g.as_str()).map(|&k| &self.module.fns[k]),
             _ => None,
         };
         for &k in ws {
@@ -2194,6 +2505,7 @@ impl<'m, H: Host> Machine<'m, H> {
         // A std collection function's own instructions are not counted: every call of it pays
         // its fixed cost (`std_call_cost`), and copies inside it are charged by size.
         let std = metered && self.std_costs.contains_key(f.name.as_str());
+        let targets = self.targets(f);
         loop {
             let b = &f.blocks[fr.block];
             while fr.inst < b.insts.len() {
@@ -2221,14 +2533,14 @@ impl<'m, H: Host> Machine<'m, H> {
                     fr.env.insert(d.as_str(), v);
                 }
             }
-            if let Some(stop) = self.terminate(f, fr)? {
+            if let Some(stop) = self.terminate(f, fr, &targets, metered)? {
                 return Ok(stop);
             }
         }
     }
 
     /// Charge `inst` (ADR-0020): one step in a user frame; in a std frame nothing, except a
-    /// store, which moves a word. Then the budget, and every [`DEADLINE_EVERY`] instructions
+    /// store, which moves a word. Then the budget, and every [`DEADLINE_EVERY`] units of work
     /// the deadline.
     fn meter(&mut self, inst: &Inst, std: bool) -> Result<(), Fault> {
         self.raw += 1;
@@ -2243,19 +2555,85 @@ impl<'m, H: Host> Machine<'m, H> {
                 _ => {}
             }
         }
-        if self.raw.is_multiple_of(DEADLINE_EVERY)
-            && self.deadline.is_some_and(|d| std::time::Instant::now() > d)
-        {
-            return Err(rt(inst.line, "timed out: wall-clock deadline exceeded"));
+        self.check_limits(inst.line)
+    }
+
+    /// The deadline, when [`DEADLINE_EVERY`] units of work were done since it was last read,
+    /// and the step budget.
+    #[inline]
+    fn check_limits(&mut self, line: usize) -> Result<(), Fault> {
+        if self.raw + self.mem.work >= self.deadline_at {
+            self.read_deadline(line)?;
         }
         if let Some(limit) = self.step_limit
             && self.steps > limit
         {
             return Err(rt(
-                inst.line,
+                line,
                 format!("timed out: step budget of {limit} steps exceeded"),
             ));
         }
+        Ok(())
+    }
+
+    /// The clock, read every [`DEADLINE_EVERY`] units of work.
+    #[cold]
+    #[inline(never)]
+    fn read_deadline(&mut self, line: usize) -> Result<(), Fault> {
+        self.deadline_at = self.raw + self.mem.work + DEADLINE_EVERY;
+        if self.deadline.is_some_and(|d| std::time::Instant::now() > d) {
+            return Err(rt(line, "timed out: wall-clock deadline exceeded"));
+        }
+        Ok(())
+    }
+
+    /// One step for progress that ran no instruction (ADR-0042): a branch of a cycle of
+    /// blocks without instructions ([`Machine::idle_branch`]), or a kernel invocation that
+    /// ran none ([`Machine::launch_groups`]). Charged in std frames too: a std collection
+    /// function has no such cycle. Then the budget and the deadline, as for an instruction.
+    #[cold]
+    #[inline(never)]
+    fn idle_step(&mut self, line: usize) -> Result<(), Fault> {
+        self.raw += 1;
+        self.steps += 1;
+        self.check_limits(line)
+    }
+
+    /// A metered frame is about to branch (`br`, `cond_br`, `switch`). A terminator is not a
+    /// step (ADR-0020), so a cycle of blocks without instructions (`^l: br ^l`, the
+    /// frontend's `loop { }`) would never spend a budget or reach the deadline check
+    /// (ADR-0042, issue #191). The frame counts the branches it took in a row with no
+    /// instruction between them. Up to the function's number of blocks nothing is charged: a
+    /// path that enters no block twice is at most that long, so a run that never repeats a
+    /// block without running an instruction keeps the count it always had. Past it, some
+    /// block was entered twice with no instruction in between, and every further branch is
+    /// one step ([`Machine::idle_step`]) until the frame runs an instruction again. (Such a
+    /// cycle is not always endless: block parameters can permute values until a `switch`
+    /// leaves it. It is then charged for the turns past the first repeat.)
+    #[inline]
+    fn idle_branch(
+        &mut self,
+        f: &Func,
+        fr: &mut Frame<'m>,
+        size: u64,
+        line: usize,
+    ) -> Result<(), Fault> {
+        if fr.idle_raw != self.raw {
+            // An instruction ran since this frame's last branch (in it, or in a frame it
+            // called: a call is an instruction).
+            fr.idle = 0;
+        }
+        fr.idle += 1;
+        // Every branch is work for the pace of the deadline check, charged or not: a function
+        // of many blocks takes many free branches for each instruction it runs. `size`: what
+        // its time grows with (block arguments, the cases of a `switch`).
+        self.mem.work += 1 + size;
+        if fr.idle > f.blocks.len() {
+            self.idle_step(line)?;
+        } else if self.raw + self.mem.work >= self.deadline_at {
+            self.read_deadline(line)?;
+        }
+        fr.idle_raw = self.raw;
         Ok(())
     }
 
@@ -2297,16 +2675,34 @@ impl<'m, H: Host> Machine<'m, H> {
     /// Run the terminator of `fr`'s block: the frame's result, or `None` after moving `fr` to
     /// the start of the next block. Kept out of `run_frame`, which is on the host stack once
     /// per IR call.
-    fn terminate(&mut self, f: &'m Func, fr: &mut Frame<'m>) -> Result<Option<Stop>, Fault> {
+    fn terminate(
+        &mut self,
+        f: &'m Func,
+        fr: &mut Frame<'m>,
+        targets: &Targets,
+        metered: bool,
+    ) -> Result<Option<Stop>, Fault> {
         let b = &f.blocks[fr.block];
         let line = b.term_line;
+        if metered {
+            let size = match &b.term {
+                Term::Br(_, a) => Some(a.len()),
+                Term::CondBr(_, t, e) => Some(t.1.len().max(e.1.len())),
+                Term::Switch(_, d, cases) => Some(d.1.len() + cases.len()),
+                Term::Ret(_) | Term::Trap(_) => None,
+            };
+            if let Some(size) = size {
+                self.idle_branch(f, fr, size as u64, line)?;
+            }
+        }
         let env = &fr.env;
         let get = |n: &str| {
             env.get(n)
                 .cloned()
                 .ok_or_else(|| rt(line, format!("undefined value `{n}`")))
         };
-        let (label, targs) = match &b.term {
+        // The target taken: its place in the block's row of `targets`, its label and arguments.
+        let (k, label, targs) = match &b.term {
             Term::Ret(None) => return Ok(Some(Stop::Returned(Val::Unit))),
             Term::Ret(Some(n)) => return Ok(Some(Stop::Returned(get(n)?))),
             Term::Trap(code) => {
@@ -2316,28 +2712,29 @@ impl<'m, H: Host> Machine<'m, H> {
                     _ => d,
                 }));
             }
-            Term::Br(l, a) => (l, a),
+            Term::Br(l, a) => (0, l, a),
             Term::Switch(v, d, cases) => match get(v)? {
                 Val::Int { v, signed, bits } => {
                     let x = to_i128(v, signed, bits);
-                    let (l, a) = cases.iter().find(|c| c.0 == x).map_or(d, |c| &c.1);
-                    (l, a)
+                    match cases.iter().position(|c| c.0 == x) {
+                        Some(k) => (k + 1, &cases[k].1.0, &cases[k].1.1),
+                        None => (0, &d.0, &d.1),
+                    }
                 }
                 other => {
                     return Err(rt(line, format!("switch needs an integer, got {other:?}")));
                 }
             },
             Term::CondBr(c, t, e) => match get(c)? {
-                Val::Bool(true) => (&t.0, &t.1),
-                Val::Bool(false) => (&e.0, &e.1),
+                Val::Bool(true) => (0, &t.0, &t.1),
+                Val::Bool(false) => (1, &e.0, &e.1),
                 other => return Err(rt(line, format!("cond_br needs bool, got {other:?}"))),
             },
         };
-        let next = f
-            .blocks
-            .iter()
-            .position(|x| &x.label == label)
-            .ok_or_else(|| rt(line, format!("unknown block `^{label}`")))?;
+        let next = targets[fr.block][k];
+        if next == usize::MAX {
+            return Err(rt(line, format!("unknown block `^{label}`")));
+        }
         let nb = &f.blocks[next];
         if nb.params.len() != targs.len() {
             return Err(rt(
@@ -2383,6 +2780,16 @@ impl<'m, H: Host> Machine<'m, H> {
                 ),
             ));
         }
+        if size[0] as u64 * size[1] as u64 > WORKGROUP_INVOCATIONS {
+            return Err(Diag::new(
+                "runtime",
+                f.line,
+                format!(
+                    "a workgroup of {} x {} invocations is more than the interpreter runs at once ({WORKGROUP_INVOCATIONS})",
+                    size[0], size[1]
+                ),
+            ));
+        }
         if groups.contains(&0) || size.contains(&0) {
             return Err(Diag::new(
                 "runtime",
@@ -2408,6 +2815,7 @@ impl<'m, H: Host> Machine<'m, H> {
             Fault::Err(d) => d,
             Fault::Halt => Diag::new("runtime", f.line, "halt inside a kernel"),
         };
+        let metered = self.step_limit.is_some() || self.deadline.is_some();
         // ponytail: invocations run in id order within a phase and workgroups in grid order, so a
         // data race (no barrier between conflicting accesses) is not detected; randomize or
         // track per-phase access sets when a litmus needs race detection.
@@ -2427,9 +2835,16 @@ impl<'m, H: Host> Machine<'m, H> {
                     let mut at_barrier = Vec::new();
                     for (id, fr) in ids.iter().zip(frames.iter_mut()) {
                         self.gpu.as_mut().unwrap().local = *id;
+                        let raw = self.raw;
                         match self.run_frame(f, fr, true).map_err(to_diag)? {
                             Stop::Barrier => at_barrier.push((fr.block, fr.inst)),
                             Stop::Returned(_) => {}
+                        }
+                        // An invocation that ran no instruction (an empty kernel, or the
+                        // `ret` after its last barrier) is one step, so that the grid, which
+                        // the host chooses, cannot outrun the budget or the deadline.
+                        if metered && self.raw == raw {
+                            self.idle_step(f.line).map_err(to_diag)?;
                         }
                     }
                     if at_barrier.is_empty() {
@@ -2475,34 +2890,48 @@ impl<'m, H: Host> Machine<'m, H> {
 
     /// A heap object of `n` consecutive `t`s, or `None` when the allocation fails: more than
     /// `HEAP_OBJ_SLOTS` slots, or past `heap_limit` (default `HEAP_LIVE_SLOTS`).
-    fn heap_obj(&mut self, t: &'m Ty, n: u64) -> Option<Val> {
-        let k = slots(t).checked_mul(n).filter(|&k| k <= HEAP_OBJ_SLOTS)?;
+    /// An allocation the program can handle fails that way (`None`); one that would pass the
+    /// run's memory limit ([`Machine::mem_limit`]) ends the run.
+    fn heap_obj(&mut self, t: &'m Ty, n: u64, line: usize) -> Result<Option<Val>, Fault> {
+        let r = self.tys.get(t, self.module);
+        let Some(k) = self
+            .tys
+            .shape(&r)
+            .slots
+            .checked_mul(n)
+            .filter(|&k| k <= HEAP_OBJ_SLOTS)
+        else {
+            return Ok(None);
+        };
         let live = self.heap_live + k;
         if live > self.heap_limit.unwrap_or(HEAP_LIVE_SLOTS) {
-            return None;
+            return Ok(None);
         }
+        self.mem_room(k, line)?;
         self.heap_live = live;
         let obj = self.mem.alloc(k, None);
         self.mem.objs[obj].heap = true;
-        self.mem.objs[obj].ty = Some(ObjTy::Array(self.tys.get(t, self.module), n));
-        Some(Val::Ptr {
+        self.mem.objs[obj].ty = Some(ObjTy::Array(r.clone(), n));
+        Ok(Some(Val::Ptr {
             loc: Loc::Obj { obj, idx: 0 },
             volatile: false,
-            pointee: t.clone(),
+            pointee: r,
             tag: 0,
-        })
+        }))
     }
 
-    fn new_obj(&mut self, t: &'m Ty) -> Val {
-        Val::Ptr {
-            loc: Loc::Obj {
-                obj: self.mem.alloc_ty(self.tys.get(t, self.module)),
-                idx: 0,
-            },
+    fn new_obj(&mut self, t: &'m Ty, line: usize) -> Result<Val, Fault> {
+        let r = self.tys.get(t, self.module);
+        let n = self.tys.shape(&r).slots;
+        self.mem_room(n, line)?;
+        let obj = self.mem.alloc(n, None);
+        self.mem.objs[obj].ty = Some(ObjTy::One(r.clone()));
+        Ok(Val::Ptr {
+            loc: Loc::Obj { obj, idx: 0 },
             volatile: false,
-            pointee: t.clone(),
+            pointee: r,
             tag: 0,
-        }
+        })
     }
 
     /// `call @f(args)`.
@@ -2533,9 +2962,7 @@ impl<'m, H: Host> Machine<'m, H> {
         let line = inst.line;
         let module = self.module;
         let f = match env.get(p) {
-            Some(Val::Int { v, .. }) => (0..module.fns.len())
-                .find(|&k| code_addr(k) == *v)
-                .map(|k| &module.fns[k]),
+            Some(Val::Int { v, .. }) => self.addr_ix.get(v).map(|&k| &module.fns[k]),
             _ => None,
         };
         // In the table: the target is an address-taken function. A capability type demands it;
@@ -2559,6 +2986,10 @@ impl<'m, H: Host> Machine<'m, H> {
             return self.foreign_call(inst, p, a, env);
         };
         let args = call_args(a, env, line)?;
+        if self.step_limit.is_some() || self.deadline.is_some() {
+            // As a direct call: a std collection function costs its fixed amount per call.
+            self.steps += self.std_costs.get(f.name.as_str()).copied().unwrap_or(0);
+        }
         self.call(&f.name, args, line)
             .map_err(|e| at_call(e, &f.name, line))
     }
@@ -2636,19 +3067,37 @@ impl<'m, H: Host> Machine<'m, H> {
     /// (ADR-0038 decision 8; a name the module never gives fields is the empty struct): every
     /// backend steps `field.addr` and sizes an element by that definition, never by the
     /// name-only spelling's empty list.
-    fn resolve_struct(&self, t: Ty) -> Ty {
-        match t {
-            Ty::Struct(n, fs) if fs.is_empty() => {
-                let fs = self.structs.defined(&n).map_or(fs, <[Ty]>::to_vec);
-                Ty::Struct(n, fs)
-            }
-            t => t,
+    fn resolve_struct(&mut self, t: Arc<Ty>) -> Arc<Ty> {
+        let Ty::Struct(n, fs) = &*t else {
+            return t;
+        };
+        if !fs.is_empty() {
+            return t;
         }
+        if let Some(r) = self.tys.named.get(n) {
+            return r.clone();
+        }
+        let r = match self.structs.defined(n) {
+            Some(d) => self.tys.keep(Arc::new(Ty::Struct(n.clone(), d.to_vec()))),
+            None => t.clone(),
+        };
+        self.tys.named.insert(n.clone(), r.clone());
+        r
+    }
+
+    /// The type `elem.addr` steps over through a pointer to `pointee`: an array's element, else
+    /// the pointee itself, a struct written by name only resolved ([`Machine::resolve_struct`]).
+    fn elem_of(&mut self, pointee: Arc<Ty>) -> Arc<Ty> {
+        let elem = match &*pointee {
+            Ty::Array(..) => self.tys.shape(&pointee).elem.clone().expect("an array"),
+            _ => pointee,
+        };
+        self.resolve_struct(elem)
     }
 
     /// A pointer to a struct written without fields, as one to the module's definition of
     /// that name ([`Machine::resolve_struct`]).
-    fn named_struct(&self, v: Val) -> Val {
+    fn named_struct(&mut self, v: Val) -> Val {
         match v {
             Val::Ptr {
                 loc,
@@ -2904,7 +3353,7 @@ impl<'m, H: Host> Machine<'m, H> {
                 Val::Ptr {
                     loc: Loc::Mmio(v),
                     volatile: *volatile,
-                    pointee: (**pointee).clone(),
+                    pointee: self.tys.get(pointee, self.module),
                     tag: 0,
                 }
             }
@@ -2913,27 +3362,18 @@ impl<'m, H: Host> Machine<'m, H> {
                     .globals
                     .get(g)
                     .ok_or_else(|| rt(line, format!("unknown global `{g}`")))?;
-                let ty = self
-                    .module
-                    .globals
-                    .iter()
-                    .find(|x| &x.name == g)
-                    .unwrap()
-                    .ty
-                    .clone();
+                let ty = self.global_tys.get(g.as_str()).unwrap();
                 Val::Ptr {
                     loc: Loc::Obj { obj: idx, idx: 0 },
                     volatile: false,
-                    pointee: ty,
+                    pointee: self.tys.get(ty, self.module),
                     tag: 0,
                 }
             }
             Op::FuncAddr(g) => {
-                let k = self
-                    .module
-                    .fns
-                    .iter()
-                    .position(|f| &f.name == g)
+                let k = *self
+                    .fn_ix
+                    .get(g.as_str())
                     .ok_or_else(|| rt(line, format!("unknown function `{g}`")))?;
                 Val::Int {
                     v: code_addr(k),
@@ -2942,7 +3382,7 @@ impl<'m, H: Host> Machine<'m, H> {
                 }
             }
             Op::StackAlloc(t) => {
-                let v = self.new_obj(t);
+                let v = self.new_obj(t, line)?;
                 if let (
                     Some(d),
                     Val::Ptr {
@@ -2958,7 +3398,7 @@ impl<'m, H: Host> Machine<'m, H> {
             }
             Op::HeapAlloc(t) => {
                 self.stats.heap_ops += 1;
-                match self.heap_obj(t, 1) {
+                match self.heap_obj(t, 1, line)? {
                     Some(p) => p,
                     None => return Err(alloc_failed(line, "heap.alloc")),
                 }
@@ -2969,7 +3409,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     Val::Int { v, .. } => v,
                     _ => return Err(rt(line, "heap.alloc_n needs an integer count")),
                 };
-                match (self.heap_obj(t, n), &inst.op) {
+                match (self.heap_obj(t, n, line)?, &inst.op) {
                     (Some(p), Op::HeapAllocN(..)) => p,
                     (None, Op::HeapAllocN(..)) => {
                         return Err(alloc_failed(line, "heap.alloc_n"));
@@ -2993,18 +3433,22 @@ impl<'m, H: Host> Machine<'m, H> {
                         "heap.free needs the pointer returned by heap.alloc (not a stack, global or interior pointer)",
                     ));
                 }
+                let n = self.mem.objs[o].slots.len() as u64;
                 self.mem.objs[o].freed = true;
-                self.heap_live = self
-                    .heap_live
-                    .saturating_sub(self.mem.objs[o].slots.len() as u64);
+                self.heap_live = self.heap_live.saturating_sub(n);
+                // The object stays as a tombstone (`freed`: every later access is `use after
+                // free`, a second free too); its storage is given back. The debug checks and
+                // the loan tracker read the slots of freed objects, so they keep it.
+                if self.mem.dbg.is_none() {
+                    self.mem.objs[o].slots = Vec::new();
+                    self.mem.retained -= n;
+                }
                 Val::Unit
             }
             Op::Load(p) | Op::AtomicLoad(p) => {
                 let p = get(p)?;
-                if let Val::Ptr {
-                    pointee: Ty::Array(..),
-                    ..
-                } = p
+                if let Val::Ptr { pointee, .. } = &p
+                    && let Ty::Array(..) = **pointee
                 {
                     return Err(rt(line, "cannot load a whole array; use elem.addr"));
                 }
@@ -3087,10 +3531,12 @@ impl<'m, H: Host> Machine<'m, H> {
                 ) => {
                     // Pointer to an array -> pointer to its element; pointer to an element -> pointer further along.
                     // A struct element written by name only steps by its definition.
-                    let elem = self.resolve_struct(match pointee {
-                        Ty::Array(e, _) => *e,
-                        t => t,
-                    });
+                    let elem = self.elem_of(pointee);
+                    // A scalar is one slot; anything else is measured once (`TyCache`).
+                    let es = match *elem {
+                        Ty::Array(..) | Ty::Struct(..) => self.tys.shape(&elem).slots,
+                        _ => 1,
+                    };
                     // The index keeps its type's sign: a negative signed index moves backwards.
                     // Two's-complement wrapping, so a pointer may leave the object and come
                     // back; only an access outside the object is an error (`resolve`).
@@ -3098,7 +3544,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     Val::Ptr {
                         loc: Loc::Obj {
                             obj,
-                            idx: idx.wrapping_add(i.wrapping_mul(slots(&elem))),
+                            idx: idx.wrapping_add(i.wrapping_mul(es)),
                         },
                         volatile,
                         pointee: elem,
@@ -3116,13 +3562,10 @@ impl<'m, H: Host> Machine<'m, H> {
                     },
                     Val::Int { v, signed, bits },
                 ) => {
-                    let elem = self.resolve_struct(match pointee {
-                        Ty::Array(e, _) => *e,
-                        t => t,
-                    });
+                    let elem = self.elem_of(pointee);
                     // The element's byte size, never that of a spelling without one (a
                     // struct written by name only has none: it is resolved above).
-                    let Some(size) = elem.size() else {
+                    let Some(size) = self.tys.shape(&elem).size else {
                         return Err(rt(
                             line,
                             format!("elem.addr: the element type {elem:?} has no size"),
@@ -3147,35 +3590,28 @@ impl<'m, H: Host> Machine<'m, H> {
             },
             Op::FieldAddr(p, k) => match self.named_struct(get(p)?) {
                 Val::Ptr {
-                    loc: Loc::Obj { obj, idx },
+                    loc,
                     volatile,
-                    pointee: Ty::Struct(_, fs),
+                    pointee,
                     tag,
-                } if (*k as usize) < fs.len() => {
-                    let off: u64 = fs[..*k as usize].iter().map(slots).sum();
-                    Val::Ptr {
-                        loc: Loc::Obj {
+                } if matches!(&*pointee, Ty::Struct(_, fs) if (*k as usize) < fs.len()) => {
+                    // The offset and the field's type, measured once per type (`TyCache`).
+                    let shape = self.tys.shape(&pointee);
+                    let (off, ft) = shape.fields[*k as usize].clone();
+                    let loc = match loc {
+                        Loc::Obj { obj, idx } => Loc::Obj {
                             obj,
                             idx: idx + off,
                         },
-                        volatile,
-                        pointee: fs[*k as usize].clone(),
-                        tag,
-                    }
-                }
-                // A field of a `#[layout(c)]` struct at a foreign address: IR structs are
-                // packed (the frontend wrote the padding), so the offset is the sizes before.
-                Val::Ptr {
-                    loc: Loc::Mmio(addr),
-                    volatile,
-                    pointee: Ty::Struct(_, fs),
-                    tag,
-                } if (*k as usize) < fs.len() => {
-                    let off: u64 = fs[..*k as usize].iter().filter_map(Ty::size).sum();
+                        // A field of a `#[layout(c)]` struct at a foreign address: IR structs
+                        // are packed (the frontend wrote the padding), so the offset is the
+                        // sizes before.
+                        Loc::Mmio(addr) => Loc::Mmio(addr.wrapping_add(shape.bytes[*k as usize])),
+                    };
                     Val::Ptr {
-                        loc: Loc::Mmio(addr.wrapping_add(off)),
+                        loc,
                         volatile,
-                        pointee: fs[*k as usize].clone(),
+                        pointee: ft,
                         tag,
                     }
                 }
@@ -3214,15 +3650,17 @@ impl<'m, H: Host> Machine<'m, H> {
                 if self.step_limit.is_some() || self.deadline.is_some() {
                     self.charge_moved(n);
                 }
+                // The loop ended, so `n` slots exist: no more than an object holds.
+                self.mem.work += n;
                 Val::Unit
             }
             Op::VolatileLoad(p) => match get(p)? {
                 Val::Ptr {
                     loc: Loc::Mmio(addr),
                     volatile: true,
-                    pointee: Ty::Int { signed, bits },
+                    pointee,
                     ..
-                } => Val::Int {
+                } if let Ty::Int { signed, bits } = *pointee => Val::Int {
                     v: mask(self.host.mmio_read(addr, bits), bits),
                     signed,
                     bits,
@@ -3374,7 +3812,7 @@ impl<'m, H: Host> Machine<'m, H> {
                 match self.gpu.as_ref().unwrap().shared.get(&key) {
                     Some(p) => p.clone(),
                     None => {
-                        let p = self.new_obj(t);
+                        let p = self.new_obj(t, line)?;
                         self.gpu.as_mut().unwrap().shared.insert(key, p.clone());
                         p
                     }

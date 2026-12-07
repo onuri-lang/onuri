@@ -1,0 +1,18 @@
+onuri.ir 0
+; Adversarial corpus (ADR-0042 decision 7): a function of IR text named like a std collection
+; method. Only the frontend's own collection code has a fixed cost per call; this one is
+; charged per instruction, so its loop spends the budget (it used to escape it).
+; steps: 1000
+fn @Vec<u32>.spin() -> unit {
+^entry:
+    br ^l
+^l:
+    %x = const u32 1
+    br ^l
+}
+entry
+fn @main() -> unit {
+^entry:
+    %r = call @Vec<u32>.spin()
+    ret
+}

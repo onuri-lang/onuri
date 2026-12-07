@@ -1,0 +1,21 @@
+onuri.ir 0
+; Adversarial corpus (#191, ADR-0042): the meter and cycles of blocks without instructions.
+; A loop whose only instruction is a call of a function made of empty blocks: one step a
+; turn, and the callee's two branches are free in every call.
+; steps: 1000
+fn @g() -> unit {
+^entry:
+    br ^a
+^a:
+    br ^b
+^b:
+    ret
+}
+entry
+fn @main() -> unit {
+^entry:
+    br ^l
+^l:
+    %r = call @g()
+    br ^l
+}

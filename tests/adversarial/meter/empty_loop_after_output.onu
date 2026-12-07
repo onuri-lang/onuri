@@ -1,0 +1,13 @@
+// Adversarial corpus (#191, ADR-0042): the meter and cycles of blocks without instructions.
+// The outputs made before the program starts to spin are kept; then the budget ends it.
+// steps: 1000
+// cases: 3 | 0
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+fn spin() { loop { } }
+#[entry] fn main() {
+    let n = input(0);
+    output(n + 1);
+    if n > 0 { spin(); }
+    output(9);
+}

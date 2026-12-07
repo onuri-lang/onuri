@@ -1,0 +1,18 @@
+onuri.ir 0
+; Adversarial corpus (#191, ADR-0042): the meter and cycles of blocks without instructions.
+; Three empty blocks through switch; no case ever matches.
+; steps: 1000
+entry
+fn @main() -> unit {
+^entry:
+    %x = const u32 7
+    br ^a
+^a:
+    switch %x, ^b, 1: ^out
+^b:
+    switch %x, ^c, 2: ^out
+^c:
+    switch %x, ^a, 3: ^out
+^out:
+    ret
+}

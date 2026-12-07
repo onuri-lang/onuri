@@ -232,7 +232,18 @@ the remaining cases are not run (ADR-0008 decision 4). Every Onuri run, in a chi
 in-process (library use, tests), also has a step budget: the one its task's text states, or
 2,000,000,000 steps. A spent budget is a timeout too. A step is one IR instruction of the
 program's own code; a call of a std collection function costs a fixed amount modelled on
-compiled code, and copies cost by size (`interp::std_call_cost`, ADR-0020 decision 6). A task
+compiled code, and copies cost by size (`interp::std_call_cost`, ADR-0020 decision 6). A loop
+with nothing in it (`loop { }`) costs one step a turn, so it spends the budget like any other
+loop that does not end (ADR-0042); no other program's count is affected. A run also has
+a memory limit: 2^25 interpreter slots, an object's record counting one, globals included
+(the error `memory limit`), and the child process of a case 4 GiB of address space on Unix (a
+failure of that case that names the limit). Before the cases, another child process of `pilot`
+compiles and checks the submission under the same address-space limit and 30 s: its first
+error is the grade's error, as text, and a compile past a limit is `compile exceeded the time
+limit …` or `… the memory limit …` (ADR-0042 decision 9). A const holds at most 2^16 values and
+a type at most 2^14 parts (compile errors, decision 10). The `pilot` process itself never
+compiles a submission; grade submissions you do not trust through the `pilot` binary, not in
+process (ADR-0042 decisions 6 and 9). A task
 text may state per-case limits
 (`**Time limit per case:** Onuri N interpreter steps; Rust X s; Python Y s; TypeScript Z s.`);
 the graders apply them (ADR-0020).

@@ -1,0 +1,11 @@
+onuri.ir 0
+; Adversarial corpus (#191, ADR-0042): the meter and cycles of blocks without instructions.
+; The issue's program: one block that branches to itself. No instruction ever runs.
+; steps: 1000
+entry
+fn @main() -> unit {
+^entry:
+    br ^l
+^l:
+    br ^l
+}
