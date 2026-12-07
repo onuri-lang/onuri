@@ -71,16 +71,26 @@ fn grouped(n: u64) -> String {
 /// The shared limits paragraph of an active task (ADR-0054 decision 1), with its native
 /// per-case CPU limits in whole seconds. A text states it word for word; line breaks may fall
 /// anywhere (the parser compares the words). Every number in it but the three native limits is
-/// the grader's own: the pool ([`GRADE_POOL`]), the costs of the cost model
-/// (`interp::std_call_cost`), the interpreter's memory (`interp::MEM_SLOTS`), the native data
-/// limit (`pilot::NATIVE_DATA_BYTES`) and the grade's wall-clock net ([`GRADE_NET_SECS`]).
+/// the grader's own or a measured property of a runtime: the pool ([`GRADE_POOL`]), the costs
+/// of the cost model (`interp::std_call_cost`), the interpreter's memory (`interp::MEM_SLOTS`),
+/// the native data limit (`pilot::NATIVE_DATA_BYTES`), the stack sentence of ADR-0054
+/// amendment 2 (`pilot::CASE_STACK_BYTES`, `interp::CALL_DEPTH_LIMIT`; the frame counts and
+/// the thread stacks of Rust and Node.js are the runtimes' own, as measured for the
+/// amendment) and the grade's wall-clock net ([`GRADE_NET_SECS`]).
 pub fn limits_paragraph(rust_secs: u64, python_secs: u64, ts_secs: u64) -> String {
     format!(
         "{POOL_MARK} Onuri {pool} interpreter steps for all the cases of a grade together; \
          Rust {rust_secs} s, Python {python_secs} s and TypeScript {ts_secs} s of CPU time \
          (user and system) per case. A plain operation costs 1 step and `Map::get` 104 steps. \
          Memory: Onuri {slots} interpreter slots; Rust, Python and TypeScript {gib} GiB \
-         (TypeScript's runtime start-up is not counted). The cases of one grade share {net} s \
+         (TypeScript's runtime start-up is not counted). Stack: Rust and Python run with an \
+         {stack} MiB main-thread stack that the program cannot raise (Python: about 15,000 \
+         frames after `sys.setrecursionlimit`; its default limit is 1,000). TypeScript's \
+         recursion room is set by Node.js itself, about 12,000 frames, and does not change. \
+         Threads get their runtime's default stack (Python {stack} MiB, Rust 2 MiB, a Node.js \
+         `Worker` 4 MiB) unless the program sets a size, and each thread's full stack size \
+         counts toward the memory limit, used or not. Onuri allows {depth} nested calls. The \
+         cases of one grade share {net} s \
          of wall-clock time, and a grade cut there fails: operations that are slow per step \
          (front inserts into large vectors, large allocations) can reach it before the steps \
          run out. A program reads only its input and writes only its output; it starts no \
@@ -90,6 +100,8 @@ pub fn limits_paragraph(rust_secs: u64, python_secs: u64, ts_secs: u64) -> Strin
         slots = grouped(crate::interp::MEM_SLOTS),
         gib = crate::pilot::NATIVE_DATA_BYTES >> 30,
         net = grouped(GRADE_NET_SECS),
+        stack = crate::pilot::CASE_STACK_BYTES >> 20,
+        depth = grouped(crate::interp::CALL_DEPTH_LIMIT),
     )
 }
 

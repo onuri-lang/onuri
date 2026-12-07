@@ -37,7 +37,13 @@ Some text before.
 **Limits per grade:** Onuri 1,600,000,000 interpreter steps for all the cases of a grade
 together; Rust 2 s, Python 3 s and TypeScript 4 s of CPU time (user and system) per case. A plain
 operation costs 1 step and `Map::get` 104 steps. Memory: Onuri 33,554,432 interpreter slots;
-Rust, Python and TypeScript 2 GiB (TypeScript's runtime start-up is not counted). The cases of
+Rust, Python and TypeScript 2 GiB (TypeScript's runtime start-up is not counted). Stack:
+Rust and Python run with an 8 MiB main-thread stack that the program cannot raise (Python:
+about 15,000 frames after `sys.setrecursionlimit`; its default limit is 1,000). TypeScript's
+recursion room is set by Node.js itself, about 12,000 frames, and does not change. Threads get
+their runtime's default stack (Python 8 MiB, Rust 2 MiB, a Node.js `Worker` 4 MiB) unless the
+program sets a size, and each thread's full stack size counts toward the memory limit, used or
+not. Onuri allows 65,536 nested calls. The cases of
 one grade share 2,700 s of wall-clock time, and a grade cut there fails: operations that are
 slow per step (front inserts into large vectors, large allocations) can reach it before the
 steps run out. A program reads only its input and writes only its output; it starts no other
@@ -154,6 +160,10 @@ fn the_shared_paragraph_is_read_from_the_text() {
     let p = limits_paragraph(1, 1, 1);
     assert!(p.contains("Onuri 1,600,000,000 interpreter steps") && GRADE_POOL == 1_600_000_000);
     assert!(p.contains("Onuri 33,554,432 interpreter slots"));
+    assert!(p.contains("an 8 MiB main-thread stack") && CASE_STACK_BYTES == 8 << 20);
+    assert!(p.contains("(Python 8 MiB, Rust 2 MiB"));
+    assert!(p.contains("Onuri allows 65,536 nested calls"));
+    assert_eq!(onuri_interp::interp::CALL_DEPTH_LIMIT, 65_536);
     assert_eq!(onuri_interp::interp::MEM_SLOTS, 33_554_432);
     assert!(p.contains("TypeScript 2 GiB") && NATIVE_DATA_BYTES == 2 << 30);
     assert!(p.contains("share 2,700 s") && GRADE_NET == Duration::from_secs(GRADE_NET_SECS));
@@ -163,6 +173,8 @@ fn the_shared_paragraph_is_read_from_the_text() {
         SAMPLE.replace("Threads are allowed", "Threads are welcome"),
         SAMPLE.replace("1,600,000,000", "1,700,000,000"),
         SAMPLE.replace("33,554,432", "33,554,433"),
+        SAMPLE.replace("65,536 nested", "65,537 nested"),
+        SAMPLE.replace("an 8 MiB main-thread", "a 16 MiB main-thread"),
         SAMPLE.replace("2,700 s", "2,800 s"),
         SAMPLE.replace("Rust 2 s", "Rust 0 s"),
         SAMPLE.replace("Rust 2 s", &format!("Rust {} s", NATIVE_CPU_MAX_SECS + 1)),
@@ -574,14 +586,14 @@ fn cases_have_a_stack_limit_they_cannot_raise() {
                 "import * as fsx from \"node:fs\";\nconst l = fsx.readFileSync(\"/proc/self/limits\", \"utf-8\").split(\"\\n\").find((x) => x.startsWith(\"Max stack size\"))!.trim().split(/ +/);\nthrow new Error(\"stack \" + l[l.length - 3] + \" \" + l[l.length - 2]);"
             }
             _ => {
-                "    let t = std::fs::read_to_string(\"/proc/self/limits\").unwrap();\n    let l: Vec<&str> = t.lines().find(|l| l.starts_with(\"Max stack size\")).unwrap().split_whitespace().collect();\n    eprintln!(\"stack {} {}\", l[l.len() - 3], l[l.len() - 2]);\n    std::process::exit(1);"
+                "    #[repr(C)]\n    struct Rl { cur: u64, max: u64 }\n    extern \"C\" { fn setrlimit(r: i32, l: *const Rl) -> i32; }\n    let t = std::fs::read_to_string(\"/proc/self/limits\").unwrap();\n    let l: Vec<&str> = t.lines().find(|l| l.starts_with(\"Max stack size\")).unwrap().split_whitespace().collect();\n    let rc = unsafe { setrlimit(3, &Rl { cur: 16 << 20, max: 16 << 20 }) };\n    eprintln!(\"stack {} {} {}\", l[l.len() - 3], l[l.len() - 2], if rc == 0 { \"raised\" } else { \"refused\" });\n    std::process::exit(1);"
             }
         };
         let g = grade_files(name, lang, &echo(lang, probe), true);
-        let want = if lang == Lang::Python {
-            "stack 8388608 8388608 refused"
-        } else {
+        let want = if lang == Lang::Ts {
             "stack 8388608 8388608"
+        } else {
+            "stack 8388608 8388608 refused"
         };
         assert!(detail(&g).contains(want), "{lang:?}: {}", detail(&g));
     }
@@ -604,6 +616,198 @@ fn the_interpreter_keeps_its_large_stack_in_a_case() {
     files[0].1 = format!("{deep}{}", files[0].1);
     let g = grade_files(name, lang, &files, true);
     assert!(g.ok(), "{g:?}");
+}
+
+/// Review of #232, B3: a native program cannot choose its failure's kind with its own text, in
+/// particular not a fault of the harness (untallied) or the wall net (regraded). The
+/// reviewer's spoofs, in Python and in Rust, are plain `crashed` failures.
+#[test]
+fn a_program_cannot_name_its_own_failure_kind() {
+    let _s = serial();
+    let name = pool_task("limits-spoof", 60);
+    let mut spoofs: Vec<(Lang, String)> = Vec::new();
+    if have("python3") {
+        for prefix in ["harness fault", "wall net", "timed out", "crashed (x"] {
+            spoofs.push((
+                Lang::Python,
+                format!("X = type({prefix:?}, (Exception,), {{}})\nraise X(\"pretend\")"),
+            ));
+        }
+    }
+    if have("rustc") {
+        for prefix in ["harness fault: pretend", "wall net: pretend", "timed out"] {
+            spoofs.push((
+                Lang::Rust,
+                format!("    eprintln!({prefix:?});\n    std::process::exit(1);"),
+            ));
+        }
+    }
+    for (lang, pre) in spoofs {
+        let g = grade_files(name, lang, &echo(lang, &pre), true);
+        assert!(
+            !g.harness_error && !g.over_time && !g.wall_net,
+            "{lang:?} {pre}: {g:?}"
+        );
+        assert_eq!(g.failure, Some(Failure::Crashed), "{lang:?} {pre}: {g:?}");
+        assert!(detail(&g).starts_with("program: "), "{}", detail(&g));
+    }
+}
+
+/// Review of #232, B2: a task whose limits paragraph does not read is never graded (its limits
+/// would silently fall back to those of a task that states none): `pilot grade`'s report is an
+/// error (exit 2), and a library grade is a fault of the harness.
+#[test]
+fn a_malformed_limits_paragraph_is_never_graded() {
+    let _s = serial();
+    let t = task(
+        "limits-malformed",
+        SAMPLE.replace("Threads are allowed", "Threads are welcome"),
+    );
+    register(t);
+    let lang = Lang::Onuri(Candidate::A);
+    let g = grade_files(t.name, lang, &echo(lang, ""), true);
+    assert!(g.harness_error && !g.ok(), "{g:?}");
+    let dir = std::env::temp_dir().join(format!("onuri-limits-bad-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("main.onu");
+    std::fs::write(&file, &echo(lang, "")[0].1).unwrap();
+    let r = onuri_interp::pilot::grade_outcome(t.name, lang, &file, false);
+    let _ = std::fs::remove_dir_all(&dir);
+    let e = r.unwrap_err();
+    assert!(e.contains("malformed limits paragraph"), "{e}");
+}
+
+/// Review of #232, B4: a toolchain that is not installed is a fault of the harness, never the
+/// program's compile error. `pilot grade` runs with a `PATH` that has `unshare` and `python3`
+/// but neither `node` nor `rustc`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_missing_toolchain_is_a_fault_of_the_harness() {
+    let bin = std::env::temp_dir().join(format!("onuri-limits-path-{}", std::process::id()));
+    std::fs::create_dir_all(&bin).unwrap();
+    for tool in ["unshare", "python3"] {
+        let Some(found) = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|d| d.join(tool))
+            .find(|p| p.is_file())
+        else {
+            eprintln!("note: no `{tool}`; skipping");
+            return;
+        };
+        let _ = std::os::unix::fs::symlink(found, bin.join(tool));
+    }
+    for (lang, ext, src) in [
+        ("ts", "ts", "console.log(1);\n"),
+        ("rust", "rs", "fn main() {}\n"),
+    ] {
+        let file = bin.join(format!("main.{ext}"));
+        std::fs::write(&file, src).unwrap();
+        let out = std::process::Command::new(PILOT)
+            .args(["grade", "ring", lang, file.to_str().unwrap()])
+            .env("PATH", &bin)
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        if out.status.code() == Some(2) && stderr.contains("cannot isolate native runs") {
+            eprintln!("note: no user namespaces here; skipping");
+            break;
+        }
+        assert_eq!(out.status.code(), Some(3), "{lang}: {stdout} {stderr}");
+        assert!(
+            stdout.contains("\"harness_error\": true"),
+            "{lang}: {stdout}"
+        );
+        assert!(stdout.contains("is not installed"), "{lang}: {stdout}");
+        assert!(!stderr.contains("compile_error"), "{lang}: {stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&bin);
+}
+
+/// Review of #232, N1: a soft `RLIMIT_AS` around the grader does not reach native cases (each
+/// sets it to `unlimited`, ADR-0054 amendment 1): the TypeScript reference passes through
+/// `pilot grade` under `ulimit -S -v` 8 GiB, where Node.js cannot strip types.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_soft_address_space_limit_around_the_grader_does_not_reach_a_case() {
+    if !have("node") {
+        return;
+    }
+    let (code, out, err) = pilot_grade(
+        "ulimit -S -v 8388608 &&",
+        "ring",
+        "ts",
+        "ring.ts",
+        &reference("ring", Lang::Ts),
+    );
+    if code == 2 && err.contains("cannot isolate native runs") {
+        eprintln!("note: no user namespaces here; skipping");
+        return;
+    }
+    assert_eq!(code, 0, "{out} {err}");
+}
+
+/// Review of #232, N2: an Onuri case's child runs with `RLIMIT_STACK` 8 MiB (soft and hard)
+/// and `oom_score_adj` 1000, read from the child's own `/proc` while it runs.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_onuri_case_child_has_the_case_limits() {
+    let _s = serial();
+    isolate_onuri_runs(PILOT.into());
+    onuri_interp::pilot::set_onuri_run_timeout(Duration::from_secs(4));
+    let lang = Lang::Onuri(Candidate::A);
+    let spin = echo(
+        lang,
+        "    loop {\n        if input_len() == 99u32 {\n            break;\n        }\n    }",
+    );
+    let me = format!("onuri-pilot-{}-", std::process::id());
+    let seen = std::thread::scope(|s| {
+        let h = s.spawn(|| grade_files("conntrack", lang, &spin, false));
+        let mut seen = None;
+        let t = Instant::now();
+        while seen.is_none() && t.elapsed() < Duration::from_secs(4) {
+            for e in std::fs::read_dir("/proc").unwrap().flatten() {
+                let cmd = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
+                let cmd = String::from_utf8_lossy(&cmd);
+                if cmd.starts_with(PILOT) && cmd.contains("__onuri-run-case") && cmd.contains(&me) {
+                    let limits =
+                        std::fs::read_to_string(e.path().join("limits")).unwrap_or_default();
+                    let oom =
+                        std::fs::read_to_string(e.path().join("oom_score_adj")).unwrap_or_default();
+                    if let Some(l) = limits.lines().find(|l| l.starts_with("Max stack size")) {
+                        let w: Vec<&str> = l.split_whitespace().collect();
+                        seen = Some(format!("{} {} {}", w[3], w[4], oom.trim()));
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        h.join().unwrap();
+        seen
+    });
+    onuri_interp::pilot::set_onuri_run_timeout(Duration::from_secs(30));
+    assert_eq!(seen.as_deref(), Some("8388608 8388608 1000"));
+}
+
+/// Review of #232, N3: an Onuri recursion past `CALL_DEPTH_LIMIT` ends in the interpreter's
+/// `stack overflow` error under the case limits, not in a crash of its child.
+#[test]
+fn onuri_recursion_past_the_depth_limit_ends_in_the_interpreters_error() {
+    let _s = serial();
+    let name = pool_task("limits-too-deep", 60);
+    isolate_onuri_runs(PILOT.into());
+    let lang = Lang::Onuri(Candidate::A);
+    let deep = "fn down(n: u32) -> u32 {\n    if n == 0u32 {\n        return 0u32;\n    }\n    return down(n - 1u32) + 1u32;\n}\n\n";
+    let mut files = echo(
+        lang,
+        "    if down(70000u32) != 70000u32 {\n        output(7u32);\n    }",
+    );
+    files[0].1 = format!("{deep}{}", files[0].1);
+    let g = grade_files(name, lang, &files, true);
+    assert!(!g.ok());
+    assert!(detail(&g).contains("stack overflow"), "{}", detail(&g));
+    assert!(!detail(&g).contains("crashed ("), "{}", detail(&g));
 }
 
 /// The security review of #232, objection 1: a native case that runs the grader itself (an
@@ -668,21 +872,30 @@ fn the_cpu_limit_ends_a_native_program() {
     }
 }
 
-/// `RLIMIT_DATA` (and Node.js's heap): a program that allocates past the stated 2 GiB fails as
-/// `memory_limit`, in each native language, without touching the memory: the allocation is
-/// refused. TypeScript also fills its JavaScript heap past `--max-old-space-size`.
+/// `RLIMIT_DATA` (and Node.js's heap): a program that allocates past the stated 2 GiB fails, in
+/// each native language, without touching the memory: the allocation is refused. Its kind is
+/// `crashed`: the grader takes no kind from a program's own text (review of #232, B3), and the
+/// runtime's memory error is such text; the error line shows it.
+/// TypeScript also fills its JavaScript heap past `--max-old-space-size`.
 #[test]
 fn the_data_limit_ends_a_native_program() {
     let _s = serial();
     let name = pool_task("limits-data", 60);
     for lang in natives() {
-        let alloc = match lang {
-            Lang::Python => "b = bytearray(3 << 30)",
-            Lang::Ts => "const b = Buffer.alloc(3.5 * 2 ** 30);",
-            _ => "    let v = vec![1u8; 3 << 30];\n    host::output(v[v.len() - 1] as u32 * 0);",
+        let (alloc, says) = match lang {
+            Lang::Python => ("b = bytearray(3 << 30)", "MemoryError"),
+            Lang::Ts => (
+                "const b = Buffer.alloc(3.5 * 2 ** 30);",
+                "Array buffer allocation failed",
+            ),
+            _ => (
+                "    let v = vec![1u8; 3 << 30];\n    host::output(v[v.len() - 1] as u32 * 0);",
+                "memory allocation of 3221225472 bytes failed",
+            ),
         };
         let g = grade_files(name, lang, &echo(lang, alloc), true);
-        assert_eq!(g.failure, Some(Failure::MemoryLimit), "{lang:?}: {g:?}");
+        assert_eq!(g.failure, Some(Failure::Crashed), "{lang:?}: {g:?}");
+        assert!(detail(&g).contains(says), "{lang:?}: {}", detail(&g));
         assert_eq!(g.passed, 0, "{lang:?}: {g:?}");
     }
     if have("node") {
@@ -690,7 +903,7 @@ fn the_data_limit_ends_a_native_program() {
         let fill = "const keep: number[][] = [];\nwhile (host.input(0) === 1) keep.push(new Array(1 << 20).fill(1.5));";
         let t = Instant::now();
         let g = grade_files(name, Lang::Ts, &echo(Lang::Ts, fill), true);
-        assert_eq!(g.failure, Some(Failure::MemoryLimit), "{g:?}");
+        assert_eq!(g.failure, Some(Failure::Crashed), "{g:?}");
         assert!(detail(&g).contains("heap out of memory"), "{}", detail(&g));
         assert_eq!((g.passed, g.total), (2, 3), "{g:?} {:?}", t.elapsed());
     }

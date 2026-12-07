@@ -270,14 +270,25 @@ may fall anywhere; `bench::limits` compares the words and rejects any other text
 > **Limits per grade:** Onuri 1,600,000,000 interpreter steps for all the cases of a grade
 > together; Rust R s, Python P s and TypeScript T s of CPU time (user and system) per case. A
 > plain operation costs 1 step and `Map::get` 104 steps. Memory: Onuri 33,554,432 interpreter
-> slots; Rust, Python and TypeScript 2 GiB (TypeScript's runtime start-up is not counted). The
+> slots; Rust, Python and TypeScript 2 GiB (TypeScript's runtime start-up is not counted). Stack:
+> Rust and Python run with an 8 MiB main-thread stack that the program cannot raise (Python:
+> about 15,000 frames after `sys.setrecursionlimit`; its default limit is 1,000). TypeScript's
+> recursion room is set by Node.js itself, about 12,000 frames, and does not change. Threads get
+> their runtime's default stack (Python 8 MiB, Rust 2 MiB, a Node.js `Worker` 4 MiB) unless the
+> program sets a size, and each thread's full stack size counts toward the memory limit, used or
+> not. Onuri allows 65,536 nested calls. The
 > cases of one grade share 2,700 s of wall-clock time, and a grade cut there fails: operations
 > that are slow per step (front inserts into large vectors, large allocations) can reach it
 > before the steps run out. A program reads only its input and writes only its output; it
 > starts no other process. Threads are allowed. A program that breaks this rule fails after
 > review.
 
-R, P and T are whole seconds from 1 to 600 (`S + 1000 × (C − S)`, rounded up, at least 1 s).
+R, P and T are whole seconds from 1 to 600 (`S + 1000 × (C − S)`, rounded up, at least 1 s). A
+text whose limits paragraph does not read is never graded: `pilot grade` exits with 2. A task
+whose text has no limits paragraph keeps the earlier defaults: Onuri `DEFAULT_ONURI_STEPS`
+(2·10^9) per case and a 30 s case clock; Rust, Python and TypeScript a 30 s wall clock and no
+`RLIMIT_CPU`; and, as for every task, the memory, file, stack and core limits, `oom_score_adj`
+and the shared 2,700 s net below.
 The grader then applies:
 
 - **Onuri:** one pool of 1.6·10^9 steps per grade; each case's budget is what the earlier cases
@@ -295,6 +306,18 @@ The grader then applies:
   a compile failure.
 - **The grade's net:** the cases of every grade share 2,700 s of wall-clock time; a case cut by a
   net, and every case after it, fails as `wall_net`, a tallied failure, never `over_time`.
+- **Stack:** every case, in all four languages, runs with `RLIMIT_STACK` 8 MiB, soft and hard
+  (ADR-0054 amendment 2): glibc sizes a thread's stack from it and `RLIMIT_DATA` counts that
+  stack, so a host's larger stack limit would shrink a threaded program's room. Measured: Python
+  reaches about 15,000 frames on its main thread after `sys.setrecursionlimit` (more on a
+  thread given a larger stack size, which counts toward the memory limit). The interpreter's
+  own 512 MiB thread is unaffected (`interp::with_stack`; a thread's stack is a mapping of its
+  own).
+- **Kinds come from the grader's own facts:** a native program's error text is shown after
+  `program: ` and is always `crashed`, so a program cannot name its own kind (a fault of the
+  harness, `wall_net`); a native case past its memory limit is `crashed` here, and `sandbox.py`
+  makes a kill in the grade's cgroup `memory_limit`. A toolchain that is not installed is a
+  fault of the harness (exit 3), never the program's compile error.
 - **The record:** the researchers' line gains `"failure"` (the first failure's kind:
   `timed_out`, `wall_net`, `memory_limit`, `crashed`, `wrong_output`, `compile_error`),
   `"wall_net": true` when a net cut the grade, and `"flags"` (the flagged words used; a flag

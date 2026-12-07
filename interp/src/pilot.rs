@@ -107,9 +107,15 @@ impl Failure {
         }
     }
 
-    /// The kind of a case's error text (its `Err`).
+    /// The kind of a case's error text (its `Err`). Only the grader's own text decides it:
+    /// text a program wrote (a native program's stderr) starts with [`PROGRAM`] and is always
+    /// [`Failure::Crashed`], so a program cannot name its own kind, `wall_net` or a fault of
+    /// the harness included (review of #232, B3). A native case past its memory limit is
+    /// therefore `crashed` here; `sandbox.py` makes a kill in the grade's cgroup `memory_limit`.
     fn of_error(e: &str) -> Failure {
-        if e.starts_with(WALL_NET) {
+        if e.starts_with(PROGRAM) {
+            Failure::Crashed
+        } else if e.starts_with(WALL_NET) {
             Failure::WallNet
         } else if e.starts_with(TIMED_OUT) || e.starts_with(NOT_RUN_TIMED_OUT) {
             Failure::TimedOut
@@ -124,8 +130,9 @@ impl Failure {
     }
 }
 
-/// What a case's error says when it passed a memory limit: the interpreter (`memory limit`),
-/// the Onuri child's address space (`memory limit of`), Python (`MemoryError`), Rust
+/// What a case's error says when it passed a memory limit. Only the interpreter's own text
+/// (`memory limit`) sets [`Failure::MemoryLimit`]; the rest picks the line a native program's
+/// error shows (`run_case`): Python (`MemoryError`), Rust
 /// (`memory allocation of`), Node.js (`heap out of memory`, `Array buffer allocation failed`,
 /// `Allocation failed`), C++ runtimes (`bad_alloc`), and `ENOMEM` (`Cannot allocate memory`).
 const MEMORY_WORDS: [&str; 8] = [
@@ -138,6 +145,11 @@ const MEMORY_WORDS: [&str; 8] = [
     "bad_alloc",
     "Cannot allocate memory",
 ];
+
+/// The start of every case error whose text the program wrote (a native program's last line
+/// of stderr): it can then never begin with one of the grader's own prefixes ([`HARNESS`],
+/// [`WALL_NET`], [`TIMED_OUT`], [`CRASHED`]).
+const PROGRAM: &str = "program: ";
 
 /// The start of the error of an Onuri case child that died without a report.
 const CRASHED: &str = "crashed (";
@@ -1089,8 +1101,21 @@ fn load_module(path: &std::path::Path) -> Result<crate::ir::Module, String> {
 /// that never ends fails in minutes, not never.
 pub const DEFAULT_ONURI_STEPS: u64 = 2_000_000_000;
 
+/// The limits `task`'s text states. A malformed paragraph reads as none here; grading such a
+/// task fails closed before this is reached ([`check_limits`]).
 fn task_limits(task: &str) -> Option<crate::bench::Limits> {
     crate::bench::find(task).and_then(|t| crate::bench::limits(t).ok().flatten())
+}
+
+/// `Err` when `task`'s text has a limits paragraph that does not read (`bench::limits`): such
+/// a task is never graded, since its limits would silently fall back to those of a task that
+/// states none (ADR-0054 review of #232, B2). `pilot grade` then exits with 2, and a library
+/// grade is a harness fault.
+pub fn check_limits(task: &str) -> Result<(), String> {
+    match crate::bench::find(task).map(crate::bench::limits) {
+        Some(Err(e)) => Err(format!("cannot grade `{task}`: {e}")),
+        _ => Ok(()),
+    }
 }
 
 fn has_limits(task: &str) -> bool {
@@ -1858,7 +1883,9 @@ fn native_rlimits(lang: Lang) -> Rlimits {
     Rlimits {
         cpu: None,
         data: Some(data),
-        addr: None,
+        // Set to `unlimited` rather than left as inherited: a soft limit around the grader
+        // would otherwise reach the case (review of #232, N1).
+        addr: Some(UNLIMITED),
         fsize: Some(NATIVE_FSIZE.load(std::sync::atomic::Ordering::SeqCst)),
         stack: Some(CASE_STACK_BYTES),
         oom_first: true,
@@ -1902,6 +1929,17 @@ fn native_case(task: &str, lang: Lang) -> NativeCase {
             wall_is_net: false,
         },
     }
+}
+
+/// Whether `program` can be run: a path to a file, or a name found in a directory of `PATH`
+/// (as the shell's `exec` looks it up).
+fn on_path(program: &std::ffi::OsStr) -> bool {
+    let p = std::path::Path::new(program);
+    if p.components().count() > 1 {
+        return p.is_file();
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(program).is_file()))
 }
 
 /// Whether a child that exited was killed by `SIGKILL`. A child the grader did not kill gets
@@ -2023,6 +2061,10 @@ pub fn grade_rust_files(task: &str, files: &[(String, String)], hidden: bool) ->
             let _ = std::fs::remove_dir_all(&dir);
             return over_time(false, 0, cs.len());
         }
+        Compiled::Harness(why) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return harness_fault(false, 0, cs.len(), &why);
+        }
     }
     // The one binary runs in place (each case still gets a fresh working dir). Copying it per
     // case races on Linux: a copy still open for writing when another test thread forks makes
@@ -2095,6 +2137,9 @@ pub const TS_FLAGS: [&str; 11] = [
 /// How a native compile or check step ended.
 enum Compiled {
     Yes,
+    /// The step could not be started (its toolchain is not installed): a fault of the
+    /// grader, not of the program.
+    Harness(String),
     /// It failed: its error output, or the limit it passed.
     No(String),
     /// The grade's deadline cut it: a limit of the grader.
@@ -2114,9 +2159,15 @@ fn compile_step(c: std::process::Command, dir: &std::path::Path) -> Compiled {
     let limits = Rlimits {
         cpu: Some(cpu),
         data: Some(NATIVE_COMPILE_DATA_BYTES),
+        addr: Some(UNLIMITED),
         ..Rlimits::default()
     };
     let program = c.get_program().to_string_lossy().into_owned();
+    // Through the shell, a missing program would be the shell's `exec: … not found`, which
+    // reads as the program's compile error (review of #232, B4).
+    if !on_path(c.get_program()) {
+        return Compiled::Harness(format!("`{program}` is not installed (not on PATH)"));
+    }
     let errors = dir.join(".pilot-compile-stderr");
     let err = std::fs::File::create(&errors).expect("create the compile's stderr file");
     let mut child = limited(c, limits)
@@ -2230,6 +2281,7 @@ pub fn grade_python_files(task: &str, sub: &[(String, String)], hidden: bool) ->
         Compiled::Yes => {}
         Compiled::No(e) => return not_compiled(cs.len(), e),
         Compiled::OverTime => return over_time(false, 0, cs.len()),
+        Compiled::Harness(why) => return harness_fault(false, 0, cs.len(), &why),
     }
     let g = run_cases(
         task,
@@ -2277,6 +2329,7 @@ pub fn grade_ts_files(task: &str, sub: &[(String, String)], hidden: bool) -> Gra
         Compiled::Yes => {}
         Compiled::No(e) => return not_compiled(cs.len(), e),
         Compiled::OverTime => return over_time(false, 0, cs.len()),
+        Compiled::Harness(why) => return harness_fault(false, 0, cs.len(), &why),
     }
     let heap = format!("--max-old-space-size={NODE_HEAP_MB}");
     let g = run_cases(task, &cs, &files, true, native_case(task, Lang::Ts), |_| {
@@ -2456,6 +2509,17 @@ fn run_cases(
     limits: NativeCase,
     cmd: impl Fn(&std::path::Path) -> std::process::Command,
 ) -> Grade {
+    // The programs the case runs must exist, or the shell's `exec: … not found` would read as
+    // the program's failure (review of #232, B4).
+    let probe = cmd(std::path::Path::new("."));
+    let mut needed = vec![probe.get_program().to_os_string()];
+    if NATIVE_PIDNS.get().is_some() {
+        needed.push("unshare".into());
+    }
+    if let Some(p) = needed.iter().find(|p| !on_path(p)) {
+        let why = format!("`{}` is not installed (not on PATH)", p.to_string_lossy());
+        return harness_fault(true, 0, cs.len(), &why);
+    }
     tally(task, cs, |_, input| {
         let dir = temp_dir();
         write_files(&dir, files);
@@ -2529,10 +2593,13 @@ fn run_case(
         let memory = msg
             .lines()
             .rfind(|l| MEMORY_WORDS.iter().any(|w| l.contains(w)));
-        return Err(memory
-            .or_else(|| msg.lines().rfind(|l| !l.is_empty()))
-            .unwrap_or("crashed")
-            .to_string());
+        // The program's own text: it never decides the failure's kind (`PROGRAM`).
+        return Err(
+            match memory.or_else(|| msg.lines().rfind(|l| !l.is_empty())) {
+                Some(line) => format!("{PROGRAM}{line}"),
+                None => "crashed".into(),
+            },
+        );
     }
     let end = key.map_or("end\n".to_string(), |k| format!("end {k}\n"));
     // The Rust runtime always writes a `heap` line before `end`.
@@ -2624,6 +2691,9 @@ pub fn grade_lang(task: &str, lang: Lang, src: &str) -> Grade {
 /// The grade has a deadline ([`GRADE_DEADLINE`]): past it, the case in progress is cut short
 /// and the grade is `over_time` (ADR-0042 decision 12).
 pub fn grade_files(task: &str, lang: Lang, files: &[(String, String)], hidden: bool) -> Grade {
+    if let Err(e) = check_limits(task) {
+        return harness_fault(false, 0, cases(task, hidden).len(), &e);
+    }
     with_grade_deadline(|| match lang {
         Lang::Onuri(c) => grade_onuri(task, c, files, hidden),
         Lang::Rust => grade_rust_files(task, files, hidden),
@@ -2729,6 +2799,7 @@ pub fn grade_outcome(
     path: &std::path::Path,
     visible_only: bool,
 ) -> Result<Report, String> {
+    check_limits(task)?;
     let files = load_submission(path, lang)?;
     let g = grade_files(task, lang, &files, !visible_only);
     let opt = |s: &Option<String>| s.as_deref().map_or("null".into(), json_str);
