@@ -39,6 +39,13 @@ use onuri_interp::pilot::{
     isolate_onuri_runs_checked, prompt, prompt_agentic, regrade_outcome, run_case_if_child,
 };
 
+// The public grader never has `bench-check`'s `external-checkers` (security re-review of #267):
+// with it, any crate of the build could build a contract outside `bench-check`'s rules.
+const _: () = assert!(
+    !onuri_interp::bench::EXTERNAL_CHECKERS,
+    "the public grader must not be built with bench-check's `external-checkers`"
+);
+
 /// Fix rounds of an agentic attempt (ADR-0010 decision 5).
 const ROUNDS: u32 = 5;
 

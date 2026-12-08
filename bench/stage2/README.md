@@ -499,17 +499,26 @@ its lines carry none of the keys below.
 - **Checkers live in `bench-check`**, and only there: `Contract`'s fields are private and its
   constructor is the crate's own, so every `max_output` and `check` is a plain function of that
   crate whose pointer is taken there, codegened there (never inlined into or instantiated in
-  the grader). The crate forbids `clippy::arithmetic_side_effects`, `clippy::indexing_slicing`
-  and `clippy::as_conversions` (no `allow` can undo `forbid`), and CI checks the attribute and
-  that no `#[inline]`, `allow` or generic `pub fn` is there. It is also built with overflow
+  the grader). The crate forbids `unsafe_code`, `clippy::arithmetic_side_effects`,
+  `clippy::indexing_slicing`, `clippy::as_conversions`, `clippy::float_arithmetic`,
+  `clippy::disallowed_methods` and `clippy::disallowed_types` (no `allow` can undo `forbid`);
+  its `clippy.toml` disallows every `wrapping_*`, `overflowing_*`, `saturating_*` and
+  `unchecked_*` integer method and the `Wrapping` and `Saturating` types, so only `checked_*`
+  arithmetic is left (or widening to `u64` with `checked_*`). CI checks the attribute, greps
+  the source for `#[inline]`, `allow`, generic `pub fn`, `unsafe` and those names, and runs
+  `bench-check/lint-canary.sh`, which adds each forbidden form to a copy of the crate and
+  requires clippy to reject it. It is also built with overflow
   checks in release (`[profile.release.package.bench-check]`), as defence in depth: an
   overflow panics, a held case, never a wrapped pass (decision 6 rule 4). CI runs the contract
   tests in release too, with the review's wrapping-sum reproducer (`fixtures::SUM`). Test
   fixtures are behind the crate's `fixtures` feature, which only the tests enable. The
   harness's hidden checkers follow the same pattern in a crate of their own, which builds its
   contracts with `Contract::external`: only with the feature `external-checkers`, off by
-  default and enabled by no crate of this repository (CI checks), and binding that crate to the
-  same lints, release override, source checks and release-mode tests.
+  default. No crate of this repository enables it, and the public grader cannot be built with
+  it (`pilot` fails to compile; CI checks both, with `cargo tree`). Only the harness binary may
+  enable it, and the harness's checker crate must carry, in the harness's CI, every rule here:
+  the forbid list, `clippy.toml`, the source greps, the lint canary and the release-mode
+  wrapping fixtures.
 - **A checker fault** (a panic, an overflow, or a check over
   `bench::CHECK_LIMIT_SECS` = 1 s) fails only its case, as the harness's: the grade goes on and
   is **held** (`"held": true` on both lines, `held_cases` on the stderr line, exit status 3;

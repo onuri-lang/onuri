@@ -230,7 +230,7 @@ pub struct Task {
 /// can build a `Contract`, so every checker is compiled there, under its forbidden arithmetic
 /// lints and its overflow checks (decision 6 rule 4). Hidden tasks' checkers live in the
 /// harness, in a crate of the same pattern (ADR-0008 decision 2).
-pub use bench_check::{Contract, Violation};
+pub use bench_check::{Contract, EXTERNAL_CHECKERS, Violation};
 
 /// The longest one check of a contract-graded case may take, in seconds (ADR-0056 decisions 1
 /// and 6): past it the case is a harness fault and the grade is held.

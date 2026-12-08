@@ -19,11 +19,17 @@
 //!   static C: bench_check::Contract = bench_check::Contract::new("x", |n| n, wraps);
 //!   ```
 //!
-//! - **No unchecked integer arithmetic at all.** The lints below are forbidden (no `allow` can
-//!   undo them): no `+ - * / %` and no shifts on integers (use `checked_*` or `saturating_*`
-//!   and handle `None`), no indexing that can panic, no `as` casts. CI runs clippy on this crate
-//!   with `-D warnings` and checks that the attribute is here and no `#[inline]`, `allow` or
-//!   generic `pub fn` is (`.github/workflows/ci.yml`).
+//! - **Only checked integer arithmetic.** The lints below are forbidden (no `allow` can undo
+//!   them): no `+ - * / %` and no shifts on integers, no float arithmetic, no indexing that can
+//!   panic, no `as` casts, no `unsafe`. Use `checked_*` and handle `None` (a contract that
+//!   means modular arithmetic widens to `u64` and uses `checked_*` there). **Never**
+//!   `wrapping_*`, `overflowing_*`, `saturating_*` or `unchecked_*`, nor `std::num::Wrapping` or
+//!   `Saturating`: they turn an overflow into a silent wrong value, a clamped total that passes
+//!   its bound. `clippy.toml` disallows them all (`clippy::disallowed_methods` and
+//!   `clippy::disallowed_types`, both forbidden here). CI runs clippy on this crate with
+//!   `-D warnings`, checks the attribute, greps the source for `#[inline]`, `allow(`, generic
+//!   `pub fn` and the disallowed names, and proves the lints fire: `lint-canary.sh` adds each
+//!   forbidden form to a copy of this crate and requires clippy to reject it.
 //! - **Overflow checks in release too** (`[profile.release.package.bench-check]` in the
 //!   workspace), as defence in depth for what the lints do not see (`Iterator::sum`, for
 //!   example): an overflow panics, which the grader makes a held grade, never a pass. The
@@ -38,9 +44,13 @@
     doc = "\n```compile_fail,E0599\nfn ok(_: &[u32], _: &[u32]) -> Result<(), bench_check::Violation> { Ok(()) }\nstatic C: bench_check::Contract = bench_check::Contract::external(\"x\", |n| n, ok);\n```\n"
 )]
 #![forbid(
+    unsafe_code,
     clippy::arithmetic_side_effects,
     clippy::indexing_slicing,
-    clippy::as_conversions
+    clippy::as_conversions,
+    clippy::float_arithmetic,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
 )]
 
 /// The first property of a contract an output violates.
@@ -101,15 +111,21 @@ impl Contract {
 
     /// A contract built by a checker crate outside this repository: the harness's crate of
     /// hidden checkers (ADR-0008 decision 2), which cannot live here. Only with the feature
-    /// `external-checkers`, off by default, which no crate of this repository enables (CI
-    /// checks). A crate that enables it is bound by this crate's rules, and checks them itself:
+    /// `external-checkers`, off by default. No crate of this repository enables it, and the
+    /// public grader cannot be built with it (CI checks both; `pilot` refuses to compile), since
+    /// a Cargo feature is unified across a build: with it on, any crate of that build could
+    /// build a contract. **Only the harness binary (`bench-hidden`) may enable it**, and the
+    /// harness checker crate must carry, in the harness's CI (not only in its documentation),
+    /// every rule of this crate:
     ///
-    /// - `#![forbid(clippy::arithmetic_side_effects, clippy::indexing_slicing,
-    ///   clippy::as_conversions)]`, with clippy `-D warnings` in its CI;
+    /// - this crate's whole `#![forbid(...)]` list (`unsafe_code`, the arithmetic, indexing,
+    ///   cast and float lints, `disallowed_methods`, `disallowed_types`) and a copy of its
+    ///   `clippy.toml`, with clippy `-D warnings` in its CI;
     /// - `[profile.release.package.<crate>] overflow-checks = true` in its workspace;
     /// - every contract a `pub static` of that crate, built with this function there, whose
     ///   `max_output` and `check` are plain functions of that crate: no `#[inline]`, no
-    ///   `allow(`, no generic `pub fn` (the same source check as `.github/workflows/ci.yml`);
+    ///   `allow(`, no generic `pub fn`, none of the disallowed names (the same source checks
+    ///   as `.github/workflows/ci.yml`), and a copy of `lint-canary.sh` run on it;
     /// - its contract tests run in release too, with a wrapping-sum reproducer that must be a
     ///   fault, never accepted.
     ///
@@ -200,6 +216,10 @@ pub mod example {
         Ok(())
     }
 }
+
+/// Whether this build has `external-checkers` ([`Contract::external`]). The public grader
+/// refuses to build with it (`interp/src/bin/pilot.rs`).
+pub const EXTERNAL_CHECKERS: bool = cfg!(feature = "external-checkers");
 
 /// Contracts the grader's tests use (feature `fixtures`; never in a benchmark grader).
 #[cfg(feature = "fixtures")]
