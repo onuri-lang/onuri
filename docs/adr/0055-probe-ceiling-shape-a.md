@@ -1,6 +1,6 @@
 # ADR-0055: The 4b probe gave a ceiling: shape A, as ADR-0053 decided, with the 12-task set kept for later
 
-- **Status:** Accepted on merge
+- **Status:** Accepted on merge. Revised once after the judge's refutation (`debates/decisions/ADR-0055/judge.md@4ec9ea9`), whose cure is adopted.
 - **Date:** 2026-12-08
 - **Decided by:** the decision agent (for Lumina), CONSTITUTION 6.7, under ADR-0044 decision 2 rules 2, 4 and 5. Prompt: `onuri-lang/harness` `agents/decision/AGENT.md@1b7ef8a`. Lumina's word on this case: none since ADR-0044. The coordinator's brief relays that Fable-model usage is to be reduced and progress is reported in percent.
 - **Applies:** ADR-0053 decision 3 (the path after a probe ceiling). It amends nothing in ADR-0053's text. It adds decisions 2–4 below.
@@ -38,7 +38,9 @@ Decided by: the decision agent (for Lumina).
 
 This is the third ceiling: 8/8 on 2026-12-03, 2/2 on 2026-12-07, and now 3 of 12 tasks separating. The smaller model solves almost every task, in every language, Onuri included, mostly on its first grade.
 
-**4b is unreachable on this set.** It needs at least 6 tasks on which the models differ, all in one direction. The primary model can do better than the smaller one only where the smaller one fails, so at most 3 tasks can separate here. That is below the 6 needed, whatever the primary model does.
+**On this set, ADR-0053's rule gives a ceiling on one draw per cell.** One draw per cell cannot show which tasks are hard. With 3 failures in 48 attempts, a task under a uniform 3/48 failure rate shows a failure in its 4 attempts about 23% of the time.
+
+**4b's margin is thin.** ADR-0010's test passes with 6 separating tasks only if all 6 favour the primary model and no task goes the other way (p = 2/64 = 0.031). With equal differences of 1/12, 6 in favour and 1 against give p = 0.125. So 4b has to rest on tasks with large differences, which is what shape A is for, not on single failures.
 
 **Is 4b reachable at all with this pair of models?** Yes, if the tasks contain difficulty the smaller model does not overcome and the primary model does. That is exactly what ADR-0053's shape A was written for: an unnamed algorithm under a stated scale, where transcribing the text gives a naive program that fails the limit.
 - Three rounds of rule-dense, transcribable tasks have shown that more rules do not do it.
@@ -54,12 +56,19 @@ As ADR-0053 decision 3 adopted the design agent's points 1, 3, 4 and 5, with the
 
 1. **A design agent** writes two shape-A candidates, one public and one hidden. Each states a scale and the ADR-0054 limits, and never names the structure that solves it. The hidden one is recorded only in the harness.
 2. **Fresh reference authors** write each candidate from its text alone, in four languages.
-   - Each candidate also gets a naive variant and a half-measure variant in four languages. Both must fail at least 2 heavy cases by at least 5 times the limit **in every language**: by steps against Onuri's pool, and by CPU time against `L`.
+   - Each candidate also gets a naive variant and a half-measure variant in four languages.
+     - **The naive variant** must meet both bars:
+       - **Onuri:** its whole grade needs at least 5 × `G` = 8·10^9 steps, counted by an uncapped step-count run, not by a timed grade;
+       - **native:** it exceeds 5 × `L` on at least 2 heavy cases in every native language. That is about 1.7·10^4 times the reference's per-case work or more.
+
+       The design agent chooses each candidate's scale so the naive variant meets both, within the I/O rule. If no scale allows it, that candidate goes back to the design agent.
+     - **The half-measure** must fail at least 2 heavy cases in every language under the stated limits (no 5× factor). One that fails only in Onuri goes on ADR-0054's published bias list.
    - The ADR-0054 machinery applies unchanged: native limits by amendment 6's rule from `measure.py` measurements, the zero-flag test, the bias list.
    - Differential fuzzing of at least 10,000 cases with 0 divergences (ADR-0020 decision 1).
    - One full Onuri grade must fit the grade net.
    - Reviewed independently.
 3. **A mini guard:** the smaller model, Python, 3 attempts per candidate, with fix rounds, in one session with one token paste.
+   - **Its reason has changed.** ADR-0053 chose Python as the smaller model's strongest language. The probe shows Python is its weakest column here (10/12). The gate still works: a task can separate on a failure in any one language. If Python passes 5–6 of 6, the other languages are likely at ceiling too. The new set's four-language probe still comes before the full run.
    - **"Too easy"** at 5 or 6 passes of 6. Then shape B, a relation-graded design, starts with its own grader change and review (ADR-0053 decision 3).
    - **Otherwise** the shape stands, and the remaining shape-A tasks are written (decision 3).
 4. **Models.** Builders and reference authors run on Opus or on ADR-0052's smaller tier, not on Fable. The design agent is one Opus run. No Fable is used.
@@ -69,14 +78,16 @@ As ADR-0053 decision 3 adopted the design agent's points 1, 3, 4 and 5, with the
 
 **What gives.** Progress, by the authoring time: one to two sessions before the mini guard. Nothing gives in safety, in agents writing correctly, or in the size and speed of binaries.
 
-### 3. The 12-task set is kept, and the full run's set is built from it
+### 3. The 12-task set is kept, and the full run's set is built from it by a rule fixed before outcomes
 
 - **The set is kept registered and gradable**, unchanged. Its texts, limits and records stay; nothing is retired. Its probe record stays as data.
 - **If shape A stands** (decision 2, item 3), the full run's 12 tasks are:
-  - **the 4 maintenance tasks**, kept: the probe ran them in all four languages, and ADR-0010 fixes 8 build + 4 maintenance;
-  - **the build tasks that separated in the probe** (at most 3), kept: they already carry the difference 4b needs;
-  - **shape-A tasks for the rest of the 8 build slots**: at least 4, as ADR-0053's point 1 requires, and enough that at least 6 of the 12 tasks can separate.
-  - The full run waits for a probe of that set on the smaller model, with ADR-0053 decision 1's verdict. Kept tasks reuse their 2026-12-08 attempts only if PR #224's reuse check passes them.
+  - **the 4 maintenance tasks**, kept (ADR-0010 fixes 8 build + 4 maintenance);
+  - **at least 4 shape-A build tasks**, as many as are authored and pass decision 2;
+  - **the remaining build slots, from the current 8 build tasks, by a rule fixed now that does not use any outcome.** Order the 8 by the SHA-256 of their registered names, ascending, and take as many as needed. The order is computed in the harness, where the hidden names are.
+- **No selection on outcome.** Keeping the three tasks that separated in the 2026-12-08 probe is not done. Those were exactly the tasks on which a native language failed (Onuri and TypeScript were 12/12). Choosing them would select on native failures and tilt 4c toward Onuri, the false-pass direction of ADR-0054.
+- **No reuse.** The new set's probe and the full run use fresh attempts for every task, kept tasks included. No 2026-12-08 attempt is reused.
+  - Extra cost: at most 4 kept tasks × 4 languages in the probe, about USD 0.06 each (about USD 1).
 - **For 4c alone the current set has no separate use.** 4c is gated on the full run (ADR-0053, "Criterion 4 after this decision"), and the full run waits for a set that is not a ceiling. The smaller-model 4c figures above are kept as an observation only.
 
 ### 4. What is recorded publicly
@@ -90,12 +101,14 @@ As ADR-0053 decision 3 adopted the design agent's points 1, 3, 4 and 5, with the
 ## Dissent
 
 - **Write all shape-A tasks at once, without the mini guard.** Not taken. ADR-0053 kept the 6-attempt mini guard so that authoring stops early if the shape is still too easy. That has been the case for every untested shape so far.
-- **Keep only shape-A tasks for build** (retire the three that separated). Not taken. They already separate, and replacing them costs authoring with no gain.
+- **Keep the three tasks that separated.** Not taken (revised after the judge). One draw per cell cannot show they are hard, and they were chosen by native failures, which tilts 4c toward Onuri. The remaining slots are filled by a hash order that uses no outcome.
+- **Fill all 8 build slots with shape A.** Not required. At least 4 are, and the rest come from the current set by the rule above. Writing more shape-A tasks stays allowed.
 
 ## To revert
 
 - **Decision 1:** reopen the choice of path after a ceiling by a new ADR. Nothing has been built under this decision yet.
-- **Decision 3:** the full run's set becomes 8 new build tasks plus the 4 maintenance tasks, as ADR-0053's proposal wrote it.
+- **Decision 2:** the plan's specifics go: the variant bars, the no-Fable rule for this authoring, and the mini guard's terms. ADR-0053 decision 3 and the design agent's proposal then apply as they were written.
+- **Decision 3:** the full run's set becomes 8 new build tasks plus the 4 maintenance tasks, as ADR-0053's proposal wrote it, and the hash rule goes.
 - **Decision 4:** nothing to revert. It records.
 
 ## Consequences
