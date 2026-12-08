@@ -283,3 +283,5 @@ fn sift(v: &mut Vec<u32>, start: u32, end: u32) { var root = start;
 ```
 
 `bfs_std`/`bfs_arr`, `alloc_loop`, `arr_copy`, `local_init`, `drop_vec`, `map_bigkey`, `swaps`, `map_get_loop`, the two IR files and the Rust programs (compiled-cost bench, collision finder) follow the descriptions under "Method"; they are short and can be provided on request.
+
+After #212 (PR #248, 2026-12-08): `Map::remove` is now O(1) expected, so the `kvlog/a-map` figures in this record (largest case 58,029,201) are stale. The largest case is now 44,610,244 steps, and `kvlog`'s 600,000,000-step limit, set at about 10 times `a-map`, is now about 13.4 times it (the limit is unchanged). The tables above are kept as measured on 2026-12-07. No other number here was re-measured; in particular the `Map` insert + remove row (195,706,374) is not restated.
