@@ -1330,6 +1330,88 @@ fn inc(x: u32) -> u32 { return x + 1; }
     }
 }
 
+/// The `bounds.check` that bounds an index into an array of function pointers must dominate
+/// the index's use across blocks, not only precede it in one block (review of #254). Each
+/// shape is checked for the step of #228 (`elem.addr %q, %x` from `%q = elem.addr %a, 0`) and
+/// for the direct index (`elem.addr %a, %x`). `%a` is a parameter, so it may lie inside a
+/// struct, next to the field after it. Reviewer's IR (`r254/sibling.oir`, `otherbr.oir`,
+/// `latch.oir`).
+#[test]
+fn a_bounds_check_guards_an_array_index_only_where_it_dominates() {
+    let module = |body: &str, direct: bool| {
+        let step = if direct {
+            "elem.addr %a, %x"
+        } else {
+            "elem.addr %q, %x"
+        };
+        format!(
+            "onuri.ir 0
+fn @g(%a: ptr<[fnptr<(u32) -> u32>; 2], private>, %x: u32, %k: bool) -> u32 {{
+^entry:
+    %c = const u32 0
+    %n = const u32 2
+    %q = elem.addr %a, %c
+{}
+}}
+",
+            body.replace("STEP", step)
+        )
+    };
+    let call = "    %p = STEP\n    %f = load %p\n    %r = call_indirect %f(%x)";
+    let cases: Vec<(&str, String, bool)> = vec![
+        // Controls: a check before the step in its block, and one in a dominating block.
+        (
+            "same block",
+            format!("    bounds.check %x, %n\n{call}\n    ret %r"),
+            true,
+        ),
+        (
+            "dominating block",
+            format!("    bounds.check %x, %n\n    br ^s\n^s:\n{call}\n    ret %r"),
+            true,
+        ),
+        // The check in one arm of a diamond, the step at the join.
+        (
+            "diamond",
+            format!(
+                "    cond_br %k, ^l, ^r\n^l:\n    bounds.check %x, %n\n    br ^j\n^r:\n    br ^j\n^j:\n{call}\n    ret %r"
+            ),
+            false,
+        ),
+        // The check in one branch, the step in the other.
+        (
+            "other branch",
+            format!(
+                "    cond_br %k, ^l, ^r\n^l:\n    bounds.check %x, %n\n    ret %x\n^r:\n{call}\n    ret %r"
+            ),
+            false,
+        ),
+        // The step in the loop header, the check in the latch: the first iteration is unchecked.
+        (
+            "latch",
+            format!(
+                "    br ^h\n^h:\n{call}\n    br ^l\n^l:\n    bounds.check %x, %n\n    cond_br %k, ^h, ^e\n^e:\n    ret %r"
+            ),
+            false,
+        ),
+    ];
+    for direct in [false, true] {
+        let refused = if direct {
+            "needs a constant index below 2 or a dominating bounds.check"
+        } else {
+            "would reach the next field"
+        };
+        for (what, body, ok) in &cases {
+            let e = errors(&module(body, direct));
+            if *ok {
+                assert_eq!(e, "", "{what} (direct {direct})");
+            } else {
+                assert!(e.contains(refused), "{what} (direct {direct}): {e}");
+            }
+        }
+    }
+}
+
 /// The general rule: only a pointer to an array element steps.
 #[test]
 fn only_element_pointers_step() {
