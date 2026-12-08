@@ -1,6 +1,6 @@
 //! Tools and checks of the shape-A task `fairshare` (ADR-0055; `bench/stage2/shape-a/`).
 //!
-//! - [`the_heavy_cases_meet_the_shape_rule`]: every hidden case has one of the design's three
+//! - [`the_cases_meet_the_shape_rule`]: every hidden case has one of the design's three
 //!   shapes, and the heavy ones take at least 10^9 turns before their last command (counted by
 //!   the grader's model).
 //! - [`onuri_reference_steps_are_pinned`]: the Onuri reference's steps, as for the active tasks
@@ -9,7 +9,7 @@
 //!   -- --ignored --nocapture <name>`):
 //!   - `print_fuzz_cases` (`FUZZ_N`, `FUZZ_FROM`): the differential-fuzzing cases as
 //!     `print_active_cases` lines, input and the model's output, for
-//!     `pilot/variants/fairshare/fuzz.py`;
+//!     `bench/stage2/shape-a/fairshare/fuzz.py`;
 //!   - `onuri_on_cases` (`CASES=<file of those lines>`, `VARIANT=naive|half|drain` or the
 //!     reference): runs the Onuri package on every case and counts divergences from the model;
 //!   - `onuri_steps_uncapped` (`VARIANT`, `STOP_AT`, default 8·10^9): the step count of a whole

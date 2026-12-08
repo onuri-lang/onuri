@@ -1,7 +1,5 @@
-// Deliberately inefficient variant (ADR-0054): turn by turn up to each command's tick; whole passes only in the final run-on after the last command.
-//
-// The link: runs the classes tick by tick as the text states, but applies every whole pass
-// through the serving line in which no flow finishes at once.
+// Deliberately inefficient variant (ADR-0054) of the link: turn by turn up to each command's tick; whole
+// passes only in the final run-on after the last command.
 
 import { ClassLine, CLASSES } from "./classes.ts";
 import { FINISHED } from "./flows.ts";

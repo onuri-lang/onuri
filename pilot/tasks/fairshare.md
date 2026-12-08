@@ -27,9 +27,9 @@ that breaks this rule is recorded; the sandbox, not a review, enforces it.
 
 **Scale.** Ticks are `u32` values (0 to 4,294,967,295). A flow's size is given in two words
 (high, low) and is at most 2^40 − 1 units. Every tick and every count of units that the program
-outputs is given in two words (high, low); finish ticks can be far above 2^32 − 1. The largest cases open 32 flows of up to 2^40 − 1
-units each, with weights as small as 1, and their commands' ticks spread over the whole `u32`
-range.
+outputs is given in two words (high, low); finish ticks can be far above 2^32 − 1. The largest
+cases open 32 flows of up to 2^40 − 1 units each, with weights as small as 1, and their
+commands' ticks spread over the whole `u32` range.
 
 ## Input and output
 

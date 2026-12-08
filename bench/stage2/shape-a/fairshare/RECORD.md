@@ -75,23 +75,31 @@ cases), and on every case they finish natively (below).
 ## Native limits (ADR-0054 decision 2, amendments 6 and 7)
 
 `measure.py limits --tasks fairshare --runs 5 --max-load 2` twice, then one `measure.py grade`
-of each reference (amendment 7's draws). `C` is the largest per-case median; it is a heavy case
-in every run (83, 85 or 86).
+of each reference with `--max-load 2` (amendment 7's draws: load-gated under amendment 1's gate,
+load below 2 before and after; the TypeScript grade was redone 25 times before one held). `C` of
+a limits run is the largest per-case median; of a grade, the largest case.
 
 | Draw (time order) | Load | `S` Rust / Python / TS (µs) | `C` Rust / Python / TS (µs) | `L` unrounded, s (Rust / Python / TS) |
 |---|---|---|---|---|
-| limits 1, 14:25–14:34 | 1.83–1.99 kept (3 rounds redone) | 824 / 17,256 / 109,259 | 1,342 / 28,659 / 144,882 | 0.519 / 11.420 / 35.732 |
-| limits 2, 14:34–14:44 | 1.85–1.99 kept (11 rounds redone) | 716 / 17,204 / 108,891 | 1,198 / 28,291 / 147,717 | 0.483 / 11.104 / 38.935 |
-| reference grades, 14:47–14:48 (gate 2.5) | 2.01–2.23 | (the day's smallest `S`) | 1,328 / 37,280 / 163,047 | 0.613 / 20.093 / 54.265 |
+| limits 1, 14:25–14:34 | 1.83–1.99 kept (3 rounds redone) | 824 / 17,256 / 109,259 | 1,342 / 28,659 / 144,882 (cases 85, 85, 85) | 0.519 / 11.420 / 35.732 |
+| limits 2, 14:34–14:44 | 1.85–1.99 kept (11 rounds redone) | 716 / 17,204 / 108,891 | 1,198 / 28,291 / 147,717 (86, 83, 85) | 0.483 / 11.104 / 38.935 |
+| reference grades, 16:41–16:58, gate 2 | 1.90–1.97 | the day's smallest: 716 / 17,204 / 108,891 | 1,300 / 38,413 / 151,989 (86, 13, 59) | 0.585 / 21.226 / 43.214 |
+
+**Not a draw:** an earlier set of reference grades (14:47–14:48, `records/refgrade-gate2.5-*.json`)
+ran with a gate of 2.5 at a load of 2.01–2.23. Amendment 7 admits only load-gated grades under
+amendment 1's gate, so they are left out (review of #249). They gave 0.613 / 20.093 / 54.265 s.
 
 **Held-out test.** Each draw against the limit the earlier draws give: limits 2 lies under limits
-1's 2 / 50 / 200 s; the reference grades breach none either (0.613 < 2, 20.1 < 50, 54.3 < 200).
-**The limits** (3.44 × the largest draw, then the grid): Rust 0.613 → 2.11 → **5 s**; Python
-20.093 → 69.1 → **100 s**; TypeScript 54.265 → 186.7 → **200 s**. The reference grades ran at a
-load just above 2 and set the Rust and Python cells; counting them only raises a limit (the safe
-direction, amendment 7), so they count. TypeScript's `C − S` is 36–54 ms, far under the 145 ms
-line of `DESIGN.md` ("risk 2"). Peak RSS of the references: 1.9 MiB (Rust), 11.8 MiB (Python),
-75 MiB (TypeScript, start-up included).
+1's 2 / 50 / 200 s. The gated reference grades lie under them too (0.585 < 2, 21.2 < 50, 43.2 <
+200): no breach, so the multiplier stays 3.44. **The limits** (3.44 × the largest admitted draw,
+then the grid): Rust 0.585 → 2.01 → **5 s**; Python 21.226 → 73.0 → **100 s**; TypeScript
+43.214 → 148.7 → **200 s**. The grades raise the Rust and Python cells one grid step over the
+two limits runs alone (2 / 50 / 200): Rust's draw sits just over the 0.581 s line, and
+Python's largest case in the grade was a small one (case 13, 38.4 ms, where the limits runs'
+largest medians were heavy cases at 28.3–28.7 ms). Both are admitted draws, and amendment 7
+counts them; the limits are the same as before the review. TypeScript's `C − S` is 36–43 ms, far
+under the 145 ms line of `DESIGN.md` ("risk 2"). Peak RSS of the references: 1.9 MiB (Rust),
+11.8 MiB (Python), 75 MiB (TypeScript, start-up included).
 
 **Onuri.** The reference takes 319,539 steps on its largest case and 1,901,200 for the whole
 grade (`onuri_reference_steps_are_pinned`), against the pool of 1.6·10^9.
@@ -109,9 +117,8 @@ output, on both heavy cases tried in every language:
 | TypeScript | 200 s | 1,000 s | killed at 1,000.0 s CPU | killed at 1,000.1 s CPU |
 
 (Before the reference-grade draws raised the Rust cell, Rust was also run at the then-limit's
-5 × 2 = 10 s on both cases: killed, `records/bar10-*.json`.) Load 2.0–3.8 (this run and the
-Onuri runs side by side); load can only add CPU time, and the naive form needs about 2.6·10^13
-loop turns per heavy case (`DESIGN.md`), far past any of these limits.
+5 × 2 = 10 s on both cases: killed, `records/bar10-*.json`.) **These runs were not load-gated** (load 2.0–3.8: the Onuri runs and the other
+grades side by side). See "Ungated runs" below for why that cannot change a verdict.
 
 **Onuri** (`onuri_steps_uncapped`, `VARIANT=naive`: the whole grade in case order with no
 pool, stopped once the cumulative count passes 8·10^9; `records/onuri-naive-uncapped.out`).
@@ -144,12 +151,25 @@ the first failing case; load 3.1–4.1). Onuri: `onuri_variants_under_the_pool`
   Onuri's pool of 1.6·10^9 steps for the whole grade. `half` fails everywhere: no entry.
 - **Only in Onuri:** none. No variant fails in Onuri alone.
 
+## Ungated runs (review of #249)
+
+The naive bar runs (load 2.0–3.8) and the native `half` and `drain` grades (load 3.1–4.1) ran
+without amendment 1's gate of 2. None of them is a draw of `L` (only references are), and no
+verdict can flip on load:
+- **Load can only add CPU time.** A run killed at its limit under load could be killed later at
+  idle; a run that passed under load passes at idle too. So the one pass (`drain` in
+  TypeScript, 46–60 s of 200 s) holds at idle.
+- **The kills have margins load cannot cover.** The naive form needs about 2.6·10^13 loop turns
+  per heavy case (`DESIGN.md`), thousands of times what 5 × `L` allows in any language. The
+  reviewer's own unlimited runs (load 3–9) put Rust `drain` at 89–117 s on the heavy cases (about
+  20 × `L`) and Rust `half` at 133 s on case 17 (about 27 × `L`); Python is slower than Rust on
+  both by its own measurements.
+- The Onuri runs count steps, which load does not change.
+
 ## Left for later
 
 - **#212:** nothing. The Onuri figures above were taken after merging its fix (`973e5a9`); the
   Onuri code never calls `Map::remove`.
-- **The reference-grade draws** of 14:47 ran at a load of 2.0–2.2 under a gate of 2.5. They are
-  counted (the safe direction); if a decision rules that only draws gated below 2 count, the
-  Rust and Python cells would go back to 2 s and 50 s and every bar above still holds (it was
-  met at the higher limits, and Rust also at 10 s).
+- **The 4-line margin** of the Onuri and Rust references over the 500-line floor: a later tidy-up
+  of either can trip the size test.
 - **The mini guard** (ADR-0055 decision 2, item 3) and an independent review.

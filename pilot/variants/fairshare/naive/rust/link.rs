@@ -1,7 +1,5 @@
-//! Deliberately inefficient variant (ADR-0054): one tick at a time (the text transcribed): every loop turn sends one unit.
-//!
-//! The link: runs the classes tick by tick as the text states, but applies every whole pass
-//! through the serving line in which no flow finishes at once.
+//! Deliberately inefficient variant (ADR-0054) of the link: one tick at a time, the text transcribed: every
+//! loop turn sends one unit, and no whole passes are applied.
 
 use crate::class::{CLASSES, Class};
 use crate::flow::FlowTable;

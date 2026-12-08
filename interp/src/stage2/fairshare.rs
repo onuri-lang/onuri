@@ -754,7 +754,7 @@ pub fn cases(hidden: bool) -> Vec<Vec<u32>> {
     out
 }
 
-/// A seeded case of any shape, for the differential fuzzing (`fairshare_fuzz_cases`).
+/// A seeded case of any shape, for the differential fuzzing (`print_fuzz_cases` in `interp/tests/stage2_fairshare.rs`).
 pub fn fuzz_case(seed: u64) -> Vec<u32> {
     let mut rng = Lcg(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xF00D);
     match seed % 20 {
