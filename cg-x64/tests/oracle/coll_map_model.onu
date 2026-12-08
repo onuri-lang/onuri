@@ -79,15 +79,16 @@ fn main() {
     }
     output(hits);
     dump(&m);
-    // Empty both by removing in insertion order, then reinsert.
+    // Empty both by removing in insertion order, then reinsert. A wrong remove ends the
+    // loop (so a regression fails as a mismatch, not a hang).
     while m.len() > 0 {
         match m.entry_at(0) {
             Some(e) => {
                 let a = opt(m.remove(&e.key));
                 let b = opt(p.remove(&pt(e.key)));
-                if a != b || a == 0 { bad += 1; }
+                if a != b || a == 0 { bad += 1; break; }
             }
-            None => { bad += 1; }
+            None => { bad += 1; break; }
         }
     }
     if p.len() != 0 { bad += 1; }
