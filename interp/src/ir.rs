@@ -787,10 +787,115 @@ impl Module {
         None
     }
 
+    /// The first function named `name`. O(1) while an [`Module::index_scope`] of this module
+    /// is open on the thread, a linear search otherwise; the answer is the same.
     pub fn func(&self, name: &str) -> Option<&Func> {
-        self.fns.iter().find(|f| f.name == name)
+        let f = match lookup(self, |ix| ix.fns.get(name).copied()) {
+            Some(k) => k.map(|k| &self.fns[k]),
+            None => self.fns.iter().find(|f| f.name == name),
+        };
+        debug_assert!(same(f, self.fns.iter().find(|f| f.name == name)));
+        f
     }
+    /// The first extern named `name`; indexed like [`Module::func`].
     pub fn ext(&self, name: &str) -> Option<&Extern> {
-        self.externs.iter().find(|e| e.name == name)
+        let e = match lookup(self, |ix| ix.exts.get(name).copied()) {
+            Some(k) => k.map(|k| &self.externs[k]),
+            None => self.externs.iter().find(|e| e.name == name),
+        };
+        debug_assert!(same(e, self.externs.iter().find(|e| e.name == name)));
+        e
+    }
+
+    /// Makes [`Module::func`] and [`Module::ext`] O(1) on this thread until the returned
+    /// guard drops (issue #218: the verifier looks a callee up at every call, which made it
+    /// quadratic in the number of functions). The index is built once, here, and cannot go
+    /// stale: the guard borrows the module, so nothing changes it while the index is open.
+    /// A scope opened while one of the same module is open costs nothing.
+    pub fn index_scope(&self) -> IndexScope<'_> {
+        let open = INDEXES.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.iter().any(|ix| ix.of(self)) {
+                return false;
+            }
+            // The first item of a name wins, as in the linear search.
+            fn first<'a>(names: impl Iterator<Item = &'a str>) -> HashMap<Box<str>, usize> {
+                let mut m = HashMap::new();
+                for (k, n) in names.enumerate() {
+                    m.entry(n.into()).or_insert(k);
+                }
+                m
+            }
+            s.push(FnIndex {
+                module: self,
+                fns_at: (self.fns.as_ptr(), self.fns.len()),
+                exts_at: (self.externs.as_ptr(), self.externs.len()),
+                fns: first(self.fns.iter().map(|f| f.name.as_str())),
+                exts: first(self.externs.iter().map(|e| e.name.as_str())),
+            });
+            true
+        });
+        IndexScope {
+            module: self,
+            open,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+/// Whether two lookups found the same item (or both nothing).
+fn same<T>(a: Option<&T>, b: Option<&T>) -> bool {
+    a.map(std::ptr::from_ref) == b.map(std::ptr::from_ref)
+}
+
+/// The name index of one module, open while its [`IndexScope`] lives.
+struct FnIndex {
+    module: *const Module,
+    /// Where the module's lists were when the index was built: a second, cheap check that
+    /// the index matches `module` as it is now (the scope's borrow already guarantees it).
+    fns_at: (*const Func, usize),
+    exts_at: (*const Extern, usize),
+    fns: HashMap<Box<str>, usize>,
+    exts: HashMap<Box<str>, usize>,
+}
+
+impl FnIndex {
+    fn of(&self, m: &Module) -> bool {
+        std::ptr::eq(self.module, m)
+            && self.fns_at == (m.fns.as_ptr(), m.fns.len())
+            && self.exts_at == (m.externs.as_ptr(), m.externs.len())
+    }
+}
+
+thread_local! {
+    static INDEXES: std::cell::RefCell<Vec<FnIndex>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `get` on the open index of `m`; `None` when no scope of `m` is open on this thread.
+fn lookup(m: &Module, get: impl FnOnce(&FnIndex) -> Option<usize>) -> Option<Option<usize>> {
+    INDEXES.with(|s| s.borrow().iter().rev().find(|ix| ix.of(m)).map(get))
+}
+
+/// An open name index of a module: see [`Module::index_scope`]. Bound to its thread.
+#[must_use = "the index closes when the scope drops"]
+pub struct IndexScope<'m> {
+    module: &'m Module,
+    open: bool,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for IndexScope<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            INDEXES.with(|s| {
+                let mut s = s.borrow_mut();
+                let k = s.iter().rposition(|ix| ix.of(self.module));
+                debug_assert!(k.is_some(), "the index of an open scope is gone");
+                if let Some(k) = k {
+                    s.remove(k);
+                }
+            });
+        }
     }
 }

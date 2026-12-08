@@ -214,6 +214,7 @@ pub fn closed_in(m: &Module, k: &Kept) -> Result<(), Diag> {
 
 /// `unknown`: a reference to an item `m` does not define is a `verify` error, not the pass's.
 fn check_refs(m: &Module, k: &Kept, unknown: bool) -> Result<(), Diag> {
+    let _ix = m.index_scope();
     for f in m.fns.iter().filter(|f| k.fns.contains(f.name.as_str())) {
         for i in f.blocks.iter().flat_map(|b| &b.insts) {
             let (kind, to, ok, defined) = match refs(&i.op) {
@@ -256,6 +257,7 @@ fn check_refs(m: &Module, k: &Kept, unknown: bool) -> Result<(), Diag> {
 /// table, a generated shim) looks up each of `syms` by name, so each must be in `m` after
 /// pruning. Pass every such symbol to [`prune`] as `runtime` so it is a root.
 pub fn require(m: &Module, by: &str, syms: &[&str]) -> Result<(), Diag> {
+    let _ix = m.index_scope();
     require_where(by, syms, |s| {
         m.func(s).is_some() || m.ext(s).is_some() || m.globals.iter().any(|g| g.name == s)
     })
