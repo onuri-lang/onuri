@@ -116,6 +116,20 @@ pub enum Failure {
 }
 
 impl Failure {
+    /// The kind named `name` ([`Failure::as_str`]).
+    pub fn from_name(name: &str) -> Option<Failure> {
+        [
+            Failure::TimedOut,
+            Failure::WallNet,
+            Failure::MemoryLimit,
+            Failure::Crashed,
+            Failure::WrongOutput,
+            Failure::CompileError,
+        ]
+        .into_iter()
+        .find(|f| f.as_str() == name)
+    }
+
     /// The name the record uses.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -579,7 +593,7 @@ fn tally(
             // A contract-graded task (ADR-0056 decision 6): the output is saved, then checked.
             match result {
                 Err(e) => {
-                    saved.failed(k, input, &e);
+                    saved.failed(k, input, &e, kind);
                     Some(e)
                 }
                 Ok(r) => {
@@ -842,7 +856,14 @@ pub fn check_output(
         .name(CHECKER_THREAD.into())
         .stack_size(CHECKER_STACK)
         .spawn(move || {
+            // The checker's crate must have overflow checks (ADR-0056 decision 6 rule 4).
+            let probed = std::panic::catch_unwind(|| (c.overflow_probe)(u32::MAX)).is_err();
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if !probed {
+                    return Checked::Fault(
+                        "not checked: the checker's crate was built without overflow checks".into(),
+                    );
+                }
                 let max = (c.max_output)(input.len());
                 let _ = tx.send(CheckMsg::Max(max));
                 if output.len() > max {
@@ -946,7 +967,8 @@ fn extend_net(by: std::time::Duration) {
 /// checker VERSION                      the checker the grade ran under
 /// cases hidden|visible N               which case set, and its size
 /// case K DIGEST ok LEN W1 W2 ...       the program ended normally; its LEN output words
-/// case K DIGEST err HEX                its run failed; the error text, hex-encoded
+/// case K DIGEST err KIND HEX           its run failed: its failure kind, and the first
+///                                      [`SAVED_ERROR_BYTES`] of its error text, hex-encoded
 /// end                                  the grade finished
 /// ```
 ///
@@ -954,6 +976,9 @@ fn extend_net(by: std::time::Duration) {
 /// cases. An output longer than the contract allows is saved only up to one word past its
 /// maximum (the regrade's verdict is the same), so saved outputs stay bounded.
 pub const SAVED_MAGIC: &str = "onuri-outputs 1";
+
+/// The most bytes of a failed run's error text saved.
+pub const SAVED_ERROR_BYTES: usize = 1024;
 
 /// The most words of one output saved when the contract's maximum is not known (its
 /// `max_output` faulted; the grade is then held).
@@ -996,10 +1021,22 @@ impl Saved {
         self.0.push('\n');
     }
 
-    fn failed(&mut self, k: usize, input: &[u32], error: &str) {
+    fn failed(&mut self, k: usize, input: &[u32], error: &str, kind: Failure) {
         use std::fmt::Write;
-        let _ = write!(self.0, "case {k} {:016x} err ", input_digest(input));
-        for b in error.bytes() {
+        let _ = write!(
+            self.0,
+            "case {k} {:016x} err {} ",
+            input_digest(input),
+            kind.as_str()
+        );
+        // A failed run stays failed on a regrade: its kind is kept, and of its text (which a
+        // native program writes, up to its file-size limit) only a prefix (security review of
+        // #267, V1).
+        let mut end = error.len().min(SAVED_ERROR_BYTES);
+        while !error.is_char_boundary(end) {
+            end -= 1;
+        }
+        for b in error[..end].bytes() {
             let _ = write!(self.0, "{b:02x}");
         }
         self.0.push('\n');
@@ -1119,6 +1156,10 @@ pub fn regrade_outputs(task: &str, saved: &str, version: &str) -> Result<(Grade,
                 }
             }
             "err" => {
+                let kind = w
+                    .next()
+                    .and_then(Failure::from_name)
+                    .ok_or_else(|| bad("a failure kind"))?;
                 let hex = w.next().unwrap_or("");
                 let bytes = (0..hex.len() / 2)
                     .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16))
@@ -1128,7 +1169,6 @@ pub fn regrade_outputs(task: &str, saved: &str, version: &str) -> Result<(Grade,
                     return Err(bad("an error text"));
                 }
                 let e = String::from_utf8(bytes).map_err(|_| bad("an error text"))?;
-                let kind = Failure::of_error(&e);
                 count.case(k, visible, Some(e), kind, true);
             }
             _ => return Err(bad("a case's kind")),
@@ -1139,6 +1179,13 @@ pub fn regrade_outputs(task: &str, saved: &str, version: &str) -> Result<(Grade,
             "the saved outputs end before the grade finished: there is no grade to check again"
                 .into(),
         );
+    }
+    // Every case, exactly once: a missing case must never let a regrade pass (security review
+    // of #267, V2).
+    if let Some(k) = seen.iter().position(|s| !s) {
+        return Err(format!(
+            "the saved outputs lack case {k}: a regrade needs every case of the grade"
+        ));
     }
     let mut g = count.grade(ran);
     g.checker = Some(c.version);
@@ -2158,6 +2205,34 @@ fn wait_limited(
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+}
+
+/// The last [`CHILD_REPORT_BYTES`] of the file at `path`, as text; empty if they are not UTF-8
+/// (as `read_to_string` gave, after a cut inside a character is skipped).
+fn read_tail(path: &std::path::Path) -> String {
+    use std::io::{Read, Seek};
+    let mut buf = Vec::new();
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = f.metadata().map_or(0, |m| m.len());
+    let cut = len > CHILD_REPORT_BYTES;
+    if cut
+        && f.seek(std::io::SeekFrom::Start(len - CHILD_REPORT_BYTES))
+            .is_err()
+    {
+        return String::new();
+    }
+    let _ = f.take(CHILD_REPORT_BYTES).read_to_end(&mut buf);
+    let start = if cut {
+        buf.iter()
+            .take(3)
+            .take_while(|b| (0x80..0xC0).contains(*b))
+            .count()
+    } else {
+        0
+    };
+    String::from_utf8(buf.split_off(start)).unwrap_or_default()
 }
 
 /// At most [`CHILD_REPORT_BYTES`] of the file at `path`, as text.
@@ -3191,7 +3266,9 @@ fn run_case(
                 "{TIMED_OUT}: killed at the CPU-time limit of {cpu} s"
             ));
         }
-        let msg = std::fs::read_to_string(&errors).unwrap_or_default();
+        // Only its tail: the last line is what is kept, and a program must not make the grader
+        // hold its whole stderr (security review of #267, V1).
+        let msg = read_tail(&errors);
         // The last line, or the last that names a memory limit: Rust writes a note after its
         // `memory allocation of … failed`.
         let markers = oom_markers(limits.lang);

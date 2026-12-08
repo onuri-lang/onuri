@@ -496,9 +496,15 @@ its lines carry none of the keys below.
   property; the agent's line shows it for a visible case (`case K: output [...] breaks the
   contract: PROPERTY: DETAIL`) and only `a hidden test case failed (wrong result)` for a hidden
   one, as for byte-match tasks.
-- **A checker fault** (a panic, an overflow under checked arithmetic, or a check over
+- **Checkers live in `bench-check`**, a crate built with overflow checks in release too
+  (`[profile.release.package.bench-check]`) and under `clippy::arithmetic_side_effects`, so an
+  overflow panics (decision 6 rule 4); the interpreter's build is unchanged. Each `Contract`
+  names its crate's `overflow_probe`, and the grader refuses to check (a fault) unless the probe
+  panics. The harness's hidden checkers follow the same pattern in a crate of their own.
+- **A checker fault** (a panic, an overflow, or a check over
   `bench::CHECK_LIMIT_SECS` = 1 s) fails only its case, as the harness's: the grade goes on and
-  is **held** (`"held": true` on both lines, `held_cases` on the stderr line, exit status 3).
+  is **held** (`"held": true` on both lines, `held_cases` on the stderr line, exit status 3;
+  a line that claims `held` with another exit status is no grade, never held).
   `sandbox.py` makes a held grade's `*_ok` null (`harness_failure` starts `held:`), `final.json`
   lists it in `held`, and `guard.py` counts it as no result and does **not** run the attempt
   again; its verdict text names held attempts apart.
@@ -508,8 +514,10 @@ its lines carry none of the keys below.
   `outputs` (format: `pilot::SAVED_MAGIC`), with `checker_version`. `sandbox.py` moves them into
   a file next to the program it graded (`final/outputs.txt`, the first try's
   `rounds/<n>/outputs.txt`, a fix round's `rounds/<n>/outputs.visible.txt`), outside the agent's
-  view; a hidden task's stay in the run's results, which go to the harness only. An output past
-  the contract's maximum is saved up to one word past it.
+  view; a hidden task's stay in the run's results, which go to the harness only. A round's
+  `stderr` file keeps the record without them. An output past the contract's maximum is saved
+  up to one word past it; a failed run, only its failure kind and the first 1 KiB of its error
+  text (the grader reads only the last 1 MiB of a native program's stderr).
 - **Regrade after a checker fix** (decision 6 rule 1). Rebuild the grader with the fixed
   checker (a new `version`), then `guard.py recheck --out DIR --task T --checker-version V
   --grader FIXED` on each model's directory: every attempt of T, in every language, held or
@@ -517,7 +525,14 @@ its lines carry none of the keys below.
   OUTPUTS --checker-version V` in the grading view; no program runs), each record keeps its
   earlier result in `recheck_of`, and the verdict is given again. An attempt that cannot be
   rechecked becomes no result, so a tally never mixes two versions. The grader refuses a
-  version other than its own.
+  version other than its own, and saved outputs that lack any case. At tally time a task whose
+  attempts carry different `checker_version`s is not tallied (`mixed_checker_versions`); the
+  versions are in `guard.json` (`checker_versions`), and in the public summary for public tasks
+  (other tasks only as a digest), so two models' directories can be compared.
+- **Held and `wall_net`.** A held attempt whose recheck ends in `wall_net` does not get ADR-0054's
+  idle regrade: that regrade runs the program under the run's grader, an older checker version.
+  Its wall-net failure stands, tallied, and counts as a skipped regrade
+  (`wall_net_regrade_skipped`, with the reason).
 
 ## Task design
 

@@ -233,9 +233,12 @@ pub struct Task {
 /// - **bounded:** the grader rejects an output longer than `max_output(input.len())` before
 ///   `check` sees it (decision 6 rule 2), so `check` runs on at most that many words, and it
 ///   must finish each case well within [`CHECK_LIMIT_SECS`];
-/// - **panic-free, with checked arithmetic:** `check` returns `Err` for every malformed output
-///   and never wraps (use `checked_*` or 64-bit arithmetic; the example checker in
-///   `interp/tests/contract.rs` is held to it by `clippy::arithmetic_side_effects`). A panic,
+/// - **panic-free, with checked arithmetic, in a checker crate:** `check` returns `Err` for every
+///   malformed output and never wraps. Checkers live in a crate of their own built with
+///   overflow checks in release too (`bench-check`; the harness's hidden checkers in a crate
+///   of the same pattern), under `clippy::arithmetic_side_effects`, so an overflow panics
+///   (decision 6 rule 4). The grader calls `overflow_probe(u32::MAX)` before every check and
+///   refuses to check (a fault, the grade held) unless it panics. A panic,
 ///   or a case over [`CHECK_LIMIT_SECS`], is a harness fault of that case only: the grade goes
 ///   on, and the grade is **held**, neither a pass nor a failure, until the attempt is graded
 ///   again from its saved outputs under a fixed checker version (`pilot::regrade_outcome`).
@@ -252,37 +255,14 @@ pub struct Contract {
     /// Whether `output` meets the contract for `input`; `Err` names the first violated
     /// property. Only called with `output.len() <= max_output(input.len())`.
     pub check: fn(input: &[u32], output: &[u32]) -> Result<(), Violation>,
+    /// `x + 1` with plain `+`, defined in the checker's crate (`bench_check::overflow_probe`
+    /// for checkers there): it shows that crate was built with overflow checks.
+    pub overflow_probe: fn(u32) -> u32,
 }
 
-/// The first property of a contract an output violates.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Violation {
-    /// The property's name, as the task text names it. A fixed string, so it cannot carry a
-    /// case's data.
-    pub property: &'static str,
-    /// What is wrong, for this case: shown to the agent for visible cases only (as a wrong
-    /// output shows the expected one); for hidden cases only to researchers.
-    pub detail: String,
-}
-
-impl Violation {
-    pub fn new(property: &'static str, detail: impl Into<String>) -> Violation {
-        Violation {
-            property,
-            detail: detail.into(),
-        }
-    }
-}
-
-impl std::fmt::Display for Violation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.detail.is_empty() {
-            write!(f, "{}", self.property)
-        } else {
-            write!(f, "{}: {}", self.property, self.detail)
-        }
-    }
-}
+/// The first property of a contract an output violates (defined with the checkers, in
+/// `bench-check`).
+pub use bench_check::Violation;
 
 /// The longest one check of a contract-graded case may take, in seconds (ADR-0056 decisions 1
 /// and 6): past it the case is a harness fault and the grade is held.

@@ -1,7 +1,12 @@
 [workspace]
-members = ["interp", "fuzz-borrow", "cg-x64", "cg-thumb", "thumb-sim", "a64-sim", "cg-a64", "cg-wasm", "tests/adversarial", "irsmith", "cg-spirv"]
+members = ["interp", "bench-check", "fuzz-borrow", "cg-x64", "cg-thumb", "thumb-sim", "a64-sim", "cg-a64", "cg-wasm", "tests/adversarial", "irsmith", "cg-spirv"]
 resolver = "2"
 
 [profile.test]
 # The GPU litmus runs thousands of interpreted invocations; keep test runs fast.
 opt-level = 1
+
+[profile.release.package.bench-check]
+# Contract checkers (ADR-0056 decision 6 rule 4): an overflow panics (a held grade), never wraps
+# into a pass. Only this crate: the interpreter's build is unchanged.
+overflow-checks = true

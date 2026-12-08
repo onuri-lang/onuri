@@ -1060,6 +1060,11 @@ def classify(out, err, code):
             g = {k: v for k, v in g.items() if k not in ("grade_timed_out", "harness_error", "held")}
             g = dict(g, ok=False, grade_mismatch=f"stdout is not one grade line agreeing with exit status {code}")
             return g, None
+        if g.get("held") is True:
+            # The grader holds a grade only with exit status 3: a single line that claims it
+            # with another status is no grade (security review of #267). No result, not held.
+            why = f"the grader's line claims a held grade with exit status {code}"
+            return {"ok": None, "harness_failure": why}, why
         return g, harness_failure(g)
     if line and code == 3 and harness_failure(g):
         # Past the deadline or a fault of the grader: the line says which.
@@ -1160,6 +1165,9 @@ def grade_round(attempt, lock=threading.Lock()):
         d = parse_detail(err) if code in (0, 1, 3) else None
         if isinstance(d, dict) and isinstance(d.get("outputs"), str):
             save_outputs(d, os.path.join(snap, "outputs.visible.txt"), attempt)
+            # Kept once, in that file: the round's stderr gets the record without them
+            # (security review of #267, V1).
+            err = without_outputs(err, d)
         # The exit status is kept, so `final` can tell a round the harness could not grade.
         for name, text in (("stdout", out), ("stderr", err), ("code", str(code)),
                            ("time", time.strftime("%Y-%m-%dT%H:%M:%S%z")),
@@ -1488,6 +1496,22 @@ def parse_grade(out):
         return json.loads(out.splitlines()[0]) if out else {}
     except (ValueError, IndexError):
         return {"raw": out}
+
+
+def without_outputs(err, record=None):
+    """The grader's stderr `err` with the `outputs` of its JSON record lines removed: each such
+    line replaced by `record` (the record as `save_outputs` left it) if given."""
+    lines = []
+    for line in err.splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            d = None
+        if isinstance(d, dict) and "outputs" in d:
+            d.pop("outputs")
+            line = json.dumps(record if record is not None else d)
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def parse_detail(err):

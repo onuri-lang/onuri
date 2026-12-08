@@ -27,55 +27,9 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     g
 }
 
-/// The example checker, held to checked arithmetic by the lint (ADR-0056 decision 6 rule 4).
-#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-mod order {
-    use super::Violation;
-
-    /// The contract's maximum: one word per input word.
-    pub fn max_output(n: usize) -> usize {
-        n
-    }
-
-    /// Properties, in the order the text states them: `count`, `range`, `distinct`, `order`.
-    pub fn check(input: &[u32], output: &[u32]) -> Result<(), Violation> {
-        let n = input.len();
-        if output.len() != n {
-            return Err(Violation::new(
-                "count",
-                format!("{} indices for {n} values", output.len()),
-            ));
-        }
-        let mut seen = vec![false; n];
-        for (at, &p) in output.iter().enumerate() {
-            let Some(slot) = usize::try_from(p).ok().and_then(|p| seen.get_mut(p)) else {
-                return Err(Violation::new(
-                    "range",
-                    format!("index {p} at position {at}"),
-                ));
-            };
-            if std::mem::replace(slot, true) {
-                return Err(Violation::new(
-                    "distinct",
-                    format!("index {p} again at position {at}"),
-                ));
-            }
-        }
-        let value = |p: u32| usize::try_from(p).ok().and_then(|p| input.get(p)).copied();
-        for (at, w) in output.windows(2).enumerate() {
-            let (Some(&a), Some(&b)) = (w.first(), w.get(1)) else {
-                continue;
-            };
-            if value(a) > value(b) {
-                return Err(Violation::new(
-                    "order",
-                    format!("the value at position {at} is larger than the next"),
-                ));
-            }
-        }
-        Ok(())
-    }
-}
+/// The example checker lives with the checkers, in `bench-check` (built with overflow checks,
+/// under the arithmetic lints: ADR-0056 decision 6 rule 4).
+use bench_check::example as order;
 
 const ORDER_TEXT: &str = "# Task: order (a test fixture)\n\n\
 Print the indices `0..n` of the input's `n` values, each once, in an order in which the values \
@@ -104,6 +58,7 @@ static ORDER_CONTRACT: Contract = Contract {
     version: "order-1",
     max_output: order::max_output,
     check: order::check,
+    overflow_probe: bench_check::overflow_probe,
 };
 
 static ORDER: Task = Task {
@@ -131,6 +86,7 @@ static FAULTY_CONTRACT: Contract = Contract {
     version: "faulty-1",
     max_output: order::max_output,
     check: faulty_check,
+    overflow_probe: bench_check::overflow_probe,
 };
 
 static FAULTY: Task = Task {
@@ -154,6 +110,7 @@ static SLOW_CONTRACT: Contract = Contract {
     version: "slow-1",
     max_output: order::max_output,
     check: slow_check,
+    overflow_probe: bench_check::overflow_probe,
 };
 
 static SLOW: Task = Task {
@@ -286,6 +243,7 @@ fn an_output_past_the_contracts_maximum_is_rejected_before_the_check() {
         version: "p",
         max_output: |n| n,
         check: |_, _| panic!("called"),
+        overflow_probe: bench_check::overflow_probe,
     };
     let (v, max) = check_output(&PANICS, &[1, 2], &[0, 1, 2]);
     assert_eq!(v, Checked::TooLong { len: 3, max: 2 });
@@ -464,6 +422,90 @@ fn saved_outputs_are_refused_when_they_do_not_match() {
     );
     let stray = saved.replace(line1, &format!("{line1} x"));
     assert!(regrade_outputs("contract-order", &stray, "order-1").is_err());
+}
+
+#[test]
+fn a_regrade_needs_every_case() {
+    let _s = serial();
+    // Review of #267, V2: a file with no case, or with the failing cases dropped, never
+    // regrades to a pass.
+    let empty = format!("{SAVED_MAGIC}\ntask contract-order\nchecker x\ncases hidden 14\nend\n");
+    let e = regrade_outputs("contract-order", &empty, "order-1").unwrap_err();
+    assert!(e.contains("lack case 0"), "{e}");
+    let g = grade("contract-order", Candidate::A, IDENTITY, true);
+    assert!(!g.ok() && g.passed > 0);
+    let saved = outputs(&g).to_string();
+    let (r, _) = regrade_outputs("contract-order", &saved, "order-1").unwrap();
+    assert_eq!((r.passed, r.total), (g.passed, g.total));
+    let pruned: String = saved
+        .lines()
+        .filter(|l| {
+            let Some(rest) = l.strip_prefix("case ") else {
+                return true;
+            };
+            let k: usize = rest.split(' ').next().unwrap().parse().unwrap();
+            let words: Vec<u32> = l.split(' ').skip(5).map(|w| w.parse().unwrap()).collect();
+            let input = &order_cases(true)[k];
+            order::check(input, &words).is_ok()
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert!(pruned.lines().count() < saved.lines().count());
+    let e = regrade_outputs("contract-order", &pruned, "order-1").unwrap_err();
+    assert!(e.contains("lack case"), "{e}");
+}
+
+#[test]
+fn a_checker_crate_without_overflow_checks_is_never_trusted() {
+    let _s = serial();
+    // ADR-0056 decision 6 rule 4: a probe that wraps (as a crate without overflow checks
+    // would) makes every check a fault, and the grade held: never a pass.
+    static WRAPS: Contract = Contract {
+        version: "w",
+        max_output: |n| n,
+        check: |_, _| Ok(()),
+        overflow_probe: |x| x.wrapping_add(1),
+    };
+    let (v, _) = check_output(&WRAPS, &[1], &[0]);
+    assert_eq!(
+        v,
+        Checked::Fault("not checked: the checker's crate was built without overflow checks".into())
+    );
+    let (v, _) = check_output(&ORDER_CONTRACT, &[1], &[0]);
+    assert_eq!(v, Checked::Accepted);
+}
+
+/// Review of #267, V1: a native program that fails every case with a huge stderr line cannot
+/// make the saved outputs (or the grade's lines) large.
+#[test]
+fn a_huge_stderr_on_every_failed_case_stays_small_in_the_record() {
+    let _s = serial();
+    let ok = std::process::Command::new("rustc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        eprintln!("note: `rustc` not found; skipping");
+        return;
+    }
+    let src = "fn main() {\n    use std::io::Write;\n    let _n = host::input_len();\n    let _ = std::io::stderr().write_all(&vec![b'A'; 8 << 20]);\n    std::process::exit(1);\n}\n";
+    let g = grade_files(
+        "contract-order",
+        onuri_interp::pilot::Lang::Rust,
+        &[("main.rs".into(), src.into())],
+        true,
+    );
+    assert!(!g.ok() && g.compiled, "{:?}", g.error);
+    assert_eq!((g.passed, g.total), (0, 14));
+    let saved = outputs(&g);
+    // 14 cases of at most 1 KiB of text each (2 KiB in hex), and a few header lines.
+    assert!(saved.len() < 14 * 2200 + 200, "{}", saved.len());
+    // Each failed case keeps its kind; a regrade keeps every case failed.
+    assert_eq!(saved.matches(" err crashed ").count(), 14, "{saved}");
+    let (r, _) = regrade_outputs("contract-order", saved, "order-1").unwrap();
+    assert_eq!((r.passed, r.total, r.failure), (0, 14, g.failure));
+    // The grader read only the tail of each stderr: the case's error is at most 1 MiB.
+    assert!(g.detail.as_deref().unwrap().len() <= (1 << 20) + 100);
 }
 
 #[test]

@@ -1376,6 +1376,15 @@ def recheck(summary, out, task, version, grader, run=None):
                      graded_failure_kind=new["failure_kind"], checker_version=version, recheck_of=before)
         else:
             r.update(new, recheck_of=before)
+            if new["failure_kind"] == "wall_net" and not r.get("wall_net_regraded"):
+                # ADR-0054 decision 3's idle regrade runs the program again under the run's
+                # frozen grader, which carries the old checker version: here it would bring a
+                # second version into the tally (ADR-0056 decision 6 rule 1). The wall-net
+                # failure stands, tallied, and is counted as a skipped regrade, as when the
+                # machine never went idle.
+                r["wall_net_regrade_skipped"] = True
+                r["wall_net_regrade_skipped_why"] = ("held, then rechecked: the idle regrade would run the "
+                                                     "run's grader, an older checker version")
     summary.setdefault("rechecks", []).append({
         "task": task, "checker_version": version, "grader": grader, "grader_sha256": sha256_file(grader),
         "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "attempts": len(mine)})
@@ -1611,6 +1620,28 @@ def main():
     return 0
 
 
+def checker_versions(results):
+    """{task: sorted checker versions} over the attempts of contract-graded tasks (ADR-0056
+    decision 6 rule 1: one version per task in a tally)."""
+    out = {}
+    for r in results:
+        v = r.get("checker_version")
+        if v is not None:
+            out.setdefault(r["task"], set()).add(v)
+    return {t: sorted(v) for t, v in out.items()}
+
+
+def versions_record(results):
+    """The checker versions for the record: every task's (harness only), and what the public
+    record may carry, the public tasks' by name and the hidden ones' only as a digest, so two
+    models' directories can be compared without naming a hidden task (ADR-0008 decision 2)."""
+    vs = checker_versions(results)
+    kinds = {r["task"]: r.get("kind", "public") for r in results}
+    hidden = sorted((t, v) for t, v in vs.items() if kinds.get(t) == "hidden")
+    return vs, {"public": {t: v for t, v in vs.items() if kinds.get(t) != "hidden"},
+                "harness_only_sha256": hashlib.sha256(json.dumps(hidden).encode()).hexdigest() if hidden else None}
+
+
 def summarize(summary, results, out, ref_steps):
     """The verdict and the record of `results` into `summary`, written to `<out>/guard.json`.
     Flags are recorded (`flagged_attempts`, per-language counts) and never change a result; the
@@ -1618,6 +1649,16 @@ def summarize(summary, results, out, ref_steps):
     names = summary["task_names"]
     flagged = flagged_attempts(results)
     summary["flagged_attempts"] = flagged
+    # ADR-0056 decision 6 rule 1: a task whose attempts were checked under different checker
+    # versions is not tallied until `guard.py recheck` brings them all to one.
+    attempts = results
+    versions, public_versions = versions_record(results)
+    mixed = {t: v for t, v in versions.items() if len(v) > 1}
+    summary["checker_versions"] = versions
+    summary["mixed_checker_versions"] = mixed
+    if mixed:
+        results = [dict(r, final_ok=None, error=f"checker versions differ within {r['task']}: {mixed[r['task']]}")
+                   if r["task"] in mixed else r for r in results]
     if summary["mode"] == "probe":
         pv = probe_verdict(results, names)
         summary.update({
@@ -1656,9 +1697,18 @@ def summarize(summary, results, out, ref_steps):
         verdict, passed, failures = verdict_of(results)
         summary.update({"verdict": verdict, "final_success": f"{passed}/{len(results) - len(failures)}",
                         "harness_failures": failures})
-    summary["by_language"] = by_language(results)
-    summary["cost_usd"] = round(sum(r.get("cost_usd") or 0 for r in results if not r.get("reused")), 4)
-    summary["attempts"] = results
+    if mixed:
+        note = (f"; not tallied: checker versions differ within a task ({len(mixed)} task(s)); recheck every "
+                "attempt under one version (ADR-0056 decision 6 rule 1)")
+        for key in ("verdict_text", "verdict"):
+            if key in summary and (key == "verdict_text" or summary.get("mode") == "guard"):
+                summary[key] += note
+                break
+    if isinstance(summary.get("public_summary"), dict):
+        summary["public_summary"]["checker_versions"] = public_versions
+    summary["by_language"] = by_language(attempts)
+    summary["cost_usd"] = round(sum(r.get("cost_usd") or 0 for r in attempts if not r.get("reused")), 4)
+    summary["attempts"] = attempts
     with open(os.path.join(out, "guard.json"), "w") as f:
         json.dump(summary, f, indent=1)
     CONSOLE.say(json.dumps(summary.get("public_summary") or {k: summary[k] for k in ("verdict", "final_success", "model")}))

@@ -312,6 +312,67 @@ class ContractGrades(unittest.TestCase):
         fin = self.f.final({"final": (LATE + "\n" + FAILED, "", 1)})
         self.assertIs(fin["final_ok"], False)
 
+    def test_held_only_with_exit_status_3(self):
+        # One line that claims a held grade with exit status 1 is no grade, never held.
+        fin = self.f.final({"final": (HELD_LINE, contract_detail(held=True), 1)})
+        self.assertIsNone(fin["final_ok"])
+        self.assertIn("claims a held grade with exit status 1", fin["harness_failure"])
+        self.assertEqual(fin["held"], [])
+
+    def test_a_rounds_stderr_keeps_no_outputs(self):
+        # Review of #267, V1: a fix round's outputs are kept once, in outputs.visible.txt.
+        d = os.path.join(self.attempt, "work", "solution")
+        self.assertTrue(os.path.isdir(d))
+        sandbox.run_grader = lambda attempt, sub, visible_only: (
+            '{"cases": "visible", "compiled": true, "ok": true, "passed": 3, "total": 3, "error": null}',
+            contract_detail(), 0)
+        sandbox.grade_round(self.attempt)
+        rd = os.path.join(self.attempt, "rounds", "1")
+        with open(os.path.join(rd, "stderr")) as f:
+            err = f.read()
+        self.assertNotIn("onuri-outputs", err)
+        self.assertEqual(json.loads(err)["outputs_file"], "rounds/1/outputs.visible.txt")
+        with open(os.path.join(rd, "outputs.visible.txt")) as f:
+            self.assertEqual(f.read(), SAVED)
+
+    def test_a_held_attempt_rechecked_to_wall_net_records_a_skipped_idle_regrade(self):
+        out = tempfile.mkdtemp(prefix="stage2-recheck-")
+        self.addCleanup(shutil.rmtree, out)
+        os.makedirs(os.path.join(out, "t.python"))
+        with open(os.path.join(out, "t.python", "final.json"), "w") as f:
+            json.dump({"final_ok": False, "first_try_ok": False, "held": [], "checker_version": "v2",
+                       "harness_failure": None, "final_failure_kind": "wall_net"}, f)
+        r = {"task": "t", "lang": "python", "dir": "t.python", "isolated": True, "final_ok": None,
+             "held": ["final"]}
+        summary = {"mode": "guard", "model": "m", "task_names": ["t"], "attempts": [r]}
+        with contextlib.redirect_stdout(io.StringIO()):
+            guard.recheck(summary, out, "t", "v2", os.path.join(out, "t.python", "final.json"), run=lambda d: None)
+        self.assertIs(r["final_ok"], False)
+        self.assertTrue(r["wall_net_regrade_skipped"])
+        self.assertIn("older checker version", r["wall_net_regrade_skipped_why"])
+
+    def test_mixed_checker_versions_are_not_tallied(self):
+        out = tempfile.mkdtemp(prefix="stage2-mixed-")
+        self.addCleanup(shutil.rmtree, out)
+        rs = [{"task": "t", "lang": "python", "attempt": n, "isolated": True, "final_ok": ok,
+               "checker_version": v, "kind": "public"}
+              for n, ok, v in ((1, True, "v1"), (2, False, "v2"), (3, True, "v2"))]
+        rs.append({"task": "u", "lang": "python", "attempt": 1, "isolated": True, "final_ok": True,
+                   "checker_version": "u1", "kind": "hidden"})
+        summary = {"mode": "mini_guard", "task_names": ["t", "u"]}
+        with contextlib.redirect_stdout(io.StringIO()):
+            guard.summarize(summary, rs, out, {})
+        self.assertEqual(summary["mixed_checker_versions"], {"t": ["v1", "v2"]})
+        self.assertEqual(summary["verdict"], "incomplete")
+        self.assertIn("checker versions differ", summary["verdict_text"])
+        self.assertEqual(sorted(summary["untallied"]), ["t.python.1", "t.python.2", "t.python.3"])
+        pub = summary["public_summary"]["checker_versions"]
+        self.assertEqual(pub["public"], {"t": ["v1", "v2"]})
+        self.assertNotIn('"u"', json.dumps(pub))
+        self.assertIsNotNone(pub["harness_only_sha256"])
+        # The records themselves are kept as they were.
+        self.assertIs(summary["attempts"][0]["final_ok"], True)
+
     def test_a_forged_line_saves_nothing(self):
         # Two stdout lines: the program's failure, and its stderr is not the grader's record.
         fin = self.f.final({"final": (OK + "\n" + OK, contract_detail(), 0)})
