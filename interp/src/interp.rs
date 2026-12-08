@@ -1369,22 +1369,37 @@ pub const STD_HEAP_OP_COST: u64 = 20;
 /// | `len`, `capacity`, `is_empty`, `byte_len`, `as_slice`, `as_mut_slice`, `as_str` | 1 | a field load |
 /// | `get`, `set`, `get_mut` | 2 | a bounds check and a load or store |
 /// | `new` | 2 | three field stores |
-/// | `push`, `try_push`, `pop` | 3 | a capacity check, a store, the length update |
-/// | `insert`, `remove`, `swap`, `swap_remove` | 4 | bounds, the move of the element (the shift is charged by size) |
+/// | `push`, `try_push`, `pop` | 3 | a capacity check, a store, the length update (a `Vec`'s `push` and `try_push` also call `grow`, 4 more, and store two words: 7.25 in all; `pop` and a `FixedVec`'s `push` do not) |
+/// | `insert`, `remove`, `swap`, `swap_remove` | 4 | bounds, the move of the element (the shift is charged by size; a `Vec`'s `insert` also calls `grow`, 4 more) |
 /// | `truncate`, `clear` | 2 | the length update (destructors are calls of their own) |
 /// | `grow`, `reserve`, `try_reserve`, `reserve_total`, `with_capacity`, `try_with_capacity` | 4 | a capacity check (the allocation and the copy are charged apart) |
 /// | `push_str` | 4 | a capacity check (the bytes are charged by size) |
 /// | drop glue | 4 | the loop set-up (the free and the elements' destructors are charged apart) |
-/// | `Map` `hash` | 90 | SipHash-1-3 of one 64-bit word: 1 compression and 3 finalization rounds of 14 ALU operations, plus set-up and the final XORs |
+/// | `Map` `hash` | 90 | SipHash-1-3 of one 64-bit word: 5 rounds of 14 ALU operations (the message block, the length block and 3 finalization rounds: 70), plus about 20 for the key set-up, the XORs that mix in the block and the length, and the final XORs |
 /// | `Map` `find` | 8 | the mask, one probe: load the slot, compare, load the entry's key, compare |
 /// | `Map` `place`, `get`, `contains_key`, `insert`, `try_insert`, `remove`, `rebuild` | 6 | the result's tag and moves (the hash, the probe and the rebuild of the index are calls of their own, charged per entry) |
 /// | any other method | 4 | |
 ///
-/// So `Map::get` of a `u32` key costs 6 + 8 + 90 = 104 steps (the interpreter: about 300
-/// instructions), and inserting into a `Vec<u32>` of `n` elements 4 + n/8. `Map::remove` probes
-/// inline, then hashes each key its backward shift looks at and the entry that moves into the
-/// hole (#212): about 190 steps with a `u32` key (measured, with the caller's instructions),
-/// independent of the map's size.
+/// The table is the fixed part. What a call is charged in all is its entry, plus the stores
+/// inside it (1/[`WORDS_PER_STEP`] each), plus the nested std calls (each pays its own entry):
+/// - `Vec::push`: 3 + `grow` 4 + 2/8 (the element, the length) = **7.25**. A `v.push(x)`
+///   statement measured 10.25 steps with the caller's instructions.
+/// - `Vec::insert(i, x)` into `len` elements: 4 + `grow` 4 + (`len` - `i`)/4 = **8 + shifted/4**.
+///   Each element shifted is two stored words, the element and the loop counter that the
+///   generated `range` keeps in a stack slot (a std frame charges a `store` 1/8 step whatever
+///   it holds). So 200 inserts at index 0 into 100,000 elements cost 25,045 each. A
+///   `FixedVec`'s `insert` has no `grow`: 4 + shifted/4.
+/// - `Vec::remove(i)` (no `grow`): 4 + shifted/4 (the same two stores per element as `insert`),
+///   plus the 1/8-step stores of the element moved out. `swap_remove` and `swap` are 4 plus a
+///   few such stores.
+/// - `Map::insert` of a new key calls `hash` twice, once in `find` and once in `place`:
+///   6 + (8 + 90) + (6 + 90) + `reserve_total` 4 = about 204 without growth, and about 375
+///   amortised, because each growth rehashes every entry (`rebuild`, `place` per entry).
+///   Compiled code would hash once. Replacing an existing key's value skips `place`: about 105.
+/// - `Map::get` of a `u32` key costs 6 + 8 + 90 = 104 steps (the interpreter: about 300
+///   instructions). `Map::remove` probes inline, then hashes each key its backward shift
+///   looks at and the entry that moves into the hole (#212): about 190 to 220 steps with a
+///   `u32` key (measured, with the caller's instructions), independent of the map's size.
 pub fn std_call_cost(name: &str) -> Option<u64> {
     let (ty, m) = match name.strip_prefix("@drop.") {
         Some(t) => (t, "drop"),

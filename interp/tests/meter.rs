@@ -620,7 +620,8 @@ fn a_function_of_ir_text_named_like_a_std_method_is_metered() {
         );
         assert_eq!(steps, 1001, "{name}");
     }
-    // A module from source keeps the fixed costs: `push` is 3 steps, not its instructions.
+    // A module from source keeps the fixed costs: a `push` is 7.25 steps (3, `grow` 4, two stores
+    // of 1/8), not its instructions.
     let m = compile_with(
         "#[entry]\nfn main() {\n    var v: Vec<u32> = Vec::new();\n    v.push(1);\n}\n",
         Candidate::A,
