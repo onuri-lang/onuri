@@ -16,12 +16,20 @@ its attempts fails final success. Then:
 and kept as ADR-0053 "To revert" says): the 8 build tasks in Python; 8/8 ceiling, 0/8 floor,
 otherwise proceed.
 
+**The shape-A mini guard** (`--mini-guard`, ADR-0055 decision 2 item 3). The smaller model makes
+3 attempts per task, with fix rounds, in Python, on the 2 shape-A candidates (one public, one
+hidden): each task must be in its registry's `CANDIDATES` and `SHAPE_A` at the graders'
+revisions. Attempts go to DIR/<task>.python.<n>/ (n = 1..3). **too_easy** at 5 or 6 passes of
+6 (shape B follows, ADR-0053 decision 3); otherwise the shape **stands** (the remaining shape-A
+tasks are written). Untallied attempts make it `incomplete` and flagged passes can make it
+`flag_sensitive`, as in the probe. No `--reuse`: every attempt is new.
+
 Usage:
 
   guard.py --out DIR --model MODEL --onuri ONURI_CHECKOUT --pilot PILOT_BIN
            [--bench-hidden BENCH_HIDDEN_BIN --harness HARNESS_CHECKOUT] [--oir OIR_BIN]
            --built-from-onuri REV [--built-from-harness REV]
-           [--lang onuri,rust,python,ts] [--probe]
+           [--lang onuri,rust,python,ts] [--probe | --mini-guard]
            [--reuse EARLIER_DIR [--reuse-onuri-rev REV] [--reuse-harness-rev REV]]
            [--token-file FILE | --fake-agent DIR] TASK...
 
@@ -123,6 +131,11 @@ BUILD_TASKS = 8
 PROBE_TASKS = 12
 PROBE_BUILD = 8
 PROBE_SEPARATE = 6
+# ADR-0055 decision 2 item 3: 2 candidates x 3 attempts in Python; too easy at 5 or 6 of 6.
+MINI_TASKS = 2
+MINI_ATTEMPTS = 3
+MINI_LANGS = ["python"]
+MINI_TOO_EASY = 5
 # Language names of this script: (the graders' name, the directory of references and starting
 # programs: `stage2::LANG_DIRS`).
 LANGS = {"onuri": ("A", "a"), "rust": ("rust", "rust"), "python": ("python", "python"), "ts": ("ts", "ts")}
@@ -322,20 +335,110 @@ def by_task(results, tasks):
 def public_summary(pv, results, tasks):
     """What the public record may carry (ADR-0053 decision 1, ADR-0008 decision 2): the
     verdict, the count of tasks that can separate, per-language totals; no task name."""
-    langs = by_language(results)
     return {
         "verdict": pv["verdict"],
         "verdict_if_complete": pv["verdict_if_complete"],
         "tasks_that_can_separate": f"{len(pv['can_separate'])}/{len(tasks)}",
         "new_attempts_passed": f"{pv['new_passed']}/{pv['new_total']}",
         "untallied_attempts": len(pv["untallied"]),
-        "by_language": {k: {x: v[x] for x in ("attempts", "new", "reused", "passed", "failed",
-                                              "harness_failures", "runner_errors", "failure_kinds",
-                                              "harness_rounds", "agent_crashed", "runner_errors_seen",
-                                              "reruns", "tallied_after_second_runner_error",
-                                              "wall_net_regrades", "wall_net_regrades_skipped", "flagged",
-                                              "flagged_passes")}
-                        for k, v in langs.items()},
+        "by_language": public_by_language(results),
+    }
+
+
+def public_by_language(results):
+    """`by_language`'s totals that the public record may carry."""
+    return {k: {x: v[x] for x in ("attempts", "new", "reused", "passed", "failed",
+                                  "harness_failures", "runner_errors", "failure_kinds",
+                                  "harness_rounds", "agent_crashed", "runner_errors_seen",
+                                  "reruns", "tallied_after_second_runner_error",
+                                  "wall_net_regrades", "wall_net_regrades_skipped", "flagged",
+                                  "flagged_passes")}
+            for k, v in by_language(results).items()}
+
+
+# ---------------------------------------------------------------- the shape-A mini guard
+
+
+def attempt_label(r):
+    """`task.language`, with the attempt's number in the mini guard (`task.python.2`)."""
+    n = r.get("attempt")
+    return f"{r['task']}.{r.get('lang', 'python')}" + (f".{n}" if n else "")
+
+
+def mini_verdict_word(passed):
+    """ADR-0055 decision 2 item 3 on complete counts: `too_easy` at 5 or more passes of 6, else
+    `stands`."""
+    return "too_easy" if passed >= MINI_TOO_EASY else "stands"
+
+
+MINI_TEXT = {
+    "too_easy": "too_easy: 5 or 6 of the 6 attempts pass; shape A is too easy, shape B starts "
+                "(ADR-0055 decision 2 item 3, ADR-0053 decision 3)",
+    "stands": "stands: fewer than 5 of the 6 attempts pass; shape A stands and the remaining "
+              "shape-A tasks are written (ADR-0055 decisions 2 and 3)",
+}
+
+
+def mini_verdict(results):
+    """The mini guard's verdict (ADR-0055 decision 2 item 3) on its attempt records. Returns a
+    dict: `verdict` (`invalid`, `incomplete`, `too_easy`, `stands` or `flag_sensitive`), `text`,
+    `passed`, `tallied`, `untallied` (attempt labels), `verdict_if_complete` (for an incomplete
+    run, the verdict however the untallied attempts end, both as the rule says and with flagged
+    passes failed; else null), `verdict_ordinary`, `verdict_if_flagged_fail`."""
+    tallied = [r for r in results if not untallied(r)]
+    passed = sum(r["final_ok"] is True for r in tallied)
+    bad = [attempt_label(r) for r in results if untallied(r)]
+    out = {"passed": passed, "tallied": len(tallied), "untallied": bad, "verdict_if_complete": None,
+           "verdict_ordinary": None, "verdict_if_flagged_fail": None}
+    if any(r.get("isolated") is False for r in results):
+        out.update(verdict="invalid", text="invalid: an attempt was not isolated")
+        return out
+
+    def words(rs):
+        n = sum(r["final_ok"] is True for r in rs if not untallied(r))
+        return mini_verdict_word(n), mini_verdict_word(sum(r["final_ok"] is True for r in as_flagged_fail(rs)
+                                                           if not untallied(r)))
+    if bad:
+        # Passes only add passes: the two extremes bound every outcome.
+        ends = {words([dict({k: v for k, v in r.items() if k != "error"}, final_ok=ok) if untallied(r) else r
+                       for r in results]) for ok in (True, False)}
+        ordinary = {o for o, _ in ends}
+        flagged = {f for _, f in ends}
+        o = next(iter(ordinary)) if len(ordinary) == 1 else None
+        f = next(iter(flagged)) if len(flagged) == 1 else None
+        settled = o if o is not None and o == f else None
+        out.update(verdict="incomplete", verdict_if_complete=settled, verdict_ordinary=o, verdict_if_flagged_fail=f,
+                   text=(f"incomplete: no result for {', '.join(bad)} (harness failures, not tallied; run them "
+                         "again after a fix)" + (f"; the others already decide: {settled}" if settled else "")))
+        return out
+    word, flagged = words(results)
+    out.update(verdict=word, text=MINI_TEXT[word], verdict_ordinary=word, verdict_if_flagged_fail=flagged)
+    if flagged != word:
+        out.update(verdict="flag_sensitive",
+                   text=(f"flag_sensitive: {word} as the rule says, {flagged} with every flagged pass counted "
+                         "as a failure; the decision agent decides (ADR-0054 Amendment 4 item 5)"))
+    return out
+
+
+def mini_by_task(results, tasks):
+    """Per task: each attempt's `final_ok` in order (null: no result). Harness only: hidden
+    task names."""
+    return {t: [None if untallied(r) else r["final_ok"]
+                for r in sorted((r for r in results if r["task"] == t), key=lambda r: r.get("attempt") or 0)]
+            for t in tasks}
+
+
+def mini_public_summary(mv, results):
+    """What the public record may carry of the mini guard: the verdict, the passes of 6, the
+    per-language totals; no task name and no per-task result (ADR-0008 decision 2)."""
+    return {
+        "verdict": mv["verdict"],
+        "verdict_ordinary": mv["verdict_ordinary"],
+        "verdict_if_flagged_fail": mv["verdict_if_flagged_fail"],
+        "verdict_if_complete": mv["verdict_if_complete"],
+        "passed": f"{mv['passed']}/{mv['tallied']}",
+        "untallied_attempts": len(mv["untallied"]),
+        "by_language": public_by_language(results),
     }
 
 
@@ -554,8 +657,9 @@ def parse_tasks(specs):
     return tasks
 
 
-def parse_langs(spec, probe):
-    langs = [x.strip() for x in (spec or ("onuri,rust,python,ts" if probe else "python")).split(",") if x.strip()]
+def parse_langs(spec, probe, mini=False):
+    default = "onuri,rust,python,ts" if probe else ",".join(MINI_LANGS) if mini else "python"
+    langs = [x.strip() for x in (spec or default).split(",") if x.strip()]
     for lang in langs:
         if lang not in LANGS:
             sys.exit(f"language `{lang}`: one of {', '.join(LANGS)}")
@@ -703,14 +807,17 @@ def run_with_rerun(run_once):
     return second
 
 
-def run_attempt(a, kind, name, lang, grader, prompt, maintenance, roots, grading, suffix=""):
-    """One new attempt: lay out, run the agent (or the fake), grade. The attempt record."""
+def run_attempt(a, kind, name, lang, grader, prompt, maintenance, roots, grading, suffix="", n=None):
+    """One new attempt: lay out, run the agent (or the fake), grade. The attempt record. `n`:
+    the attempt's number when a task has several in one language (the mini guard)."""
     glang = LANGS[lang][0]
-    adir = f"{name}.{lang}{suffix}"
+    adir = f"{name}.{lang}" + (f".{n}" if n else "") + suffix
     attempt = os.path.join(os.path.abspath(a.out), adir)
     base = {"task": name, "kind": kind, "lang": lang, "dir": adir, "maintenance": maintenance,
             "reused": False, "grading": grading,
             "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()}
+    if n:
+        base["attempt"] = n
     if os.path.exists(attempt):
         sys.exit(f"{attempt} exists; use a fresh --out")
     prompt_file = os.path.join(os.path.abspath(a.out), f".{adir}.prompt.md")
@@ -1056,16 +1163,20 @@ def material_mismatches(prompts):
 # ---------------------------------------------------------------- the active tasks
 
 
-def registry(root, rev, path, every=False):
-    """The active stage-2 tasks of a registry (`NAMES` without `CANDIDATES`) at `rev`; with
-    `every`, all its names."""
+def registry_list(root, rev, path, name):
+    """The names of the list `pub const <name>` of a registry at `rev`, or None if it has none."""
     # Comments out: a name commented out of a list is not in it.
     src = re.sub(r"/\*.*?\*/", "", git(root, "show", f"{rev}:{path}"), flags=re.S)
     src = re.sub(r"//[^\n]*", "", src)
+    m = re.search(rf"pub const {name}\b[^=]*=\s*&?\[(.*?)\];", src, re.S)
+    return re.findall(r'"([^"]+)"', m.group(1)) if m else None
 
+
+def registry(root, rev, path, every=False):
+    """The active stage-2 tasks of a registry (`NAMES` without `CANDIDATES`) at `rev`; with
+    `every`, all its names."""
     def const(name):
-        m = re.search(rf"pub const {name}\b[^=]*=\s*&?\[(.*?)\];", src, re.S)
-        return re.findall(r'"([^"]+)"', m.group(1)) if m else None
+        return registry_list(root, rev, path, name)
     names = const("NAMES")
     if names is None:
         raise RuntimeError(f"no NAMES in {path} at {rev}")
@@ -1092,6 +1203,27 @@ def inactive(tasks, roots, revs, exact):
         problems += [f"{kind}:{n} is not an active task" for n in sorted(given - active)]
         if exact:
             problems += [f"{kind}:{n} is active and missing" for n in sorted(active - given)]
+    return problems
+
+
+def not_shape_a_candidates(tasks, roots, revs):
+    """Problems with `tasks` [(kind, name)] for the mini guard (ADR-0055 decision 2 item 3): a
+    task that is not both a candidate (`CANDIDATES`) and a shape-A task (`SHAPE_A`) of its
+    registry at the revision its grader was built from. So no active task, and no candidate of an
+    earlier shape, stands in for a shape-A candidate."""
+    problems = []
+    for kind in ("public", "hidden"):
+        repo, path = REGISTRY[kind]
+        given = sorted({n for k, n in tasks if k == kind})
+        if not given:
+            continue
+        if not roots.get(repo) or repo not in revs:
+            problems.append(f"the {kind} registry needs the {repo} checkout (--{repo})")
+            continue
+        cands = set(registry_list(roots[repo], revs[repo], path, "CANDIDATES") or [])
+        shape_a = set(registry_list(roots[repo], revs[repo], path, "SHAPE_A") or [])
+        problems += [f"{kind}:{n} is not a shape-A candidate (CANDIDATES and SHAPE_A of {path})"
+                     for n in given if n not in cands or n not in shape_a]
     return problems
 
 
@@ -1182,6 +1314,8 @@ def main():
     ap.add_argument("--oir")
     ap.add_argument("--lang", help="languages, comma-separated: onuri, rust, python, ts")
     ap.add_argument("--probe", action="store_true", help="the 4b feasibility probe (ADR-0053)")
+    ap.add_argument("--mini-guard", action="store_true",
+                    help="the shape-A mini guard (ADR-0055 decision 2 item 3): 3 attempts per candidate, Python")
     ap.add_argument("--reuse", help="an earlier guard directory whose attempts to reuse")
     ap.add_argument("--reuse-onuri-rev", help="onuri revision the reused attempts were graded with")
     ap.add_argument("--reuse-harness-rev", help="harness revision the reused hidden attempts were graded with")
@@ -1198,7 +1332,11 @@ def main():
 
     tasks = parse_tasks(a.tasks)
     CONSOLE.hidden = [n for k, n in tasks if k == "hidden"]
-    langs = parse_langs(a.lang, a.probe)
+    if a.mini_guard and a.probe:
+        sys.exit("--mini-guard and --probe are two runs: give one")
+    if a.mini_guard and a.reuse:
+        sys.exit("the mini guard makes new attempts only: drop --reuse")
+    langs = parse_langs(a.lang, a.probe, a.mini_guard)
     if any(k == "hidden" for k, _ in tasks) and not (a.bench_hidden and a.harness):
         sys.exit("hidden tasks need --bench-hidden and --harness")
     if len({n for _, n in tasks}) != len(tasks):
@@ -1250,6 +1388,11 @@ def main():
         if problems:
             sys.exit("the probe runs the active tasks (stage2::active() in onuri and in the harness):\n"
                      + "\n".join(problems))
+    if a.mini_guard:
+        # Even with --allow-partial: the mini guard runs shape-A candidates and nothing else.
+        problems = not_shape_a_candidates(tasks, roots, revs)
+        if problems:
+            sys.exit("the mini guard runs the shape-A candidates (ADR-0055 decision 2 item 3):\n" + "\n".join(problems))
 
     # 3. Prompts and kinds (no tokens). `bench-hidden` reads its language material from the
     # same onuri checkout as `pilot` (ONURI_ROOT).
@@ -1274,7 +1417,13 @@ def main():
         sys.exit(f"the prompts do not carry the same language material in {', '.join(differ)} (a grader "
                  "reading another onuri checkout: rebuild `bench-hidden` with ONURI_ROOT support)")
     builds = sum(not maint[n] for _, n in tasks)
-    if a.probe:
+    if a.mini_guard:
+        shape = (len(tasks) == MINI_TASKS and builds == MINI_TASKS and langs == MINI_LANGS
+                 and sorted(k for k, _ in tasks) == ["hidden", "public"])
+        if not shape and not a.allow_partial:
+            sys.exit(f"the mini guard runs {MINI_TASKS} shape-A build candidates (one public, one hidden) in "
+                     f"{', '.join(MINI_LANGS)}; got {len(tasks)} ({builds} build) in {', '.join(langs)}")
+    elif a.probe:
         if (len(tasks) != PROBE_TASKS or builds != PROBE_BUILD or sorted(langs) != sorted(LANGS)) and not a.allow_partial:
             sys.exit(f"the probe runs the {PROBE_TASKS} active tasks ({PROBE_BUILD} build, "
                      f"{PROBE_TASKS - PROBE_BUILD} maintenance) in all four languages; got {len(tasks)} "
@@ -1304,6 +1453,7 @@ def main():
 
     # 6. The attempts.
     results = list(reused)
+    numbers = range(1, MINI_ATTEMPTS + 1) if a.mini_guard else [None]
     for kind, name in tasks:
         for lang in langs:
             if (name, lang) in done:
@@ -1312,21 +1462,22 @@ def main():
                        "task_digest": task_digest(roots, revs, kind, name, lang),
                        "grader_sha256": sha256_file(graders[kind])}
             need = sbx.SCOPE_MEMORY + (0 if a.fake_agent else sbx.AGENT_MEMORY)
-
-            def once(suffix, kind=kind, name=name, lang=lang, grading=grading, need=need):
-                waited = wait_for_memory(need, a.mem_wait)
-                r = run_attempt(a, kind, name, lang, graders[kind], prompts[(name, lang)], maint[name], roots,
-                                grading, suffix)
-                r["memory_wait_s"] = waited
-                return r
-            r = run_with_rerun(once)
-            results.append(r)
-            CONSOLE.say(json.dumps({k: r.get(k) for k in ("task", "lang", "final_ok", "failure_kind",
-                                                          "harness_failure", "error", "cost_usd")}))
+            for n in numbers:
+                def once(suffix, kind=kind, name=name, lang=lang, grading=grading, need=need, n=n):
+                    waited = wait_for_memory(need, a.mem_wait)
+                    r = run_attempt(a, kind, name, lang, graders[kind], prompts[(name, lang)], maint[name], roots,
+                                    grading, suffix, n)
+                    r["memory_wait_s"] = waited
+                    return r
+                r = run_with_rerun(once)
+                results.append(r)
+                CONSOLE.say(json.dumps({k: r.get(k) for k in ("task", "lang", "attempt", "final_ok", "failure_kind",
+                                                              "harness_failure", "error", "cost_usd")}))
 
     names = [n for _, n in tasks]
     summary = {
-        "mode": "probe" if a.probe else "guard",
+        "mode": "probe" if a.probe else "mini_guard" if a.mini_guard else "guard",
+        "attempts_per_task": MINI_ATTEMPTS if a.mini_guard else 1,
         "model": a.model,
         "max_turns": a.max_turns,
         "rounds": sbx.ROUNDS,
@@ -1375,6 +1526,19 @@ def summarize(summary, results, out, ref_steps):
                                          verdict_if_flagged_fail=pv["verdict_if_flagged_fail"],
                                          criterion_4c=summary["criterion_4c"],
                                          flagged_public_attempts=[f for f in flagged if f["kind"] == "public"])
+    elif summary["mode"] == "mini_guard":
+        mv = mini_verdict(results)
+        summary.update({
+            "verdict": mv["verdict"],
+            "verdict_text": mv["text"],
+            "verdict_ordinary": mv["verdict_ordinary"],
+            "verdict_if_flagged_fail": mv["verdict_if_flagged_fail"],
+            "verdict_if_complete": mv["verdict_if_complete"],
+            "passed": f"{mv['passed']}/{mv['tallied']}",
+            "untallied": mv["untallied"],
+            "by_task": mini_by_task(results, names),
+        })
+        summary["public_summary"] = mini_public_summary(mv, results)
     else:
         verdict, passed, failures = verdict_of(results)
         summary.update({"verdict": verdict, "final_success": f"{passed}/{len(results) - len(failures)}",

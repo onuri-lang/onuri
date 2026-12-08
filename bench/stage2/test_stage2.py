@@ -1377,6 +1377,130 @@ class Registry(unittest.TestCase):
             shutil.rmtree(tmp)
 
 
+def mini(results):
+    """The mini guard's 6 attempts (2 tasks x 3, Python): `results` gives each one's final_ok
+    in order (p1..p3, h1..h3); None makes it a harness failure, "err" a runner error, "flag" a
+    flagged pass."""
+    rs = []
+    for i, ok in enumerate(results):
+        r = rec("pub" if i < 3 else "hid", "python", ok, attempt=i % 3 + 1, kind="public" if i < 3 else "hidden",
+                failure_kind=None if ok else "wrong_output")
+        if ok == "err":
+            r.update(final_ok=None, error="boom")
+        elif ok == "flag":
+            r.update(final_ok=True, flags=["heapq"])
+        elif ok is None:
+            r.update(harness_failure="final: killed")
+        rs.append(r)
+    return rs
+
+
+class MiniGuard(unittest.TestCase):
+    """ADR-0055 decision 2 item 3: 2 shape-A candidates x 3 attempts in Python; too easy at 5
+    or 6 passes of 6, otherwise the shape stands."""
+
+    T, F = True, False
+
+    def v(self, rs):
+        return guard.mini_verdict(rs)
+
+    def test_five_or_six_are_too_easy_four_stand(self):
+        T, F = self.T, self.F
+        self.assertEqual(self.v(mini([T] * 6))["verdict"], "too_easy")
+        mv = self.v(mini([T, T, F, T, T, T]))
+        self.assertEqual((mv["verdict"], mv["passed"], mv["tallied"]), ("too_easy", 5, 6))
+        self.assertEqual(self.v(mini([T, F, F, T, T, T]))["verdict"], "stands")
+        self.assertEqual(self.v(mini([F] * 6))["verdict"], "stands")
+
+    def test_untallied_attempts_make_it_incomplete(self):
+        T, F = self.T, self.F
+        # 4 passes, 1 failure, 1 without result: 4 or 5 passes, nothing settled.
+        mv = self.v(mini([T, T, F, T, T, None]))
+        self.assertEqual((mv["verdict"], mv["verdict_if_complete"]), ("incomplete", None))
+        self.assertEqual(mv["untallied"], ["hid.python.3"])
+        # 5 passes already: too easy however it ends. 2 failures already: stands.
+        self.assertEqual(self.v(mini([T, T, T, T, T, "err"]))["verdict_if_complete"], "too_easy")
+        self.assertEqual(self.v(mini([F, F, T, T, T, None]))["verdict_if_complete"], "stands")
+
+    def test_flagged_passes_can_make_it_flag_sensitive(self):
+        T, F = self.T, self.F
+        mv = self.v(mini([T, T, F, T, T, "flag"]))
+        self.assertEqual(mv["verdict"], "flag_sensitive")
+        self.assertEqual((mv["verdict_ordinary"], mv["verdict_if_flagged_fail"]), ("too_easy", "stands"))
+        # One flagged pass of 6 passes changes nothing.
+        self.assertEqual(self.v(mini([T, T, T, T, T, "flag"]))["verdict"], "too_easy")
+        # Incomplete and flag-sensitive both ways: not settled.
+        mv = self.v(mini([T, T, T, T, "flag", None]))
+        self.assertEqual((mv["verdict"], mv["verdict_if_complete"]), ("incomplete", None))
+
+    def test_an_attempt_not_isolated_makes_it_invalid(self):
+        rs = mini([True] * 6)
+        rs[4]["isolated"] = False
+        self.assertEqual(self.v(rs)["verdict"], "invalid")
+
+    def test_records_and_the_public_summary(self):
+        T, F = self.T, self.F
+        rs = mini([T, F, T, T, None, T])
+        out = tempfile.mkdtemp(prefix="stage2-mini-")
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                s = guard.summarize({"mode": "mini_guard", "task_names": ["pub", "hid"]}, rs, out, {})
+            self.assertEqual(s["by_task"], {"pub": [T, F, T], "hid": [T, None, T]})
+            self.assertEqual(s["passed"], "4/5")
+            pub = s["public_summary"]
+            self.assertEqual((pub["verdict"], pub["passed"], pub["untallied_attempts"]), ("incomplete", "4/5", 1))
+            self.assertEqual(pub["by_language"]["python"]["attempts"], 6)
+            # No task name in what the public record may carry.
+            self.assertNotIn("hid", json.dumps(pub))
+            with open(os.path.join(out, "guard.json")) as f:
+                self.assertEqual(json.load(f)["verdict"], "incomplete")
+        finally:
+            shutil.rmtree(out)
+
+    def test_python_by_default(self):
+        self.assertEqual(guard.parse_langs(None, False, mini=True), ["python"])
+        self.assertEqual(guard.parse_langs(None, False), ["python"])
+        self.assertEqual(guard.parse_langs(None, True), ["onuri", "rust", "python", "ts"])
+
+    def test_only_shape_a_candidates(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-reg-")
+        try:
+            os.makedirs(os.path.join(tmp, "interp/src/stage2"))
+            with open(os.path.join(tmp, "interp/src/stage2/mod.rs"), "w") as f:
+                f.write('pub const NAMES: [&str; 3] = ["a", "old", "new"];\n'
+                        'pub const CANDIDATES: [&str; 2] = ["old", "new"];\n'
+                        'pub const SHAPE_A: [&str; 1] = [\n    "new", // "old",\n];\n')
+            subprocess.run(["git", "init", "-q", tmp], check=True)
+            git(tmp, "add", ".")
+            rev = git(tmp, "commit", "-qm", "r")
+            roots, revs = {"onuri": tmp}, {"onuri": rev}
+            self.assertEqual(guard.not_shape_a_candidates([("public", "new")], roots, revs), [])
+            # An active task, and a candidate of an earlier shape, are refused.
+            for n in ("a", "old"):
+                self.assertIn(f"public:{n} is not a shape-A candidate",
+                              guard.not_shape_a_candidates([("public", n)], roots, revs)[0])
+            self.assertTrue(any("hidden registry" in p for p in
+                                guard.not_shape_a_candidates([("hidden", "x")], roots, revs)))
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_refusals_before_anything_runs(self):
+        out = tempfile.mkdtemp(prefix="stage2-mini-")
+        saved = (sys.argv, guard.CONSOLE.hidden, guard.CONSOLE.path, guard.CONSOLE.pending)
+        try:
+            base = ["guard.py", "--out", os.path.join(out, "o"), "--model", "haiku", "--onuri", out,
+                    "--pilot", "/bin/true", "--mini-guard", "--fake-agent", out, "public:x"]
+            for extra, why in ((["--probe"], "two runs"), (["--reuse", out], "drop --reuse")):
+                sys.argv = base + extra
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(guard.entry(), 1)
+                self.assertIn(why, err.getvalue())
+        finally:
+            sys.argv, guard.CONSOLE.hidden, guard.CONSOLE.path, guard.CONSOLE.pending = saved
+            shutil.rmtree(out)
+
+
 class ConsoleOutput(unittest.TestCase):
     """Review N6: hidden task names go to the log under --out, not to the console."""
 
