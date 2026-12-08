@@ -84,8 +84,7 @@
 //! mixed-size scalars (a struct or enum value) with a count that is not a
 //! constant, a function whose frame is larger than the stack, and `inttoptr`
 //! to a pointer that is not volatile (an integer address is a device
-//! address, reached by `volatile.*` only; the interpreter stops a plain
-//! access there with E7, #207).
+//! address; the interpreter stops a plain access there with E7, #207).
 
 use std::collections::HashMap;
 
@@ -1722,12 +1721,14 @@ impl<'m> E<'m> {
                 store(self, R0)?;
             }
             Op::IntToPtr(a, t) => {
-                // Every integer address is a device address here (spec/ir-v0.md section
-                // 3): only `volatile.*` may reach it, and the verifier keeps a volatile
-                // pointer's steps volatile. A non-volatile pointer would let a plain
-                // load, store or atomic (also after `field.addr`/`elem.addr`, a call or a
-                // store to memory) touch RAM or a device, where the interpreter stops
-                // with E7; such flows are not tracked, so the conversion itself is refused.
+                // Every integer address is a device address in an executable (spec/ir-v0.md
+                // section 3), and a plain access to one is the interpreter's E7 error. A
+                // non-volatile pointer from `inttoptr` has no use but such an access (also
+                // after `field.addr`/`elem.addr`, a call or a store to memory), and those
+                // flows are not tracked, so the conversion itself is refused (#207). This
+                // closes the direct route only: an out-of-bounds `elem.addr` or `copy.bytes`
+                // that the verifier accepts can still read a stored volatile pointer back as
+                // a plain one (#259).
                 if !matches!(t, Ty::Ptr { volatile: true, .. }) {
                     return Err(fx.err(format!(
                         "inttoptr to {}: this target supports only a volatile pointer (a device register, `Volatile<T>::at`); a plain access through an integer address is E7, use volatile.load/store",

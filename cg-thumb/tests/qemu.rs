@@ -701,7 +701,7 @@ fn function_pointers_are_unsupported_target() {
     }
 }
 
-/// #207 item 2: an integer address is a device address, which only `volatile.*` reaches.
+/// #207 item 2: an integer address is a device address, and a plain access to one is E7.
 /// The verifier accepts `inttoptr` to a plain pointer (a C library needs it, spec section 3)
 /// and the interpreter stops at the first plain access with E7, but this backend used to
 /// lower the access as an ordinary LDR/STR/LDREX into RAM or a device (`ret 00000055` for
