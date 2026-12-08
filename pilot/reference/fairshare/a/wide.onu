@@ -1,0 +1,18 @@
+// pkg::wide: values of more than 32 bits (ticks, sizes, units), written as two words.
+
+// What the report gives for a flow that never finishes, in each word.
+pub const NEVER: u32 = 0xFFFFFFFF;
+
+pub fn hi(v: u64) -> u32 {
+    return (v >> 32) as u32;
+}
+
+pub fn lo(v: u64) -> u32 {
+    return (v & 0xFFFFFFFFu64) as u32;
+}
+
+// Appends `v` to `words` as two words (hi, lo).
+pub fn push(words: &mut Vec<u32>, v: u64) {
+    words.push(hi(v));
+    words.push(lo(v));
+}

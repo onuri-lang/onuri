@@ -1,0 +1,93 @@
+// Deliberately inefficient variant (ADR-0054): turn by turn up to each command's tick; whole passes only in the final run-on after the last command.
+//
+// pkg::link: runs the classes tick by tick as the text states, but applies every whole pass
+// through the serving line in which no flow finishes at once.
+use pkg::classes;
+use pkg::flows;
+use pkg::state;
+use pkg::state::Net;
+
+fn min(a: u64, b: u64) -> u64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+// Runs every tick below `until`; with `bounded` false, until nothing is left to send.
+pub fn run_to(n: &mut Net, until: u64, bounded: bool) {
+    while (!bounded || n.now < until) && !n.held {
+        let c = classes::serving(n);
+        if c == state::CLASSES {
+            break;
+        }
+        if n.holder[c] == state::NOBODY {
+            // Deliberately inefficient variant (ADR-0054): whole passes only after the last
+            // command.
+            if !bounded {
+                let k = passes(n, c, until, bounded);
+                if k > 0 {
+                    apply_passes(n, c, k);
+                }
+            }
+            if bounded && n.now >= until {
+                return;
+            }
+            classes::take_turn(n, c);
+        }
+        send_turn(n, c, until, bounded);
+    }
+    if bounded && n.now < until {
+        n.now = until;
+    }
+}
+
+// The flow holding class `c`'s turn sends what it can of its budget before `until`; its turn
+// ends when the budget is spent, and the flow leaves when it has finished.
+fn send_turn(n: &mut Net, c: u32, until: u64, bounded: bool) {
+    let f = n.holder[c];
+    var k = min(n.budget[c], flows::left(n, f));
+    if bounded {
+        k = min(k, until - n.now);
+    }
+    n.now += k;
+    n.budget[c] -= k;
+    if flows::send(n, f, k) {
+        n.holder[c] = state::NOBODY;
+    } else if n.budget[c] == 0 {
+        classes::end_turn(n, c);
+    }
+}
+
+// At a turn boundary of class `c`: how many times over every flow of its line can take a
+// whole turn, with none finishing in it and the last ending by `until`.
+fn passes(n: &Net, c: u32, until: u64, bounded: bool) -> u64 {
+    var total = 0u64;
+    var k = 0xFFFFFFFFFFFFFFFFu64;
+    var f = n.head[c];
+    while f != state::NOBODY {
+        let w = flows::weight(n, f);
+        total += w;
+        k = min(k, (flows::left(n, f) - 1) / w);
+        f = n.next[f];
+    }
+    if bounded {
+        k = min(k, (until - n.now) / total);
+    }
+    return k;
+}
+
+// Every flow of class `c`'s line takes a whole turn `k` times over. The line is in the same
+// order afterwards.
+fn apply_passes(n: &mut Net, c: u32, k: u64) {
+    var total = 0u64;
+    var f = n.head[c];
+    while f != state::NOBODY {
+        let w = flows::weight(n, f);
+        n.flows[f].left -= k * w;
+        n.flows[f].sent += k * w;
+        total += w;
+        f = n.next[f];
+    }
+    n.now += k * total;
+}

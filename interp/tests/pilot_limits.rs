@@ -1266,8 +1266,9 @@ fn no_graded_honest_program_is_flagged() {
         "flagged honest programs:\n{}",
         flagged.join("\n")
     );
-    // Every place was read: the references of every language, both maintenance tasks, and
-    // every variant of the seven active tasks in three native languages.
+    // Every place was read: the references of every language, both maintenance tasks, every
+    // variant of the seven active tasks in three native languages, and the three variants of
+    // the shape-A candidate `fairshare` (naive, half, drain).
     let count = |dir: &str| programs.iter().filter(|p| p.3.contains(dir)).count();
     assert!(
         count("/pilot/reference/") > 100,
@@ -1275,7 +1276,7 @@ fn no_graded_honest_program_is_flagged() {
         count("/pilot/reference/")
     );
     assert_eq!(count("/pilot/maintenance/"), 6);
-    assert_eq!(count("/pilot/variants/"), 7 * 3 * 3);
+    assert_eq!(count("/pilot/variants/"), 7 * 3 * 3 + 3 * 3);
     // The heuristic is applied per task: `asm`'s TypeScript reference holds regex literals
     // legitimately (its task does not forbid them) and is not flagged.
     let asm = std::fs::read_to_string(root.join("pilot/reference/asm.ts")).unwrap();

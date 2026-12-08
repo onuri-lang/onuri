@@ -1,0 +1,58 @@
+// pkg::flows: the flows, in opening order, and the table from id to flow.
+use pkg::state;
+use pkg::state::Net;
+use pkg::state::Flow;
+use pkg::state::Fate;
+
+pub const MAX_FLOWS: u32 = 32;
+
+pub fn count(n: &Net) -> u32 {
+    return n.flows.len();
+}
+
+pub fn full(n: &Net) -> bool {
+    return n.flows.len() >= MAX_FLOWS;
+}
+
+pub fn find(n: &Net, id: u32) -> Option<u32> {
+    return n.by_id.get(&id);
+}
+
+// Adds a waiting flow; its index.
+pub fn add(n: &mut Net, id: u32, cls: u32, weight: u32, size: u64) -> u32 {
+    let f = n.flows.len();
+    n.flows.push(Flow {
+        id: id,
+        cls: cls,
+        weight: weight,
+        left: size,
+        sent: 0,
+        fate: Fate::Waiting,
+    });
+    n.by_id.insert(id, f);
+    return f;
+}
+
+// Whether flow `f` has neither finished nor been cancelled.
+pub fn active(n: &Net, f: u32) -> bool {
+    return state::fate_code(n.flows[f].fate) == 0;
+}
+
+pub fn weight(n: &Net, f: u32) -> u64 {
+    return n.flows[f].weight as u64;
+}
+
+pub fn left(n: &Net, f: u32) -> u64 {
+    return n.flows[f].left;
+}
+
+// Flow `f` sends `k` units; true if it has finished (at the link's tick `now`).
+pub fn send(n: &mut Net, f: u32, k: u64) -> bool {
+    n.flows[f].left -= k;
+    n.flows[f].sent += k;
+    if n.flows[f].left == 0 {
+        n.flows[f].fate = Fate::Finished(n.now);
+        return true;
+    }
+    return false;
+}

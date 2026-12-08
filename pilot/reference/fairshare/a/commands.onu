@@ -1,0 +1,99 @@
+// pkg::commands: each command checks its errors in the text's order, then does its work and
+// appends its results to `out`.
+use pkg::errors;
+use pkg::errors::Failure;
+use pkg::reader::Command;
+use pkg::reader::Stamped;
+use pkg::flows;
+use pkg::classes;
+use pkg::link;
+use pkg::state;
+use pkg::state::Fate;
+use pkg::state::Net;
+use pkg::wide;
+
+// The flow with id `id`, or error 8.
+fn find(n: &Net, id: u32) -> Result<u32, Failure> {
+    return match flows::find(n, id) {
+        Some(f) => Ok(f),
+        None => Err(Failure::Unknown),
+    };
+}
+
+// A flow that has neither finished nor been cancelled, or error 8 or 9.
+fn find_active(n: &Net, id: u32) -> Result<u32, Failure> {
+    let f = find(n, id)?;
+    if !flows::active(n, f) {
+        return Err(Failure::NotActive);
+    }
+    return Ok(f);
+}
+
+fn open(n: &mut Net, id: u32, cls0: u32, w0: u32, hi: u32, lo: u32) -> Result<(), Failure> {
+    if id == 0 || flows::find(n, id).is_some() {
+        return Err(Failure::BadId);
+    }
+    let cls = errors::class_number(cls0)?;
+    let w = errors::weight(w0)?;
+    let size = errors::size(hi, lo)?;
+    if flows::full(n) {
+        return Err(Failure::TooMany);
+    }
+    let f = flows::add(n, id, cls, w, size);
+    classes::join(n, cls, f);
+    return Ok(());
+}
+
+fn cancel(n: &mut Net, id: u32, out: &mut Vec<u32>) -> Result<(), Failure> {
+    let f = find_active(n, id)?;
+    let cls = n.flows[f].cls;
+    classes::remove(n, cls, f);
+    n.flows[f].fate = Fate::Cancelled;
+    wide::push(out, n.flows[f].sent);
+    return Ok(());
+}
+
+fn set_weight(n: &mut Net, id: u32, w0: u32) -> Result<(), Failure> {
+    let f = find_active(n, id)?;
+    let w = errors::weight(w0)?;
+    n.flows[f].weight = w;
+    return Ok(());
+}
+
+fn hold(n: &mut Net, on: bool) -> Result<(), Failure> {
+    if n.held == on {
+        return Err(Failure::HoldState);
+    }
+    n.held = on;
+    return Ok(());
+}
+
+fn query(n: &Net, id: u32, out: &mut Vec<u32>) -> Result<(), Failure> {
+    let f = find(n, id)?;
+    out.push(state::fate_code(n.flows[f].fate));
+    wide::push(out, n.flows[f].sent);
+    wide::push(out, state::finish_tick(n.flows[f].fate));
+    return Ok(());
+}
+
+// Runs command `s`, appending its results to `out`, or gives why it failed.
+pub fn run(n: &mut Net, s: &Stamped, out: &mut Vec<u32>) -> Result<(), Failure> {
+    if s.tick < n.last {
+        return Err(Failure::EarlyTick);
+    }
+    n.last = s.tick;
+    link::run_to(n, s.tick as u64, true);
+    return match s.cmd {
+        Command::Open(id, cls, w, hi, lo) => open(n, id, cls, w, hi, lo),
+        Command::Cancel(id) => cancel(n, id, out),
+        Command::Weight(id, w) => set_weight(n, id, w),
+        Command::Hold => hold(n, true),
+        Command::Release => hold(n, false),
+        Command::Query(id) => query(n, id, out),
+    };
+}
+
+// After the last command: the link runs on until nothing is left to send.
+pub fn run_out(n: &mut Net) {
+    link::run_to(n, 0, false);
+}

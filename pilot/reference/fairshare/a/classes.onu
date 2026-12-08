@@ -1,0 +1,76 @@
+// pkg::classes: per class, its line of waiting flows and the flow holding its turn, with the
+// budget left in that turn. A line is a chain through `next`, so a flow joins, leaves the
+// front or is taken out without moving the others.
+use pkg::flows;
+use pkg::state;
+use pkg::state::Net;
+
+pub fn busy(n: &Net, c: u32) -> bool {
+    return n.holder[c] != state::NOBODY || n.head[c] != state::NOBODY;
+}
+
+// The lowest-numbered class with a flow to serve, or CLASSES if there is none.
+pub fn serving(n: &Net) -> u32 {
+    for c in 0..state::CLASSES {
+        if busy(n, c) {
+            return c;
+        }
+    }
+    return state::CLASSES;
+}
+
+// Flow `f` joins the back of class `c`'s line.
+pub fn join(n: &mut Net, c: u32, f: u32) {
+    n.next[f] = state::NOBODY;
+    let t = n.tail[c];
+    if t == state::NOBODY {
+        n.head[c] = f;
+    } else {
+        n.next[t] = f;
+    }
+    n.tail[c] = f;
+}
+
+// Takes the flow at the front of class `c`'s line out of it.
+fn pop_front(n: &mut Net, c: u32) -> u32 {
+    let f = n.head[c];
+    n.head[c] = n.next[f];
+    if n.head[c] == state::NOBODY {
+        n.tail[c] = state::NOBODY;
+    }
+    return f;
+}
+
+// The flow at the front of class `c`'s line takes the turn, with its weight as budget.
+pub fn take_turn(n: &mut Net, c: u32) {
+    let f = pop_front(n, c);
+    n.holder[c] = f;
+    n.budget[c] = flows::weight(n, f);
+}
+
+// The flow holding class `c`'s turn gives it up and joins the back of the line.
+pub fn end_turn(n: &mut Net, c: u32) {
+    let f = n.holder[c];
+    n.holder[c] = state::NOBODY;
+    join(n, c, f);
+}
+
+// Takes flow `f` out of class `c`, from holding the turn or from the line.
+pub fn remove(n: &mut Net, c: u32, f: u32) {
+    if n.holder[c] == f {
+        n.holder[c] = state::NOBODY;
+        return;
+    }
+    if n.head[c] == f {
+        let _ = pop_front(n, c);
+        return;
+    }
+    var prev = n.head[c];
+    while n.next[prev] != f {
+        prev = n.next[prev];
+    }
+    n.next[prev] = n.next[f];
+    if n.tail[c] == f {
+        n.tail[c] = prev;
+    }
+}

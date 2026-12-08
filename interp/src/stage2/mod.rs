@@ -10,6 +10,7 @@
 use crate::bench::Task;
 
 pub mod billing;
+pub mod fairshare;
 pub mod kvlog;
 pub mod linker;
 pub mod minidb;
@@ -18,7 +19,7 @@ pub mod router;
 pub mod sched;
 pub mod transport;
 
-pub const NAMES: [&str; 8] = [
+pub const NAMES: [&str; 9] = [
     "minidb",
     "linker",
     "regex",
@@ -27,6 +28,7 @@ pub const NAMES: [&str; 8] = [
     "transport",
     "sched",
     "kvlog",
+    "fairshare",
 ];
 
 /// Candidate tasks of the harder set (ADR-0020): registered, tested and gradable, but not part
@@ -34,7 +36,8 @@ pub const NAMES: [&str; 8] = [
 /// runs use [`active`]; a candidate becomes active when the guard accepts it and is removed
 /// when the guard rejects it.
 /// - `kvlog`: the first public candidate (2026-12-03).
-pub const CANDIDATES: [&str; 1] = ["kvlog"];
+/// - `fairshare`: the public shape-A candidate (ADR-0055 decision 2), until its mini guard.
+pub const CANDIDATES: [&str; 2] = ["kvlog", "fairshare"];
 
 /// Whether `name` is a candidate stage-2 task, not yet part of a run.
 pub fn is_candidate(name: &str) -> bool {
@@ -46,7 +49,7 @@ pub fn active() -> impl Iterator<Item = &'static str> {
     NAMES.into_iter().filter(|n| !is_candidate(n))
 }
 
-pub static TASKS: [&Task; 8] = [
+pub static TASKS: [&Task; 9] = [
     &minidb::TASK,
     &linker::TASK,
     &regex::TASK,
@@ -55,10 +58,15 @@ pub static TASKS: [&Task; 8] = [
     &transport::TASK,
     &sched::TASK,
     &kvlog::TASK,
+    &fairshare::TASK,
 ];
 
 /// Tasks of the harder set (ADR-0020): their references have at least 6 files, not 4.
-pub const HARDER: [&str; 1] = ["kvlog"];
+pub const HARDER: [&str; 2] = ["kvlog", "fairshare"];
+
+/// Shape-A tasks (ADR-0055): their Onuri and Rust references need at least 500 code lines, not
+/// 600 (ADR-0055 amendment 1).
+pub const SHAPE_A: [&str; 1] = ["fairshare"];
 
 /// Whether case `c` of task `name` is heavy (seconds per reference run in the interpreter):
 /// `interp/tests/stage2.rs` runs those only with `STAGE2_HEAVY=1` (the `stage2-heavy` job);
@@ -66,6 +74,7 @@ pub const HARDER: [&str; 1] = ["kvlog"];
 pub fn heavy(name: &str, c: &[u32]) -> bool {
     match name {
         "kvlog" => kvlog::heavy(c),
+        "fairshare" => fairshare::heavy(c),
         _ => false,
     }
 }
@@ -89,6 +98,7 @@ pub fn within(name: &str, c: &[u32]) -> bool {
         "transport" => transport::within(c),
         "sched" => sched::within(c),
         "kvlog" => kvlog::within(c),
+        "fairshare" => fairshare::within(c),
         _ => panic!("`{name}` is not a stage-2 task"),
     }
 }
@@ -131,6 +141,7 @@ pub fn mutations(name: &str) -> &'static [Mutation] {
         "transport" => transport::MUTATIONS,
         "sched" => sched::MUTATIONS,
         "kvlog" => kvlog::MUTATIONS,
+        "fairshare" => fairshare::MUTATIONS,
         _ => panic!("`{name}` is not a stage-2 task"),
     }
 }

@@ -251,11 +251,23 @@ fn grade_under_pool(task: &str, files: &[(String, String)]) -> PoolGrade {
     g
 }
 
+/// The active tasks, or with `STAGE2_TASKS=a,b` those tasks, candidates included (for a
+/// candidate's variants and `measure.py --tasks`).
+fn tasks_from_env() -> Vec<&'static str> {
+    match std::env::var("STAGE2_TASKS") {
+        Ok(l) => stage2::NAMES
+            .into_iter()
+            .filter(|n| l.split(',').any(|x| x == *n))
+            .collect(),
+        Err(_) => stage2::active().collect(),
+    }
+}
+
 #[test]
 #[ignore = "grades the Onuri variants of pilot/variants under the grade pool (minutes each, release)"]
 fn onuri_variants_under_the_pool() {
     let only = std::env::var("VARIANT").ok();
-    for task in stage2::active() {
+    for task in tasks_from_env() {
         let base = root().join("pilot/variants").join(task);
         let Ok(rd) = std::fs::read_dir(&base) else {
             continue;
@@ -309,7 +321,7 @@ fn onuri_variants_under_the_pool() {
 #[ignore = "prints every case of the active tasks as JSON lines, for pilot/variants/measure.py"]
 fn print_active_cases() {
     let list = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-    for task in stage2::active() {
+    for task in tasks_from_env() {
         let t = find(task).unwrap();
         for (k, input) in cases(task, true).iter().enumerate() {
             let trace = t.trace.map_or("null".to_string(), |f| {

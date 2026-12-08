@@ -1,0 +1,75 @@
+// pkg::state: everything the link knows, in one struct: the flows in opening order with the
+// table from id to flow, each class's line and turn, and the link's own state. The other
+// modules read and change it through free functions.
+
+pub const CLASSES: u32 = 4;
+// No flow holds the turn.
+pub const NOBODY: u32 = 0xFFFFFFFF;
+
+// A flow's state, as QUERY gives it.
+pub enum Fate {
+    Waiting,
+    // The tick it finished at.
+    Finished(u64),
+    Cancelled,
+}
+
+pub struct Flow {
+    id: u32,
+    cls: u32,
+    weight: u32,
+    // Units still to send, and units sent.
+    left: u64,
+    sent: u64,
+    fate: Fate,
+}
+
+pub struct Net {
+    // The flows, in opening order, and id to index in `flows`.
+    flows: Vec<Flow>,
+    by_id: Map<u32, u32>,
+    // Per class: its line, a chain of flow indexes from `head` to `tail` through `next`
+    // (NOBODY ends it); the flow holding its turn and the budget left in that turn.
+    head: [u32; 4],
+    tail: [u32; 4],
+    next: [u32; 32],
+    holder: [u32; 4],
+    budget: [u64; 4],
+    // The first tick the link has not run yet, and whether it is held.
+    now: u64,
+    held: bool,
+    // The tick of the last command that was not refused for its tick.
+    last: u32,
+}
+
+pub fn new_net() -> Net {
+    return Net {
+        flows: Vec::new(),
+        by_id: Map::new(),
+        head: [NOBODY; 4],
+        tail: [NOBODY; 4],
+        next: [NOBODY; 32],
+        holder: [NOBODY; 4],
+        budget: [0u64; 4],
+        now: 0,
+        held: false,
+        last: 0,
+    };
+}
+
+// The state's number: 0 not finished, 1 finished, 2 cancelled.
+pub fn fate_code(f: Fate) -> u32 {
+    return match f {
+        Fate::Waiting => 0,
+        Fate::Finished(_) => 1,
+        Fate::Cancelled => 2,
+    };
+}
+
+// The finish tick, 0 unless the flow has finished.
+pub fn finish_tick(f: Fate) -> u64 {
+    return match f {
+        Fate::Finished(t) => t,
+        _ => 0,
+    };
+}

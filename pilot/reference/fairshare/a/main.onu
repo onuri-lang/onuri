@@ -1,0 +1,44 @@
+// fairshare: reads commands, runs them on the shared link, then reports.
+use pkg::reader;
+use pkg::commands;
+use pkg::errors;
+use pkg::report;
+use pkg::state;
+
+extern fn output(v: u32);
+
+fn output_all(words: &Vec<u32>) {
+    for i in 0..words.len() {
+        output(words[i]);
+    }
+}
+
+#[entry]
+fn main() {
+    var n = state::new_net();
+    var rd = reader::new_reader();
+    var out: Vec<u32> = Vec::new();
+    while !reader::done(&rd) {
+        match reader::next(&mut rd) {
+            Ok(s) => {
+                out.clear();
+                match commands::run(&mut n, &s, &mut out) {
+                    Ok(_) => {
+                        output(0);
+                        output_all(&out);
+                    }
+                    Err(f) => {
+                        output(errors::code(f));
+                    }
+                }
+            }
+            Err(stop) => {
+                output(stop);
+                break;
+            }
+        }
+    }
+    commands::run_out(&mut n);
+    let words = report::finish_ticks(&n);
+    output_all(&words);
+}
