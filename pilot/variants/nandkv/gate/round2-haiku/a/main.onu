@@ -1,0 +1,100 @@
+// nandkv: a key-value store with snapshots on a simulated flash chip (main.py, ported to Onuri).
+use pkg::chip;
+use pkg::chip::{Chip, Rec, VALUE, DELETE, NO_SLOT};
+use pkg::store;
+use pkg::store::Store;
+use pkg::planner;
+use pkg::planner::Planner;
+use pkg::commands;
+use pkg::commands::Cmd;
+use pkg::output;
+
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+
+// Free slots kept in reserve when spare actions allow it.
+const TARGET_FREE: u32 = 2;
+
+// Run one command; return its result word, or None for SNAP and FREE.
+fn execute(cmd: Cmd, c: &mut Chip, st: &mut Store, pl: &Planner) -> Option<u32> {
+    let num = cmd.num;
+    let op = cmd.op;
+    if op == 1 {
+        let key = cmd.a0;
+        let page = planner::reserve_slot(c, st);
+        let addr = chip::place(c, page, Rec { kind: VALUE, key: key, num: num });
+        store::put(st, key, num);
+        return Some(addr);
+    }
+    if op == 2 {
+        let key = cmd.a0;
+        if !store::has_key(st, key) {
+            return Some(NO_SLOT);
+        }
+        let page = planner::reserve_slot(c, st);
+        let addr = chip::place(c, page, Rec { kind: DELETE, key: key, num: num });
+        store::delete(st, key);
+        return Some(addr);
+    }
+    if op == 3 {
+        let key = cmd.a0;
+        match st.current.get(&key) {
+            Some(v) => {
+                return chip::find(c, Rec { kind: VALUE, key: key, num: v });
+            }
+            None => {
+                return Some(NO_SLOT);
+            }
+        }
+    }
+    if op == 4 {
+        store::take_snapshot(st);
+        return None;
+    }
+    if op == 5 {
+        store::free(st, cmd.a0);
+        return None;
+    }
+    // op == 6: READ s key
+    let sid = cmd.a0;
+    let key = cmd.a1;
+    if !store::has_snapshot(st, sid) {
+        // KeyError
+        chip::fail();
+    }
+    match store::snap_get(st, sid, key) {
+        Some(v) => {
+            return chip::find(c, Rec { kind: VALUE, key: key, num: v });
+        }
+        None => {
+            return Some(NO_SLOT);
+        }
+    }
+}
+
+#[entry]
+fn main() {
+    var words: Vec<u32> = Vec::new();
+    let n = input_len();
+    for i in 0..n {
+        words.push(input(i));
+    }
+    let pages = words[0];
+    let slots = words[1];
+    let wear_gap = words[2];
+    let max_actions = words[3];
+    var c = chip::new_chip(pages, slots, wear_gap, max_actions);
+    var st = store::new_store();
+    let pl = planner::new_planner(TARGET_FREE);
+    var out: Vec<u32> = Vec::new();
+    var cmds: Vec<Cmd> = Vec::new();
+    commands::parse_commands(&words, 4, &mut cmds);
+    for i in 0..cmds.len() {
+        let cmd = cmds[i];
+        chip::begin_command(&mut c);
+        planner::make_room(&pl, &mut c, &st);
+        let result = execute(cmd, &mut c, &mut st, &pl);
+        output::add(&mut out, &c.actions, result);
+    }
+    output::emit(&out);
+}

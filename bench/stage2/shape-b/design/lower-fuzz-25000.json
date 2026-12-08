@@ -1,0 +1,98 @@
+{
+ "by_kind": {
+  "at-bound": {
+   "accepted": 0,
+   "pairs": 23628,
+   "rejected": 23628
+  },
+  "drop-move": {
+   "accepted": 0,
+   "pairs": 18424,
+   "rejected": 18424
+  },
+  "drop-move-keep-count": {
+   "accepted": 0,
+   "pairs": 18424,
+   "rejected": 18424
+  },
+  "edit": {
+   "accepted": 4483,
+   "pairs": 141768,
+   "rejected": 137285
+  },
+  "empty": {
+   "accepted": 0,
+   "pairs": 23628,
+   "rejected": 23628
+  },
+  "extend": {
+   "accepted": 0,
+   "pairs": 23628,
+   "rejected": 23628
+  },
+  "insert-move": {
+   "accepted": 4011,
+   "pairs": 18424,
+   "rejected": 14413
+  },
+  "insert-move-keep-count": {
+   "accepted": 0,
+   "pairs": 18424,
+   "rejected": 18424
+  },
+  "mistake": {
+   "accepted": 83561,
+   "pairs": 118140,
+   "rejected": 34579
+  },
+  "over-bound": {
+   "accepted": 0,
+   "pairs": 23628,
+   "rejected": 23628
+  },
+  "random": {
+   "accepted": 0,
+   "pairs": 23628,
+   "rejected": 23628
+  },
+  "random-plausible": {
+   "accepted": 0,
+   "pairs": 23628,
+   "rejected": 23628
+  },
+  "random-small": {
+   "accepted": 77,
+   "pairs": 23628,
+   "rejected": 23551
+  },
+  "reference": {
+   "accepted": 23628,
+   "pairs": 23628,
+   "rejected": 0
+  },
+  "small-off-by-one": {
+   "accepted": 0,
+   "pairs": 47256,
+   "rejected": 47256
+  },
+  "swap-parts": {
+   "accepted": 571,
+   "pairs": 21560,
+   "rejected": 20989
+  },
+  "swap-words": {
+   "accepted": 5210,
+   "pairs": 70884,
+   "rejected": 65674
+  },
+  "truncate": {
+   "accepted": 0,
+   "pairs": 23628,
+   "rejected": 23628
+  }
+ },
+ "divergences": 0,
+ "examples": [],
+ "inputs": 23628,
+ "pairs": 685956
+}

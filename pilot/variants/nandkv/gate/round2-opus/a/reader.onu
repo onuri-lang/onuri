@@ -1,0 +1,50 @@
+// pkg::reader: the input words, split into the header and the commands (reader.py).
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+
+pub struct Cmd {
+    op: u32,
+    a: [u32; 2],
+}
+
+pub struct Header {
+    p: u32,
+    s: u32,
+    w: u32,
+    m: u32,
+}
+
+pub fn read_words(words: &mut Vec<u32>) {
+    let n = input_len();
+    for i in 0..n {
+        words.push(input(i));
+    }
+}
+
+fn arity(op: u32) -> u32 {
+    if op == 1 || op == 6 {
+        return 2;
+    }
+    if op == 4 {
+        return 0;
+    }
+    return 1;
+}
+
+// Fills `cmds` and returns P, S, W, M.
+pub fn parse(words: &Vec<u32>, cmds: &mut Vec<Cmd>) -> Header {
+    let h = Header { p: words[0], s: words[1], w: words[2], m: words[3] };
+    var i = 4u32;
+    let n = words.len();
+    while i < n {
+        let op = words[i];
+        let k = arity(op);
+        var c = Cmd { op: op, a: [0u32; 2] };
+        for j in 0..k {
+            c.a[j] = words[i + 1 + j];
+        }
+        cmds.push(c);
+        i += 1 + k;
+    }
+    return h;
+}

@@ -14,6 +14,7 @@ pub mod fairshare;
 pub mod kvlog;
 pub mod linker;
 pub mod minidb;
+pub mod nandkv;
 pub mod regex;
 pub mod router;
 pub mod sched;
@@ -67,6 +68,14 @@ pub const HARDER: [&str; 2] = ["kvlog", "fairshare"];
 /// Shape-A tasks (ADR-0055): their Onuri and Rust references need at least 500 code lines, not
 /// 600 (ADR-0055 amendment 1).
 pub const SHAPE_A: [&str; 1] = ["fairshare"];
+
+/// Shape-B tasks (ADR-0056): contract-graded candidates, each with a checker
+/// (`<task>::check::check`) instead of an expected output. Registered here, outside [`NAMES`]
+/// and [`TASKS`], until the contract-grader mode (#267) gives `bench::Task` its `contract`;
+/// `interp/tests/stage2_nandkv.rs` tests them meanwhile. Their Onuri and Rust references need at
+/// least 500 code lines and 6 files (ADR-0056 decision 6, "Size").
+/// - `nandkv`: the public shape-B candidate (ADR-0056 amendment 2), until its mini guard.
+pub const SHAPE_B: [&str; 1] = [nandkv::NAME];
 
 /// Whether case `c` of task `name` is heavy (seconds per reference run in the interpreter):
 /// `interp/tests/stage2.rs` runs those only with `STAGE2_HEAVY=1` (the `stage2-heavy` job);

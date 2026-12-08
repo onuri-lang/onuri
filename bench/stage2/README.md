@@ -172,8 +172,9 @@ Every grader run (fix rounds, `final`, `regrade`, the preflight, reuse checks) g
 | `/home`: tmpfs of 16 MiB, `noexec` | the same | `ENOSPC` past 16 MiB; nothing runs from it (`/tmp` stays exec: the grader builds and runs Rust case binaries there) | `HostNets` (`home`, `judge3.md`'s reproducer); preflight |
 | `/dev` read-only (`--remount-ro /dev`); `/dev/null`, `/dev/zero`, `/dev/urandom` still work as nodes | `base_args(grading=…)` | no new file in `/dev`, no write to `/dev/shm` | `HostNets` (`dev`, `dev_shm`); preflight |
 | `/` (and `/opt`) read-only | `grading_view`: `--remount-ro /` as the view's last mount (security review of #230, O1) | `EROFS` outside `/tmp` and `/home` | preflight `host_nets` (writes to `/` and `/opt` refused) |
-| **A native case cannot read or run the grader**, nor see `/sub` | `CASE_SHIM`, bound as `/opt/bin/unshare`, first on the grading view's `PATH`: the grader starts every native case as `unshare --user --pid --fork --mount-proc --kill-child …` (`pilot::own_pidns`); the shim makes the same namespaces, covers `/opt/grader`, `/sub` and `/opt/bin` with an empty read-only tmpfs, and drops every capability (`setpriv`) before the program runs; any other use of `unshare` is refused. Without it, a native program ran the grader in its view on Onuri programs of its own and read every case's expected output, hidden ones included, and a `bench-hidden` binary would show every hidden text (security review of #230, V1) | `EACCES` on `/opt/grader`; no capability to unmount; no nested user namespace | `SecurityReview.test_the_oracle_never_passes` (the oracle in Python, Rust and TypeScript grades false; without the cover the Python one passes); preflight `case_view` (fails closed) |
+| **A native case cannot read or run the grader**, nor see `/sub` | `CASE_SHIM`, bound as `/opt/bin/unshare`, first on the grading view's `PATH`: the grader starts every native case as `unshare --user --pid --fork --mount-proc --kill-child setsid …` (`pilot::own_pidns`); the shim makes the same namespaces, covers `/opt/grader`, `/sub` and `/opt/bin` with an empty read-only tmpfs, and drops every capability (`setpriv`) before the program runs; any other use of `unshare` is refused. Without it, a native program ran the grader in its view on Onuri programs of its own and read every case's expected output, hidden ones included, and a `bench-hidden` binary would show every hidden text (security review of #230, V1) | `EACCES` on `/opt/grader`; no capability to unmount; no nested user namespace | `SecurityReview.test_the_oracle_never_passes` (the oracle in Python, Rust and TypeScript grades false; without the cover the Python one passes); preflight `case_view` (fails closed) |
 | **Nothing in the grading view can read the grader**, at run time or compile time | `exec_only`: the grader is bound as a copy with mode 0111, made for each grade in its work directory under `$XDG_RUNTIME_DIR` (a tmpfs of the user's, 1.6 GiB on the agents' machine; the copy is the grader's size, about 7 MiB for `pilot` and 8 MiB for `bench-hidden`, removed after the grade) (run, never read; the bind is read-only, so it cannot be `chmod`ed back). Without it, a Rust program copied the grader into itself with `include_bytes!` at compile time and ran that copy at case time (security review of #230, round 2) | `rustc`: "couldn't read /opt/grader/grader: Permission denied" | `SecurityReview.test_the_oracle_never_passes` (`oracle_embed.rs` does not compile; with the grader readable and no shim it passes); preflight `compile_view` (the probe's compile error must name the refused read of `/opt/grader/grader`, and the same probe on a readable file must compile: a broken probe fails the check) and `host_nets` ("read the grader") |
+| **Every process of a native case ends at its limit**, and the case cannot signal `unshare` (#223, R3-N2 and R3-N4) | `pilot::own_pidns`: `setsid` makes the program (process 1 of the case's PID namespace) lead a session and process group of its own, so `kill(0)` and `kill(-1)` reach only the case's processes (before, `kill(0)` also reached `unshare`, same process group). `pilot::end_case`: at the case's limit the grader stops `unshare`, kills its child (the program: the kernel then kills every process of the namespace), then kills `unshare`. `--kill-child` alone was not enough: the program can clear its parent-death signal (`prctl`, Python through `ctypes`, Rust through `unsafe`) and ran on after its case outside this view; inside it, `bwrap --die-with-parent` and the scope ended it with the grade | the case's processes end at its limit; `kill(0)` does not end `unshare` | `pilot_native_cases` (a program that clears the signal, starts a helper in a session of its own and sends `kill(0)`: nothing left after the grade, the case cut at the net); preflight `case_view` (`share a process group outside the case`) |
 | The case runs unmapped (uid 65534) | `CASE_SHIM` ends with `setpriv` (no capabilities, no new privileges) then `unshare --user` with no mapping, no fork: the program stays pid 1 and cannot make a user namespace of its own (round 2, O5) | `unshare(CLONE_NEWUSER)`: EPERM | checked by hand through `grading_command` |
 | Only the scope's own OOM is the attempt's | `own_oom`: `memory.events` `oom` > 0 as well as `oom_kill`; an `oom_kill` by the host's global OOM killer is a harness failure (O2) | — | `SecurityReview.test_only_the_scopes_own_oom_...` |
 | The agent view in a scope of its own: 4 GiB, no swap, 512 tasks | `run_agent`: `scoped(...)`; `agent.json` `agent_scope`. With a 7 GiB grade during a fix round, at most 11 GiB of this 15 GiB host (O2) | its whole process tree | the stand-in Claude Code test (`ONURI_SANDBOX_TESTS=1`) reads the scope's limits |
@@ -226,8 +227,9 @@ rounds the harness could not grade. A grader run is a grade only if it exited wi
 printed a grade line (`compiled` and `ok`); exit 2 (no isolation), 3 (`grade_timed_out`, or
 `harness_error`: a fault of the grader, such as a child it could not start), a crash or a kill
 is the harness's; a line that is not the grader's own (more than one line, or `ok` with a
-nonzero exit) is the program's failure. Native cases run in a PID namespace of their own
-(`unshare`), so a program cannot kill or forge the grader; where none can be made, `pilot
+nonzero exit) is the program's failure. Native cases run in a PID namespace and a session of
+their own (`unshare`, `setsid`), so a program cannot kill or forge the grader, nor signal
+`unshare`; at a case's limit the grader kills every process of the case; where none can be made, `pilot
 grade` refuses native submissions (exit 2). Such an attempt is a failure of the harness, never of the language: report
 it apart and run it again (ADR-0042 decision 12). An attempt whose grade ends past the
 deadline is not tallied: grading it again gives the same result, so it is reported by count,
@@ -708,6 +710,18 @@ probe), nothing else; a search of 579 files of the run for the full token and fo
 the benchmark phase ends. Cost: USD 0.1349 in total, against about USD 0.4 expected.
 
 Next step: shape B, per ADR-0053 decision 3 and ADR-0055 (pending the decision agent's decision).
+
+### Shape B (ADR-0056)
+
+**Round 2, pending the ADR-0056 gate.** The design agent's drafts are in
+[`shape-b/DESIGN.md`](shape-b/DESIGN.md):
+- **Round 1, `lower`:** rejected at the gate because the smaller model passed (40/40 on its first
+  grade; Opus 40/40 in 2 runs).
+- **Round 2, `nandkv`:** a redesign in amendment 1's direction. It has a text draft, a prototype
+  checker, a brute-force decider, a prototype reference, the fuzz, the plausible mistakes, and
+  the gate directory's builder.
+
+The hidden slot's drafts and the gate's round-1 record are in the harness.
 
 ### Authoring a task (from the `minidb` template)
 

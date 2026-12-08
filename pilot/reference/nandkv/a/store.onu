@@ -1,0 +1,63 @@
+// pkg::store: the logical store and its snapshots, by key id. A version is the number of the PUT
+// that set the value; 0 means the key is absent.
+
+pub struct Snap {
+    live: bool,
+    ver: [u32; 128],
+}
+
+pub struct Store {
+    ver: [u32; 128],
+    // Snapshot s is snaps[s - 1]; a freed one stays, no longer live.
+    snaps: Vec<Snap>,
+}
+
+pub fn new_store() -> Store {
+    return Store { ver: [0u32; 128], snaps: Vec::new() };
+}
+
+pub fn put(st: &mut Store, k: u32, num: u32) {
+    st.ver[k] = num;
+}
+
+pub fn del(st: &mut Store, k: u32) {
+    st.ver[k] = 0;
+}
+
+pub fn has(st: &Store, k: u32) -> bool {
+    return st.ver[k] != 0;
+}
+
+pub fn version(st: &Store, k: u32) -> u32 {
+    return st.ver[k];
+}
+
+pub fn snap(st: &mut Store) {
+    var sn = Snap { live: true, ver: [0u32; 128] };
+    for k in 0..128u32 {
+        sn.ver[k] = st.ver[k];
+    }
+    st.snaps.push(sn);
+}
+
+pub fn free(st: &mut Store, s: u32) {
+    st.snaps[s - 1].live = false;
+}
+
+// The key's version in snapshot s (0: not in it).
+pub fn read(st: &Store, s: u32, k: u32) -> u32 {
+    return st.snaps[s - 1].ver[k];
+}
+
+// Is value record n of key k the store's version or a live snapshot's?
+pub fn pins(st: &Store, k: u32, n: u32) -> bool {
+    if st.ver[k] == n {
+        return true;
+    }
+    for i in 0..st.snaps.len() {
+        if st.snaps[i].live && st.snaps[i].ver[k] == n {
+            return true;
+        }
+    }
+    return false;
+}

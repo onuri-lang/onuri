@@ -1,0 +1,175 @@
+// pkg::planner: chooses the chip actions (MOVE and ERASE) needed before a write (planner.py).
+//
+// The search erases pages one at a time. Before erasing a page it copies the records of that
+// page that must survive (a subset, tried smallest first) into writable slots elsewhere, then
+// checks the rules. Iterative deepening on the number of actions makes the first plan found a
+// shortest one.
+//
+// A function that returns a plan or None in Python returns true (the plan in `out`) or false.
+// itertools.combinations is the index walk Python's documentation gives, in the same order.
+use pkg::chip;
+use pkg::chip::{Chip, Slots, Erases, Act, Rec};
+use pkg::store;
+use pkg::store::{Store, Pair};
+
+// The `seen` set's element: (tuple(slots), tuple(erases), budget).
+pub struct State {
+    s: Slots,
+    e: Erases,
+    budget: u32,
+}
+
+// Ensure a writable slot exists; apply the actions used and put them in `actions`. Err: Python's
+// RuntimeError("no plan within the action limit") (or one raised by chip.apply).
+pub fn make_room(ch: &mut Chip, st: &Store, actions: &mut Vec<Act>) -> Result<(), u32> {
+    var wa: Vec<u32> = Vec::new();
+    chip::writable_addresses(&ch.slots, ch.p, ch.s, &mut wa);
+    if wa.len() > 0 {
+        return Ok(());
+    }
+    if !plan_room(&ch.slots, &ch.erases, ch.p, ch.s, ch.w, ch.m, st, actions) {
+        return Err(2);
+    }
+    chip::apply(ch, actions)?;
+    return Ok(());
+}
+
+pub fn plan_room(slots: &Slots, erases: &Erases, p_: u32, s: u32, w: u32, m: u32, st: &Store, out: &mut Vec<Act>) -> bool {
+    var required: Map<Pair, bool> = Map::new();
+    store::required_pairs(st, &mut required);
+    for budget in 0..m + 1 {
+        var seen: Map<State, bool> = Map::new();
+        if search(slots, erases, budget, p_, s, w, st, &required, &mut seen, out) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn search(slots: &Slots, erases: &Erases, budget: u32, p_: u32, s: u32, w: u32, st: &Store, required: &Map<Pair, bool>, seen: &mut Map<State, bool>, out: &mut Vec<Act>) -> bool {
+    var wa: Vec<u32> = Vec::new();
+    chip::writable_addresses(slots, p_, s, &mut wa);
+    if wa.len() > 0 {
+        out.clear();
+        return true;
+    }
+    if budget == 0 {
+        return false;
+    }
+    let state = State { s: *slots, e: *erases, budget: budget };
+    if seen.contains_key(&state) {
+        return false;
+    }
+    let _ = seen.insert(state, true);
+    // sorted(range(P), key=lambda q: (erases[q], q)): a stable insertion sort
+    var order = [0u32; 5];
+    for q in 0..p_ {
+        order[q] = q;
+    }
+    for i in 1..p_ {
+        let x = order[i];
+        var j = i;
+        while j > 0 && (erases.c[order[j - 1]] > erases.c[x] || (erases.c[order[j - 1]] == erases.c[x] && order[j - 1] > x)) {
+            order[j] = order[j - 1];
+            j -= 1;
+        }
+        order[j] = x;
+    }
+    for oi in 0..p_ {
+        let p = order[oi];
+        var new_erases = *erases;
+        new_erases.c[p] += 1;
+        if !chip::wear_ok(&new_erases, w) {
+            continue;
+        }
+        // recs: list of (addr, rec), at most S entries
+        var raddr = [0u32; 4];
+        var rrec = chip::new_slots(4);
+        var nrecs = 0u32;
+        var distinct: Map<Rec, bool> = Map::new();
+        for j in 0..s {
+            let addr = p * s + j;
+            if slots.num[addr] == 0 {
+                continue;
+            }
+            let rec = chip::get_rec(slots, addr);
+            if distinct.contains_key(&rec) {
+                continue;
+            }
+            let _ = distinct.insert(rec, true);
+            raddr[nrecs] = addr;
+            chip::set_rec(&mut rrec, nrecs, rec);
+            nrecs += 1;
+        }
+        for size in 0..nrecs + 1 {
+            if size + 1 > budget {
+                break;
+            }
+            // for keep in combinations(recs, size): keep = recs[idx[0]], ..., recs[idx[size-1]]
+            var idx = [0u32; 4];
+            for i in 0..size {
+                idx[i] = i;
+            }
+            var more = true;
+            while more {
+                var s2 = *slots;
+                var moves: Vec<Act> = Vec::new();
+                var ok = true;
+                for t in 0..size {
+                    let k = idx[t];
+                    let src = raddr[k];
+                    let rec = chip::get_rec(&rrec, k);
+                    match chip::pick_address(&s2, p_, s, Some(p)) {
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                        Some(dst) => {
+                            chip::set_rec(&mut s2, dst, rec);
+                            moves.push(Act { k: 1, a: src, b: dst });
+                        }
+                    }
+                }
+                if ok {
+                    for j in 0..s {
+                        chip::set_none(&mut s2, p * s + j);
+                    }
+                    if chip::holds(&s2, &new_erases, w, st, required) {
+                        var rest: Vec<Act> = Vec::new();
+                        if search(&s2, &new_erases, budget - size - 1, p_, s, w, st, required, seen, &mut rest) {
+                            // moves + [('E', p)] + rest
+                            out.clear();
+                            for i in 0..moves.len() {
+                                out.push(moves[i]);
+                            }
+                            out.push(Act { k: 2, a: p, b: 0 });
+                            for i in 0..rest.len() {
+                                out.push(rest[i]);
+                            }
+                            return true;
+                        }
+                    }
+                }
+                // the next combination
+                var i = size;
+                var found = false;
+                while i > 0 {
+                    i -= 1;
+                    if idx[i] != i + nrecs - size {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    more = false;
+                } else {
+                    idx[i] += 1;
+                    for j in i + 1..size {
+                        idx[j] = idx[j - 1] + 1;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}

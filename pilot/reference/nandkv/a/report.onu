@@ -1,0 +1,15 @@
+// pkg::report: writing a command's report: its actions, then its result if it has one.
+use pkg::clean::Acts;
+
+extern fn output(v: u32);
+
+pub fn actions(acts: &Acts) {
+    output(acts.count);
+    for i in 0..acts.words.len() {
+        output(acts.words[i]);
+    }
+}
+
+pub fn result(v: u32) {
+    output(v);
+}

@@ -1,0 +1,233 @@
+// pkg::planner: choosing chip actions: making room by copying live records and erasing pages
+// (planner.py). Python's sets become maps to `true`; a (key, num) pair is a KN.
+use pkg::chip;
+use pkg::chip::{Chip, Rec, VALUE, DELETE};
+use pkg::store;
+use pkg::store::Store;
+
+pub struct KN {
+    key: u32,
+    num: u32,
+}
+
+pub struct Planner {
+    target_free: u32,
+}
+
+pub fn new_planner(target_free: u32) -> Planner {
+    return Planner { target_free: target_free };
+}
+
+// Records that must be copied off `page` before it is erased.
+pub fn victim_moves(c: &Chip, st: &Store, page: u32, moves: &mut Vec<Rec>) {
+    var outside_values: Map<KN, bool> = Map::new();
+    var outside_deletes: Map<KN, bool> = Map::new();
+    for q in 0..c.pages {
+        if q == page {
+            continue;
+        }
+        for j in 0..c.fill[q] {
+            let rec = c.records[q * c.slots + j];
+            if rec.kind == VALUE {
+                let _ = outside_values.insert(KN { key: rec.key, num: rec.num }, true);
+            } else {
+                let _ = outside_deletes.insert(KN { key: rec.key, num: rec.num }, true);
+            }
+        }
+    }
+    var own: Vec<Rec> = Vec::new();
+    for j in 0..c.fill[page] {
+        own.push(c.records[page * c.slots + j]);
+    }
+    moves.clear();
+    var copied: Map<Rec, bool> = Map::new();
+    for i in 0..own.len() {
+        let rec = own[i];
+        if rec.kind != VALUE || copied.contains_key(&rec) || outside_values.contains_key(&KN { key: rec.key, num: rec.num }) {
+            continue;
+        }
+        if store::value_needed(st, rec.key, rec.num) {
+            moves.push(rec);
+            let _ = copied.insert(rec, true);
+            let _ = outside_values.insert(KN { key: rec.key, num: rec.num }, true);
+        }
+    }
+    for i in 0..own.len() {
+        let rec = own[i];
+        if rec.kind != DELETE || copied.contains_key(&rec) {
+            continue;
+        }
+        if store::has_key(st, rec.key) || outside_deletes.contains_key(&KN { key: rec.key, num: rec.num }) {
+            continue;
+        }
+        // A delete record shadows older value records; keep it while one survives.
+        var any = false;
+        for x in 0..outside_values.len() {
+            match outside_values.entry_at(x) {
+                Some(e) => {
+                    if e.key.key == rec.key && e.key.num < rec.num {
+                        any = true;
+                        break;
+                    }
+                }
+                None => {}
+            }
+        }
+        if any {
+            moves.push(rec);
+            let _ = copied.insert(rec, true);
+            let _ = outside_deletes.insert(KN { key: rec.key, num: rec.num }, true);
+        }
+    }
+}
+
+// Python's tuple comparison (-gain, len(moves), erases[p], p) < best.
+fn key_less(a0: i64, a1: i64, a2: u32, a3: u32, b0: i64, b1: i64, b2: u32, b3: u32) -> bool {
+    if a0 != b0 {
+        return a0 < b0;
+    }
+    if a1 != b1 {
+        return a1 < b1;
+    }
+    if a2 != b2 {
+        return a2 < b2;
+    }
+    return a3 < b3;
+}
+
+// The page to clean and (in `out`) its moves, or None.
+pub fn choose(c: &Chip, st: &Store, budget: i64, need_gain: bool, out: &mut Vec<Rec>) -> Option<u32> {
+    var found = false;
+    var b0 = 0i64;
+    var b1 = 0i64;
+    var b2 = 0u32;
+    var b3 = 0u32;
+    var best_moves: Vec<Rec> = Vec::new();
+    var moves: Vec<Rec> = Vec::new();
+    for p in 0..c.pages {
+        if c.fill[p] == 0 || !chip::wear_ok_after_erase(c, p) {
+            continue;
+        }
+        victim_moves(c, st, p, &mut moves);
+        let n = moves.len();
+        if n as i64 + 1 > budget || n > chip::free_total(c, true, p) {
+            continue;
+        }
+        let gain = c.fill[p] as i64 - n as i64;
+        if need_gain && gain <= 0 {
+            continue;
+        }
+        let k0 = -gain;
+        let k1 = n as i64;
+        let k2 = c.erases[p];
+        if !found || key_less(k0, k1, k2, p, b0, b1, b2, b3) {
+            found = true;
+            b0 = k0;
+            b1 = k1;
+            b2 = k2;
+            b3 = p;
+            best_moves.clear();
+            for i in 0..n {
+                best_moves.push(moves[i]);
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    out.clear();
+    for i in 0..best_moves.len() {
+        out.push(best_moves[i]);
+    }
+    return Some(b3);
+}
+
+pub fn collect(c: &mut Chip, page: u32, moves: &Vec<Rec>) {
+    for i in 0..moves.len() {
+        let rec = moves[i];
+        // records[page].index(rec): ValueError if absent
+        var idx = 0u32;
+        var hit = false;
+        for j in 0..c.slots {
+            if !hit && chip::rec_eq(c.records[page * c.slots + j], rec) {
+                idx = j;
+                hit = true;
+            }
+        }
+        if !hit {
+            chip::fail();
+        }
+        let src = page * c.slots + idx;
+        match chip::writable_page(c, true, page) {
+            Some(d) => {
+                let _ = chip::move_rec(c, src, d);
+            }
+            None => {
+                // Python passes None to place(), which fails.
+                chip::fail();
+            }
+        }
+    }
+    chip::erase(c, page);
+}
+
+fn budget_of(c: &Chip) -> i64 {
+    return c.max_actions as i64 - c.actions.len() as i64;
+}
+
+// Spare actions of this command are used to keep some free slots and wear balanced.
+pub fn make_room(pl: &Planner, c: &mut Chip, st: &Store) {
+    var moves: Vec<Rec> = Vec::new();
+    while chip::free_total(c, false, 0) < pl.target_free {
+        let budget = budget_of(c);
+        match choose(c, st, budget, true, &mut moves) {
+            Some(p) => {
+                collect(c, p, &moves);
+            }
+            None => {
+                break;
+            }
+        }
+    }
+    // Wear at its limit: erase the least-worn pages now, while spare actions allow it.
+    while chip::wear_gap_now(c) >= c.wear_gap {
+        let budget = budget_of(c);
+        match choose(c, st, budget, false, &mut moves) {
+            Some(p) => {
+                collect(c, p, &moves);
+            }
+            None => {
+                break;
+            }
+        }
+    }
+}
+
+// Return a page whose next slot can be written, erasing pages if needed.
+pub fn reserve_slot(c: &mut Chip, st: &Store) -> u32 {
+    var moves: Vec<Rec> = Vec::new();
+    while chip::writable_page(c, false, 0).is_none() {
+        let budget = budget_of(c);
+        var choice: Option<u32> = choose(c, st, budget, false, &mut moves);
+        if choice.is_none() {
+            choice = choose(c, st, 1000000000i64, false, &mut moves);
+        }
+        match choice {
+            Some(p) => {
+                collect(c, p, &moves);
+            }
+            None => {
+                // RuntimeError("no room on the chip")
+                chip::fail();
+            }
+        }
+    }
+    match chip::writable_page(c, false, 0) {
+        Some(p) => {
+            return p;
+        }
+        None => {
+            return 0;
+        }
+    }
+}

@@ -1,0 +1,27 @@
+0 ok 12 words steps 6771
+1 ok 12 words steps 6422
+2 ok 14 words steps 9759
+3 ok 52 words steps 57563
+4 ok 32 words steps 49617
+5 ok 23 words steps 13979
+6 ok 42 words steps 44759
+7 ok 43 words steps 50431
+8 ok 67 words steps 44418
+9 ok 54 words steps 49089
+10 ERR RUNERR steps 97261 {"error": "trap", "msg": "trap", "line": 26, "code": "1"}
+11 ok 67 words steps 66893
+12 ok 53 words steps 52917
+13 ok 46 words steps 24512
+14 ok 40 words steps 17914
+15 ok 26 words steps 15719
+16 ok 32 words steps 16851
+17 ok 26 words steps 16233
+18 ok 26 words steps 13699
+19 ok 35 words steps 28039
+20 ok 32 words steps 21599
+21 ok 40 words steps 20999
+22 ok 33 words steps 20864
+23 ok 28 words steps 23690
+24 ok 23 words steps 9767
+25 ok 41 words steps 29105
+summary: 25 ok, 0 bad, 1 errors of 26; onuri steps 711,609

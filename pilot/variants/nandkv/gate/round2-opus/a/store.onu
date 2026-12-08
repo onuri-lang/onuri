@@ -1,0 +1,148 @@
+// pkg::store: the logical store over the whole script (store.py, build_timeline): for every
+// command, the records needed before and after it and the keys deleted before and after it.
+use pkg::reader::Cmd;
+pub const NONE: u32 = 4294967295;
+
+pub struct Step {
+    num: u32,
+    op: u32,
+    writes: bool,
+    has_result: bool,
+    // The record a GET or READ must find, or NONE.
+    query: u32,
+    min_words: u32,
+    // Indexes into the sets list: before (`pre`) and after (`post`) the command.
+    pre: u32,
+    post: u32,
+}
+
+// One frozen pair of sets: the needed records (as a list and as flags by record number) and the
+// deleted keys (flags by key id).
+pub struct Sets {
+    nneed: u32,
+    need: [u32; 256],
+    isneed: [bool; 256],
+    ndele: u32,
+    dele: [bool; 256],
+}
+
+struct Snap {
+    live: bool,
+    ver: [u32; 256],
+}
+
+fn key_id(ids: &mut Map<u32, u32>, k: u32) -> u32 {
+    match ids.get(&k) {
+        Some(x) => {
+            return x;
+        }
+        None => {}
+    }
+    let n = ids.len();
+    ids.insert(k, n);
+    return n;
+}
+
+fn lookup(ids: &Map<u32, u32>, k: u32) -> u32 {
+    match ids.get(&k) {
+        Some(x) => {
+            return x;
+        }
+        None => {
+            return NONE;
+        }
+    }
+}
+
+// The sets as they are now: needed = the store's versions and every live snapshot's; deleted =
+// named keys not in the store.
+fn freeze(store: &[u32; 256], named: &[bool; 256], snaps: &Vec<Snap>, nkeys: u32) -> Sets {
+    var s = Sets { nneed: 0, need: [0u32; 256], isneed: [false; 256], ndele: 0, dele: [false; 256] };
+    for k in 0..nkeys {
+        let v = store[k];
+        if v != 0 && !s.isneed[v] {
+            s.isneed[v] = true;
+            s.need[s.nneed] = v;
+            s.nneed += 1;
+        }
+    }
+    for i in 0..snaps.len() {
+        if snaps[i].live {
+            for k in 0..nkeys {
+                let v = snaps[i].ver[k];
+                if v != 0 && !s.isneed[v] {
+                    s.isneed[v] = true;
+                    s.need[s.nneed] = v;
+                    s.nneed += 1;
+                }
+            }
+        }
+    }
+    for k in 0..nkeys {
+        if named[k] && store[k] == 0 {
+            s.dele[k] = true;
+            s.ndele += 1;
+        }
+    }
+    return s;
+}
+
+// Simulates the logical store; fills `steps`, `sets` (sets[0] is before command 1, sets[i] after
+// command i), and the record tables `rk` (key id) and `rv` (value record?) by record number.
+pub fn build_timeline(cmds: &Vec<Cmd>, steps: &mut Vec<Step>, sets: &mut Vec<Sets>, rk: &mut Vec<u32>, rv: &mut Vec<bool>) {
+    var ids: Map<u32, u32> = Map::new();
+    var store = [0u32; 256];
+    var named = [false; 256];
+    var snaps: Vec<Snap> = Vec::new();
+    for i in 0..cmds.len() + 1 {
+        rk.push(0);
+        rv.push(false);
+    }
+    sets.push(freeze(&store, &named, &snaps, 0));
+    for idx in 0..cmds.len() {
+        let c = cmds[idx];
+        let num = idx + 1;
+        let op = c.op;
+        var st = Step { num: num, op: op, writes: false, has_result: op == 1 || op == 2 || op == 3 || op == 6, query: NONE, min_words: 1, pre: idx, post: idx + 1 };
+        if op == 1 {
+            let k = key_id(&mut ids, c.a[0]);
+            st.writes = true;
+            rk[num] = k;
+            rv[num] = true;
+            store[k] = num;
+            named[k] = true;
+        } else if op == 2 {
+            let k = key_id(&mut ids, c.a[0]);
+            if store[k] != 0 {
+                st.writes = true;
+                rk[num] = k;
+                rv[num] = false;
+                store[k] = 0;
+            }
+            named[k] = true;
+        } else if op == 3 {
+            let k = lookup(&ids, c.a[0]);
+            if k != NONE && store[k] != 0 {
+                st.query = store[k];
+            }
+        } else if op == 4 {
+            var sn = Snap { live: true, ver: [0u32; 256] };
+            for k in 0..ids.len() {
+                sn.ver[k] = store[k];
+            }
+            snaps.push(sn);
+        } else if op == 5 {
+            snaps[c.a[0] - 1].live = false;
+        } else if op == 6 {
+            let k = lookup(&ids, c.a[1]);
+            if k != NONE && snaps[c.a[0] - 1].ver[k] != 0 {
+                st.query = snaps[c.a[0] - 1].ver[k];
+            }
+        }
+        sets.push(freeze(&store, &named, &snaps, ids.len()));
+        if st.has_result {
+            st.min_words = 2;
+        }
+        steps.push(st);
+    }
+}

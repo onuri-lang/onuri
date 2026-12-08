@@ -1,0 +1,195 @@
+// pkg::clean: the chip actions before each command. Cleaning starts when the free slots would not
+// cover the writes of the next few commands plus a page of reserve. A page whose records are all
+// dead is erased first (no copies). Otherwise a victim is chosen: the page with the fewest records
+// still needed, ties to the page whose needed records live longest (moving those is not wasted).
+// Its needed records are copied out one action at a time, longest-lived first, then it is erased;
+// a victim may take several commands. Wear is kept ahead: before the gap passes W, an empty page
+// at the lowest count is erased in spare budget, and a cold page becomes the victim when nothing
+// else may be erased.
+use pkg::chip;
+use pkg::chip::{Chip, NONE};
+use pkg::needed;
+use pkg::place;
+use pkg::records;
+use pkg::records::Records;
+use pkg::store::Store;
+
+// At most this many steps of the planning loop per command.
+const GUARD: u32 = 64;
+
+pub struct Cleaner {
+    // The page being cleaned, or NONE; it stays across commands.
+    victim: u32,
+}
+
+// One command's actions, as output words (MOVE `1 a b`, ERASE `2 p`).
+pub struct Acts {
+    count: u32,
+    words: Vec<u32>,
+}
+
+pub fn new_cleaner() -> Cleaner {
+    return Cleaner { victim: NONE };
+}
+
+pub fn new_acts() -> Acts {
+    return Acts { count: 0, words: Vec::new() };
+}
+
+// What a planning step did.
+enum Next {
+    // acted or chose a victim: plan on
+    Again,
+    // nothing more to do for this command
+    Done,
+    // no valid next step in this design
+    Stuck,
+}
+
+fn erase(c: &mut Chip, acts: &mut Acts, p: u32) {
+    chip::erase(c, p);
+    acts.count += 1;
+    acts.words.push(2);
+    acts.words.push(p);
+}
+
+fn copy(c: &mut Chip, acts: &mut Acts, src: u32, p: u32) {
+    let n = c.slot[src];
+    let to = chip::write(c, p, n);
+    acts.count += 1;
+    acts.words.push(1);
+    acts.words.push(src);
+    acts.words.push(to);
+}
+
+// Plans the actions before command `num` into `acts` (at most m); false if stuck.
+pub fn actions(cl: &mut Cleaner, c: &mut Chip, st: &Store, r: &Records, num: u32, m: u32, acts: &mut Acts) -> bool {
+    acts.count = 0;
+    acts.words.clear();
+    var guard = 0u32;
+    while acts.count < m && guard < GUARD {
+        guard += 1;
+        var next = Next::Done;
+        if cl.victim == NONE {
+            next = without_victim(cl, c, st, r, num, acts);
+        } else {
+            next = clean_victim(cl, c, st, r, acts);
+        }
+        match next {
+            Next::Again => {}
+            Next::Done => {
+                return true;
+            }
+            Next::Stuck => {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// No page is being cleaned: erase a dead page, keep wear ahead, or choose a victim.
+fn without_victim(cl: &mut Cleaner, c: &mut Chip, st: &Store, r: &Records, num: u32, acts: &mut Acts) -> Next {
+    let short = place::free_slots(c, NONE) < c.s + records::upcoming(r, num);
+    if !short {
+        return Next::Done;
+    }
+    let pn = needed::page_needs(c, st, r);
+    // a page with nothing needed costs one ERASE
+    var dead = NONE;
+    for p in 0..c.p {
+        if chip::fill(c, p) > 0 && pn.count[p] == 0 && chip::can_erase(c, p) {
+            if dead == NONE || c.ec[p] < c.ec[dead] {
+                dead = p;
+            }
+        }
+    }
+    if dead != NONE {
+        erase(c, acts, dead);
+        return Next::Again;
+    }
+    // wear ahead: at the largest gap, erase an empty page at the lowest count
+    let low = place::low_spare(c, NONE);
+    if chip::gap(c) >= c.w && low != NONE && chip::can_erase(c, low) {
+        erase(c, acts, low);
+        return Next::Again;
+    }
+    // the victim: fewest needed records, then the latest first death, the fewest erases
+    var best = NONE;
+    for p in 0..c.p {
+        if chip::fill(c, p) > 0 && chip::can_erase(c, p) {
+            if best == NONE || better_victim(c, &pn, p, best) {
+                best = p;
+            }
+        }
+    }
+    if best != NONE {
+        cl.victim = best;
+        return Next::Again;
+    }
+    // nothing may be erased: raise the lowest count, by an empty page or a cold victim
+    if low != NONE && chip::can_erase(c, low) {
+        erase(c, acts, low);
+        return Next::Again;
+    }
+    let lo = chip::min_ec(c);
+    for p in 0..c.p {
+        if c.ec[p] == lo && chip::fill(c, p) > 0 {
+            cl.victim = p;
+            return Next::Again;
+        }
+    }
+    return Next::Stuck;
+}
+
+// Is page p a better victim than page q (q < p)?
+fn better_victim(c: &Chip, pn: &needed::PageNeeds, p: u32, q: u32) -> bool {
+    if pn.count[p] != pn.count[q] {
+        return pn.count[p] < pn.count[q];
+    }
+    if pn.first_death[p] != pn.first_death[q] {
+        return pn.first_death[p] > pn.first_death[q];
+    }
+    return c.ec[p] < c.ec[q];
+}
+
+// Cleans the victim by one action: copy out its longest-lived needed record, or erase it.
+fn clean_victim(cl: &mut Cleaner, c: &mut Chip, st: &Store, r: &Records, acts: &mut Acts) -> Next {
+    let v = cl.victim;
+    var src = NONE;
+    var src_death = 0u32;
+    for j in 0..chip::fill(c, v) {
+        let a = v * c.s + j;
+        let x = c.slot[a];
+        if needed::needed(c, st, r, x, v) {
+            let d = records::death(r, x);
+            if src == NONE || d > src_death || (d == src_death && x > c.slot[src]) {
+                src = a;
+                src_death = d;
+            }
+        }
+    }
+    if src != NONE {
+        match place::dest(c, r, v, src_death, v) {
+            Some(p) => {
+                copy(c, acts, src, p);
+                return Next::Again;
+            }
+            None => {
+                return Next::Stuck;
+            }
+        }
+    }
+    if !chip::can_erase(c, v) {
+        let low = place::low_spare(c, v);
+        if low != NONE && chip::can_erase(c, low) {
+            erase(c, acts, low);
+            return Next::Again;
+        }
+        cl.victim = NONE;
+        return Next::Done;
+    }
+    erase(c, acts, v);
+    cl.victim = NONE;
+    return Next::Again;
+}

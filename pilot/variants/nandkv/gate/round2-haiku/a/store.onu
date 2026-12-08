@@ -1,0 +1,88 @@
+// pkg::store: the key-value store: current versions and live snapshots (store.py).
+// `snapshots` (snapshot id -> {key: version}) is held as the live ids (`live`, id -> true) and
+// one map of every snapshot's entries keyed by (id, key) (`snap`); ids are never reused.
+
+pub struct SKey {
+    sid: u32,
+    key: u32,
+}
+
+pub struct Store {
+    // key -> number of the PUT that set its value
+    current: Map<u32, u32>,
+    live: Map<u32, bool>,
+    snap: Map<SKey, u32>,
+    next_id: u32,
+}
+
+pub fn new_store() -> Store {
+    return Store { current: Map::new(), live: Map::new(), snap: Map::new(), next_id: 1 };
+}
+
+pub fn put(s: &mut Store, key: u32, num: u32) {
+    let _ = s.current.insert(key, num);
+}
+
+pub fn delete(s: &mut Store, key: u32) {
+    let _ = s.current.remove(&key);
+}
+
+pub fn take_snapshot(s: &mut Store) {
+    let id = s.next_id;
+    let _ = s.live.insert(id, true);
+    for i in 0..s.current.len() {
+        match s.current.entry_at(i) {
+            Some(e) => {
+                let _ = s.snap.insert(SKey { sid: id, key: e.key }, e.value);
+            }
+            None => {}
+        }
+    }
+    s.next_id += 1;
+}
+
+pub fn free(s: &mut Store, sid: u32) {
+    let _ = s.live.remove(&sid);
+}
+
+// snapshots[sid].get(key); the snapshot must be live.
+pub fn snap_get(s: &Store, sid: u32, key: u32) -> Option<u32> {
+    return s.snap.get(&SKey { sid: sid, key: key });
+}
+
+pub fn has_snapshot(s: &Store, sid: u32) -> bool {
+    return s.live.contains_key(&sid);
+}
+
+pub fn has_key(s: &Store, key: u32) -> bool {
+    return s.current.contains_key(&key);
+}
+
+fn is_num(o: Option<u32>, num: u32) -> bool {
+    match o {
+        Some(v) => {
+            return v == num;
+        }
+        None => {
+            return false;
+        }
+    }
+}
+
+// True if the value record (key, num) is the current version or a live snapshot's.
+pub fn value_needed(s: &Store, key: u32, num: u32) -> bool {
+    if is_num(s.current.get(&key), num) {
+        return true;
+    }
+    for i in 0..s.live.len() {
+        match s.live.entry_at(i) {
+            Some(e) => {
+                if is_num(snap_get(s, e.key, key), num) {
+                    return true;
+                }
+            }
+            None => {}
+        }
+    }
+    return false;
+}

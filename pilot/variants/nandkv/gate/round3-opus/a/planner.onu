@@ -1,0 +1,694 @@
+// pkg::planner: choosing what to do on the chip: depth-first search with failure memo
+// (planner.py).
+//
+// Python's `random.Random(seed)` (MT19937, `random()`, `shuffle`) is ported at the end of this
+// file. The `Abort` exception is the `Err` of `solve`'s `Result`. The CPU deadline is left out: the
+// interpreter has no clock.
+use pkg::chip;
+use pkg::chip::{Chip, Pages, Counts, Key};
+use pkg::model::{Model, Phase, VALUE, DELETE};
+use pkg::writer::NONE;
+
+// An action tuple: (2, p) is k = 2, a = p; (1, a, b) is k = 1.
+pub struct Act {
+    k: u32,
+    a: u32,
+    b: u32,
+}
+
+// An action option: ("E", p, np_, nc) with kind 0, np_ and nc in the option list's `st[si]`;
+// ("M", a, q, r) with kind 1.
+pub struct Opt {
+    kind: u32,
+    p: u32,
+    si: u32,
+    a: u32,
+    q: u32,
+    r: u32,
+}
+
+pub struct EState {
+    pages: Pages,
+    counts: Counts,
+}
+
+// A sort key tuple of n integers.
+struct Prio {
+    n: u32,
+    v: [i64; 6],
+}
+
+// A finish: (np_, res); res is a list of `nres` words (0 or 1).
+struct Fin {
+    pages: Pages,
+    nres: u32,
+    res: u32,
+}
+
+pub struct Rng {
+    mt: [u32; 624],
+    mti: u32,
+}
+
+pub struct Planner {
+    m: u32,
+    n: u32,
+    nodes: u64,
+    node_limit: u64,
+    has_rng: bool,
+    rng: Rng,
+    // fail: dict (c, canon) -> list of (used, words); each list is fl_start/fl_len into fl_pool
+    // (pairs), never changed once made, as Python builds a new list each time.
+    fail: Map<Key, u32>,
+    fl_start: Vec<u32>,
+    fl_len: Vec<u32>,
+    fl_pool: Vec<u32>,
+    // out[c]: the words of command c, a list out_n[c] long at out_at[c] in out_pool (out_n[c]
+    // = 0: None); each assignment appends a new list, as Python builds one.
+    out_at: Vec<u32>,
+    out_n: Vec<u32>,
+    out_pool: Vec<u32>,
+    acts: Vec<Act>,
+    limit: u32,
+    base: Vec<u32>,
+    words: u32,
+    // scratch for needed()
+    gen: u32,
+    rs: Vec<u32>,
+    cnt: Vec<u32>,
+    nd: Vec<u32>,
+    recs: Vec<u32>,
+    ks: Vec<u32>,
+    kmax: Vec<u32>,
+    hv: Vec<u32>,
+}
+
+pub fn new_planner(m: u32, n: u32, nkeys: u32) -> Planner {
+    var pl = Planner {
+        m: m,
+        n: n,
+        nodes: 0,
+        node_limit: 1u64 << 60,
+        has_rng: false,
+        rng: Rng { mt: [0u32; 624], mti: 625 },
+        fail: Map::new(),
+        fl_start: Vec::new(),
+        fl_len: Vec::new(),
+        fl_pool: Vec::new(),
+        out_at: Vec::new(),
+        out_n: Vec::new(),
+        out_pool: Vec::new(),
+        acts: Vec::new(),
+        limit: 256,
+        base: Vec::new(),
+        words: 0,
+        gen: 0,
+        rs: Vec::new(),
+        cnt: Vec::new(),
+        nd: Vec::new(),
+        recs: Vec::new(),
+        ks: Vec::new(),
+        kmax: Vec::new(),
+        hv: Vec::new(),
+    };
+    for i in 0..n {
+        pl.out_at.push(0);
+        pl.out_n.push(0);
+    }
+    for i in 0..n + 1 {
+        pl.base.push(0);
+        pl.rs.push(0);
+        pl.cnt.push(0);
+        pl.nd.push(0);
+    }
+    for k in 0..nkeys + 1 {
+        pl.ks.push(0);
+        pl.kmax.push(0);
+        pl.hv.push(0);
+    }
+    return pl;
+}
+
+// ---- helpers -------------------------------------------------------
+
+// Records that must survive: required value records and useful delete records, with their copy
+// counts. Returns the generation g: r is needed when pl.nd[r] == g; its count is pl.cnt[r].
+fn needed(ch: &Chip, pl: &mut Planner, pages: &Pages, ph: &Vec<Phase>, c: u32) -> u32 {
+    pl.gen += 1;
+    let g = pl.gen;
+    pl.recs.clear();
+    for p in 0..ch.p {
+        for j in 0..pages.len[p] {
+            let r = pages.r[p * 4 + j];
+            if pl.rs[r] != g {
+                pl.rs[r] = g;
+                pl.cnt[r] = 0;
+                pl.recs.push(r);
+            }
+            pl.cnt[r] += 1;
+            let k = ch.rkid[r];
+            if pl.ks[k] != g {
+                pl.ks[k] = g;
+                pl.kmax[k] = r;
+            } else if r > pl.kmax[k] {
+                pl.kmax[k] = r;
+            }
+            if ch.rkind[r] == VALUE {
+                pl.hv[k] = g;
+            }
+        }
+    }
+    for t in 0..pl.recs.len() {
+        let r = pl.recs[t];
+        let k = ch.rkid[r];
+        if ph[c].isreq[r] {
+            pl.nd[r] = g;
+        } else if ch.rkind[r] == DELETE && pl.kmax[k] == r && pl.hv[k] == g {
+            pl.nd[r] = g;
+        }
+    }
+    return g;
+}
+
+fn prio_less(a: &Prio, b: &Prio) -> bool {
+    var n = a.n;
+    if b.n < n {
+        n = b.n;
+    }
+    for i in 0..n {
+        if a.v[i] != b.v[i] {
+            return a.v[i] < b.v[i];
+        }
+    }
+    return a.n < b.n;
+}
+
+fn max_min_gap(ch: &Chip, nc: &Counts) -> u32 {
+    var hi = 0u32;
+    var lo = 4294967295u32;
+    for p in 0..ch.p {
+        if nc.c[p] > hi {
+            hi = nc.c[p];
+        }
+        if nc.c[p] < lo {
+            lo = nc.c[p];
+        }
+    }
+    return hi - lo;
+}
+
+// The options, sorted by priority, into `res` (their erase states in `st`).
+fn action_options(ch: &mut Chip, md: &Model, pl: &mut Planner, pages: &Pages, counts: &Counts, c: u32, free: u32, res: &mut Vec<Opt>, st: &mut Vec<EState>) {
+    let s = ch.s;
+    let np = ch.p;
+    let g = needed(ch, pl, pages, &md.pre, c);
+    var mn = counts.c[0];
+    for p in 1..np {
+        if counts.c[p] < mn {
+            mn = counts.c[p];
+        }
+    }
+    let w = ch.w;
+    // per page: number of sole-copy needed records
+    var cost = [0u32; 5];
+    for p in 0..np {
+        var cc = 0u32;
+        for j in 0..pages.len[p] {
+            let r = pages.r[p * 4 + j];
+            if pl.nd[r] == g && pl.cnt[r] == 1 {
+                cc += 1;
+            }
+        }
+        cost[p] = cc;
+    }
+    var erases: Vec<Opt> = Vec::new();
+    var eprio: Vec<Prio> = Vec::new();
+    for p in 0..np {
+        let pl_len = pages.len[p];
+        if pl_len == 0 && counts.c[p] != mn {
+            continue;
+        }
+        var nc = *counts;
+        nc.c[p] += 1;
+        if max_min_gap(ch, &nc) > w {
+            continue;
+        }
+        var np_ = *pages;
+        for j in 0..4u32 {
+            np_.r[p * 4 + j] = 0;
+        }
+        np_.len[p] = 0;
+        if !chip::valid(ch, &np_, &md.pre, c) {
+            continue;
+        }
+        let garbage = pl_len as i64;
+        var first = 1i64;
+        if garbage != 0 {
+            first = 0;
+        }
+        // priority: reclaim more garbage, lower erase count
+        eprio.push(Prio { n: 3, v: [first, -garbage, counts.c[p] as i64, 0, 0, 0] });
+        erases.push(Opt { kind: 0, p: p, si: st.len(), a: 0, q: 0, r: 0 });
+        st.push(EState { pages: np_, counts: nc });
+    }
+    var moves: Vec<Opt> = Vec::new();
+    var mprio: Vec<Prio> = Vec::new();
+    var targets: Vec<u32> = Vec::new();
+    for q in 0..np {
+        if pages.len[q] < s {
+            targets.push(q);
+        }
+    }
+    for p in 0..np {
+        let l = pages.len[p];
+        if cost[p] == 0 {
+            continue;
+        }
+        let garbage = l as i64 - cost[p] as i64;
+        // can p be erased by wear afterwards?
+        var nc = *counts;
+        nc.c[p] += 1;
+        let wear_bad = max_min_gap(ch, &nc) > w;
+        for j in 0..l {
+            let r = pages.r[p * 4 + j];
+            if pl.nd[r] == g && pl.cnt[r] == 1 {
+                for ti in 0..targets.len() {
+                    let q = targets[ti];
+                    if q == p {
+                        continue;
+                    }
+                    var first = 0i64;
+                    if wear_bad {
+                        first = 2;
+                    }
+                    mprio.push(Prio { n: 6, v: [first, cost[p] as i64, -garbage - (s as i64 - l as i64) * 0, counts.c[p] as i64, -(pages.len[q] as i64), counts.c[q] as i64] });
+                    moves.push(Opt { kind: 1, p: 0, si: 0, a: p * s + j, q: q, r: r });
+                }
+            }
+        }
+    }
+    // opts = erases + moves; opts.sort(key=lambda x: x[0]) (stable)
+    var opts: Vec<Opt> = Vec::new();
+    var prio: Vec<Prio> = Vec::new();
+    for i in 0..erases.len() {
+        opts.push(erases[i]);
+        prio.push(eprio[i]);
+    }
+    for i in 0..moves.len() {
+        opts.push(moves[i]);
+        prio.push(mprio[i]);
+    }
+    let no = opts.len();
+    var idx: Vec<u32> = Vec::new();
+    for i in 0..no {
+        idx.push(i);
+    }
+    for i in 1..no {
+        let x = idx[i];
+        let px = prio[x];
+        var j = i;
+        while j > 0 && prio_less(&px, &prio[idx[j - 1]]) {
+            idx[j] = idx[j - 1];
+            j -= 1;
+        }
+        idx[j] = x;
+    }
+    res.clear();
+    for i in 0..no {
+        res.push(opts[idx[i]]);
+    }
+}
+
+fn jitter(pl: &mut Planner, opts: &mut Vec<Opt>) {
+    let n = opts.len();
+    var i = 0u32;
+    while i + 1 < n {
+        if random(&mut pl.rng) < 0.25 {
+            var j = i + 1 + (random(&mut pl.rng) * 3.0) as u32;
+            if n - 1 < j {
+                j = n - 1;
+            }
+            opts.swap(i, j);
+        }
+        i += 1;
+    }
+}
+
+fn finish_targets(ch: &Chip, pages: &Pages, counts: &Counts, t: &mut Vec<u32>) {
+    let s = ch.s;
+    t.clear();
+    for q in 0..ch.p {
+        if pages.len[q] < s {
+            t.push(q);
+        }
+    }
+    // t.sort(key=lambda q: (-len(pages[q]), counts[q]))
+    for i in 1..t.len() {
+        let x = t[i];
+        var j = i;
+        while j > 0 {
+            let y = t[j - 1];
+            let less = pages.len[x] > pages.len[y] || (pages.len[x] == pages.len[y] && counts.c[x] < counts.c[y]);
+            if !less {
+                break;
+            }
+            t[j] = y;
+            j -= 1;
+        }
+        t[j] = x;
+    }
+}
+
+pub fn setup_budget(pl: &mut Planner, md: &Model, nw: u32) {
+    var lim = (nw - 4) * (3 * pl.m + 2);
+    if 256 < lim {
+        lim = 256;
+    }
+    pl.limit = lim;
+    let n = pl.n;
+    var i = n;
+    while i > 0 {
+        i -= 1;
+        let op = md.info[i].op;
+        var add = 2u32;
+        if op == 4 || op == 5 {
+            add = 1;
+        }
+        pl.base[i] = pl.base[i + 1] + add;
+    }
+}
+
+// ---- search ---------------------------------------------------------
+// Err(0) is Abort.
+pub fn solve(ch: &mut Chip, md: &Model, pl: &mut Planner, c: u32, used: u32, pages: &Pages, counts: &Counts) -> Result<bool, u32> {
+    if c == pl.n {
+        return Ok(true);
+    }
+    pl.nodes += 1;
+    if pl.nodes > pl.node_limit {
+        return Err(0);
+    }
+    let words = pl.words;
+    if words + pl.base[c] > pl.limit {
+        return Ok(false);
+    }
+    var key = Key { w: [0u32; 96] };
+    key.w[0] = c;
+    chip::canon(ch, pages, counts, c, &mut key);
+    let fl: Option<u32> = pl.fail.get(&key);
+    match fl {
+        Some(id) => {
+            let st0 = pl.fl_start[id];
+            for x in 0..pl.fl_len[id] {
+                let fu = pl.fl_pool[st0 + x * 2];
+                let fw = pl.fl_pool[st0 + x * 2 + 1];
+                if used >= fu && words >= fw {
+                    return Ok(false);
+                }
+            }
+        }
+        None => {}
+    }
+    let d = md.info[c];
+    let op = d.op;
+    let num = d.num;
+    let s = ch.s;
+    var free = 0u32;
+    for p in 0..ch.p {
+        free += s - pages.len[p];
+    }
+
+    var finishes: Vec<Fin> = Vec::new();
+    let writes = op == 1 || (op == 2 && d.exists);
+    if writes {
+        var ts: Vec<u32> = Vec::new();
+        finish_targets(ch, pages, counts, &mut ts);
+        for ti in 0..ts.len() {
+            let q = ts[ti];
+            let np_ = chip::write(ch, pages, q, num);
+            if chip::valid(ch, &np_, &md.post, c) {
+                finishes.push(Fin { pages: np_, nres: 1, res: q * s + pages.len[q] });
+            }
+        }
+    } else {
+        var nres = 0u32;
+        var res = 0u32;
+        if op == 2 {
+            nres = 1;
+            res = NONE;
+        } else if op == 3 || op == 6 {
+            let w = d.want;
+            nres = 1;
+            if w == 0 {
+                res = NONE;
+            } else {
+                res = chip::find(ch, pages, w);
+            }
+        }
+        if chip::valid(ch, pages, &md.post, c) {
+            finishes.push(Fin { pages: *pages, nres: nres, res: res });
+        }
+    }
+    var free_after = free as i64;
+    if writes {
+        free_after = free as i64 - 1;
+    }
+    var lazy = free_after >= s as i64 + 1;
+    var acts_opts: Vec<Opt> = Vec::new();
+    var est: Vec<EState> = Vec::new();
+    if used < pl.m {
+        action_options(ch, md, pl, pages, counts, c, free, &mut acts_opts, &mut est);
+    }
+    if pl.has_rng {
+        if acts_opts.len() > 0 {
+            jitter(pl, &mut acts_opts);
+        }
+        if finishes.len() > 1 && random(&mut pl.rng) < 0.3 {
+            shuffle_fins(&mut pl.rng, &mut finishes);
+        }
+        if random(&mut pl.rng) < 0.15 {
+            lazy = !lazy;
+        }
+    }
+    // order: ("F", i) is i, ("A", i) is 65536 + i
+    var order: Vec<u32> = Vec::new();
+    if lazy {
+        for i in 0..finishes.len() {
+            order.push(i);
+        }
+        for i in 0..acts_opts.len() {
+            order.push(65536 + i);
+        }
+    } else {
+        for i in 0..acts_opts.len() {
+            order.push(65536 + i);
+        }
+        for i in 0..finishes.len() {
+            order.push(i);
+        }
+    }
+
+    for oi in 0..order.len() {
+        let o = order[oi];
+        if o < 65536 {
+            let f = finishes[o];
+            // self.out[c] = words_
+            let at = pl.out_pool.len();
+            pl.out_pool.push(pl.acts.len());
+            for ai in 0..pl.acts.len() {
+                let a = pl.acts[ai];
+                pl.out_pool.push(a.k);
+                pl.out_pool.push(a.a);
+                if a.k == 1 {
+                    pl.out_pool.push(a.b);
+                }
+            }
+            if f.nres == 1 {
+                pl.out_pool.push(f.res);
+            }
+            pl.out_at[c] = at;
+            pl.out_n[c] = pl.out_pool.len() - at;
+            let saved = mem::replace(&mut pl.acts, Vec::new());
+            pl.words = words + 1 + f.nres;
+            if solve(ch, md, pl, c + 1, 0, &f.pages, counts)? {
+                return Ok(true);
+            }
+            pl.words = words;
+            let _ = mem::replace(&mut pl.acts, saved);
+        } else {
+            let a = acts_opts[o - 65536];
+            if a.kind == 0 {
+                let e = est[a.si];
+                pl.acts.push(Act { k: 2, a: a.p, b: 0 });
+                pl.words = words + 2;
+                if solve(ch, md, pl, c, used + 1, &e.pages, &e.counts)? {
+                    return Ok(true);
+                }
+                pl.words = words;
+                let _ = pl.acts.pop();
+            } else {
+                let np_ = chip::write(ch, pages, a.q, a.r);
+                let b = a.q * s + pages.len[a.q];
+                if chip::valid(ch, &np_, &md.pre, c) {
+                    pl.acts.push(Act { k: 1, a: a.a, b: b });
+                    pl.words = words + 3;
+                    if solve(ch, md, pl, c, used + 1, &np_, counts)? {
+                        return Ok(true);
+                    }
+                    pl.words = words;
+                    let _ = pl.acts.pop();
+                }
+            }
+        }
+    }
+    // nl = [(fu, fw) for fu, fw in (fl or ()) if not (fu >= used and fw >= words)] + [(used, words)]
+    let nst = pl.fl_pool.len();
+    var nn = 0u32;
+    match fl {
+        Some(id) => {
+            let st0 = pl.fl_start[id];
+            for x in 0..pl.fl_len[id] {
+                let fu = pl.fl_pool[st0 + x * 2];
+                let fw = pl.fl_pool[st0 + x * 2 + 1];
+                if !(fu >= used && fw >= words) {
+                    pl.fl_pool.push(fu);
+                    pl.fl_pool.push(fw);
+                    nn += 1;
+                }
+            }
+        }
+        None => {}
+    }
+    pl.fl_pool.push(used);
+    pl.fl_pool.push(words);
+    nn += 1;
+    let nid = pl.fl_start.len();
+    pl.fl_start.push(nst);
+    pl.fl_len.push(nn);
+    let _ = pl.fail.insert(key, nid);
+    return Ok(false);
+}
+
+// ---- random.Random (CPython's _randommodule.c and random.py) --------------
+
+fn init_genrand(r: &mut Rng, s: u32) {
+    r.mt[0] = s;
+    for i in 1..624u32 {
+        let x = r.mt[i - 1];
+        r.mt[i] = (1812433253u32 *% (x ^ (x >> 30))) +% i;
+    }
+    r.mti = 624;
+}
+
+// random.Random(seed) for a seed below 2^32: init_by_array([seed]).
+pub fn new_rng(seed: u32) -> Rng {
+    var r = Rng { mt: [0u32; 624], mti: 625 };
+    init_genrand(&mut r, 19650218);
+    var i = 1u32;
+    var j = 0u32;
+    let klen = 1u32;
+    var k = 624u32;
+    while k > 0 {
+        let x = r.mt[i - 1];
+        r.mt[i] = ((r.mt[i] ^ ((x ^ (x >> 30)) *% 1664525u32)) +% seed) +% j;
+        i += 1;
+        j += 1;
+        if i >= 624 {
+            r.mt[0] = r.mt[623];
+            i = 1;
+        }
+        if j >= klen {
+            j = 0;
+        }
+        k -= 1;
+    }
+    k = 623;
+    while k > 0 {
+        let x = r.mt[i - 1];
+        r.mt[i] = (r.mt[i] ^ ((x ^ (x >> 30)) *% 1566083941u32)) -% i;
+        i += 1;
+        if i >= 624 {
+            r.mt[0] = r.mt[623];
+            i = 1;
+        }
+        k -= 1;
+    }
+    r.mt[0] = 0x80000000u32;
+    return r;
+}
+
+pub fn genrand_u32(r: &mut Rng) -> u32 {
+    if r.mti >= 624 {
+        var kk = 0u32;
+        while kk < 227 {
+            let y = (r.mt[kk] & 0x80000000u32) | (r.mt[kk + 1] & 0x7fffffffu32);
+            var mag = 0u32;
+            if (y & 1) != 0 {
+                mag = 0x9908b0dfu32;
+            }
+            r.mt[kk] = r.mt[kk + 397] ^ (y >> 1) ^ mag;
+            kk += 1;
+        }
+        while kk < 623 {
+            let y = (r.mt[kk] & 0x80000000u32) | (r.mt[kk + 1] & 0x7fffffffu32);
+            var mag = 0u32;
+            if (y & 1) != 0 {
+                mag = 0x9908b0dfu32;
+            }
+            r.mt[kk] = r.mt[kk - 227] ^ (y >> 1) ^ mag;
+            kk += 1;
+        }
+        let y = (r.mt[623] & 0x80000000u32) | (r.mt[0] & 0x7fffffffu32);
+        var mag = 0u32;
+        if (y & 1) != 0 {
+            mag = 0x9908b0dfu32;
+        }
+        r.mt[623] = r.mt[396] ^ (y >> 1) ^ mag;
+        r.mti = 0;
+    }
+    var y = r.mt[r.mti];
+    r.mti += 1;
+    y ^= y >> 11;
+    y ^= (y << 7) & 0x9d2c5680u32;
+    y ^= (y << 15) & 0xefc60000u32;
+    y ^= y >> 18;
+    return y;
+}
+
+// random(): (a * 67108864.0 + b) * (1.0 / 9007199254740992.0)
+pub fn random(r: &mut Rng) -> f64 {
+    let a = genrand_u32(r) >> 5;
+    let b = genrand_u32(r) >> 6;
+    return (a as f64 * 67108864.0 + b as f64) * (1.0 / 9007199254740992.0);
+}
+
+// getrandbits(k), 0 < k <= 32
+pub fn getrandbits(r: &mut Rng, k: u32) -> u32 {
+    return genrand_u32(r) >> (32 - k);
+}
+
+// _randbelow_with_getrandbits(n), n > 0
+pub fn randbelow(r: &mut Rng, n: u32) -> u32 {
+    var k = 0u32;
+    var t = n;
+    while t > 0 {
+        k += 1;
+        t = t >> 1;
+    }
+    var x = getrandbits(r, k);
+    while x >= n {
+        x = getrandbits(r, k);
+    }
+    return x;
+}
+
+// shuffle(finishes): for i in reversed(range(1, len(x))): j = _randbelow(i + 1); swap
+fn shuffle_fins(r: &mut Rng, x: &mut Vec<Fin>) {
+    var i = x.len();
+    while i > 1 {
+        i -= 1;
+        let j = randbelow(r, i + 1);
+        x.swap(i, j);
+    }
+}
+

@@ -1457,20 +1457,32 @@ pub fn grade_onuri(task: &str, cand: Candidate, files: &[(String, String)], hidd
 
 fn grade_onuri_in(task: &str, cand: Candidate, files: &[(String, String)], hidden: bool) -> Grade {
     let cs = cases(task, hidden);
+    if let Some(e) = bad_layout(files, Lang::Onuri(cand)) {
+        return not_compiled(cs.len(), e);
+    }
     let package = !(files.len() == 1 && files[0].0 == "main.onu");
     let mut meter = Meter::new(task, cs.len());
     let mut g = if let Some(exe) = CASE_RUNNER.get() {
-        let dir = temp_dir();
+        let dir = match temp_dir() {
+            Ok(d) => d,
+            Err(e) => return harness_fault(false, 0, cs.len(), &e),
+        };
         // The child compiles a package from its directory and a single file from the file.
-        let file = if package {
+        let (file, written) = if package {
             let pkg = dir.join("pkg");
-            write_files(&pkg, files);
-            pkg
+            let w = write_files(&pkg, files);
+            (pkg, w)
         } else {
             let file = dir.join("main.onu");
-            std::fs::write(&file, &files[0].1).expect("write the submission");
-            file
+            let w = std::fs::write(&file, &files[0].1)
+                .map_err(|e| format!("cannot write {}: {e}", file.display()));
+            (file, w)
         };
+        // Before any of the program runs, so not the program's doing: a fault of the grader.
+        if let Err(e) = written {
+            let _ = std::fs::remove_dir_all(&dir);
+            return harness_fault(false, 0, cs.len(), &e);
+        }
         // Compile and check once, in a child, which writes the checked module for the cases'
         // children (ADR-0042 decision 9).
         let module = dir.join(MODULE_FILE);
@@ -2616,8 +2628,9 @@ fn not_started(status: std::process::ExitStatus) -> Option<String> {
 
 /// A fresh temp dir for one graded submission, made by this call: never one that already
 /// exists (another user's, or one made to swap the compiled module), and on Unix readable by
-/// this user only (mode 0700). A name that is taken is skipped (#209 item 4).
-fn temp_dir() -> std::path::PathBuf {
+/// this user only (mode 0700). A name that is taken is skipped (#209 item 4). An error, never
+/// a panic (#223 item 3): the caller says whose fault it is.
+fn temp_dir() -> Result<std::path::PathBuf, String> {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     for _ in 0..10_000 {
         let dir = std::env::temp_dir().join(format!(
@@ -2629,15 +2642,29 @@ fn temp_dir() -> std::path::PathBuf {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
         match b.create(&dir) {
-            Ok(()) => return dir,
+            Ok(()) => return Ok(dir),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => panic!("cannot make the temp dir {}: {e}", dir.display()),
+            Err(e) => return Err(format!("cannot make the temp dir {}: {e}", dir.display())),
         }
     }
-    panic!(
+    Err(format!(
         "no free temp dir name under {}",
         std::env::temp_dir().display()
-    )
+    ))
+}
+
+/// [`temp_dir`] with `files` written into it ([`write_files`]); on an error the dir is removed.
+fn temp_dir_with<N: AsRef<str>, B: AsRef<[u8]>>(
+    files: &[(N, B)],
+) -> Result<std::path::PathBuf, String> {
+    let dir = temp_dir()?;
+    match write_files(&dir, files) {
+        Ok(()) => Ok(dir),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            Err(e)
+        }
+    }
 }
 
 /// Grade a Rust submission (the reference for RFC-0001's comparison): compile it with `rustc`
@@ -2655,11 +2682,16 @@ pub fn grade_rust_files(task: &str, files: &[(String, String)], hidden: bool) ->
     let Some(src) = entry(files, "main.rs") else {
         return not_compiled(cs.len(), "the program has no `main.rs`".into());
     };
-    let dir = temp_dir();
-    write_files(&dir, files);
+    if let Some(e) = bad_layout(files, Lang::Rust) {
+        return not_compiled(cs.len(), e);
+    }
+    let dir = match temp_dir_with(files) {
+        Ok(d) => d,
+        Err(e) => return harness_fault(false, 0, cs.len(), &e),
+    };
     // `#![no_main]` goes on the first line so compiler messages and panics keep the
     // submission's line numbers; the runtime's C `main` calls the submission's `main`.
-    std::fs::write(dir.join("main.rs"), {
+    let written = std::fs::write(dir.join("main.rs"), {
         // A BOM or a shebang is only allowed at the very start, before `#![no_main]`.
         let src = src.strip_prefix('\u{feff}').unwrap_or(src);
         let (first, rest) = match src.split_once('\n') {
@@ -2669,8 +2701,11 @@ pub fn grade_rust_files(task: &str, files: &[(String, String)], hidden: bool) ->
         let nl = if first.is_empty() { "" } else { "\n" };
         format!("{first}{nl}#![no_main] {rest}\nmod pilot_rt;\nuse pilot_rt::host;\n")
     })
-    .expect("write submission");
-    std::fs::write(dir.join("pilot_rt.rs"), RUST_PRELUDE).expect("write runtime");
+    .and_then(|()| std::fs::write(dir.join("pilot_rt.rs"), RUST_PRELUDE));
+    if let Err(e) = written {
+        let _ = std::fs::remove_dir_all(&dir);
+        return harness_fault(false, 0, cs.len(), &format!("cannot write the crate: {e}"));
+    }
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
     let mut c = Command::new(&rustc);
     c.args([
@@ -2805,8 +2840,12 @@ fn compile_step(c: std::process::Command, dir: &std::path::Path) -> Compiled {
     if !on_path(c.get_program()) {
         return Compiled::Harness(format!("`{program}` is not installed (not on PATH)"));
     }
-    let errors = dir.join(".pilot-compile-stderr");
-    let err = std::fs::File::create(&errors).expect("create the compile's stderr file");
+    let errors = dir.join(COMPILE_STDERR);
+    // [`bad_layout`] keeps the program's files off this name: an error here is the grader's.
+    let err = match std::fs::File::create(&errors) {
+        Ok(f) => f,
+        Err(e) => return Compiled::Harness(format!("cannot create {}: {e}", errors.display())),
+    };
     let mut child = limited(c, limits)
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -2839,6 +2878,73 @@ fn entry<'f>(files: &'f [(String, String)], name: &str) -> Option<&'f str> {
         .map(|(_, s)| s.as_str())
 }
 
+/// The longest relative name of a submission's file, in bytes: far below `PATH_MAX` (4096)
+/// under any temp dir the grader makes, so a name the program chose never fails the write
+/// (#223, review of #258, N1).
+const MAX_NAME_BYTES: usize = 1024;
+
+/// The file the compile or check step's stderr goes to, in the dir of the program's files.
+const COMPILE_STDERR: &str = ".pilot-compile-stderr";
+
+/// What the grader writes next to a native program's files: `COMPILE_STDERR`, and for Python
+/// and TypeScript (whose cases run in a copy of those files) the runtime, the cases' `results`
+/// and `stderr`, and TypeScript's `package.json`.
+fn grader_files(lang: Lang) -> &'static [&'static str] {
+    match lang {
+        Lang::Rust => &[COMPILE_STDERR, "pilot_rt.rs"],
+        Lang::Python => &[COMPILE_STDERR, "pilot_rt.py", "results", "stderr"],
+        Lang::Ts => &[
+            COMPILE_STDERR,
+            "pilot_rt.ts",
+            "package.json",
+            "results",
+            "stderr",
+        ],
+        Lang::Onuri(_) => &[],
+    }
+}
+
+/// The error of a submission whose file layout the grader cannot write as it is, checked once
+/// before anything is written; the program's failure (not compiled), never a fault of the
+/// grader the program chose (#223 item 3; security review of #258, B1, B2, N1). Before, each
+/// of these was a panic (exit 101) or `harness_error`:
+/// - a name that is not UTF-8: [`load_submission`] reads it with U+FFFD in its place, so two
+///   names can become one (a file `a\xff.py` and a directory `a\xfe.py/`). A name with U+FFFD
+///   is refused, whatever its bytes were;
+/// - a name that is a directory of another name (`a.py` and `a.py/b.py`), as only such a
+///   merge can give;
+/// - a directory named like a file the grader writes there ([`grader_files`]);
+/// - a name longer than [`MAX_NAME_BYTES`].
+fn bad_layout(files: &[(String, String)], lang: Lang) -> Option<String> {
+    let names: std::collections::HashSet<&str> = files.iter().map(|(f, _)| f.as_str()).collect();
+    let ours = grader_files(lang);
+    for (f, _) in files {
+        if f.contains('\u{FFFD}') {
+            return Some(format!(
+                "`{f}`: a file name must be UTF-8 (and not hold U+FFFD)"
+            ));
+        }
+        if f.len() > MAX_NAME_BYTES {
+            return Some(format!(
+                "a file name longer than {MAX_NAME_BYTES} bytes: `{}…`",
+                &f[..f.floor_char_boundary(64)]
+            ));
+        }
+        for (i, _) in f.match_indices('/') {
+            let dir = &f[..i];
+            if names.contains(dir) {
+                return Some(format!("`{dir}` is both a file and the directory of `{f}`"));
+            }
+            if ours.contains(&dir) {
+                return Some(format!(
+                    "`{f}`: the grader writes a file `{dir}` there, so the program cannot have a directory of that name"
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// Every file of a submission, for [`flag`].
 fn all_sources(files: &[(String, String)]) -> String {
     files
@@ -2868,8 +2974,11 @@ const TS_STRIP: &str = "const fs = require('fs'), path = require('path'); \
 /// Write `files` into a fresh temp dir, run `cmd` there with stdin closed under the limits of
 /// a compile ([`compile_step`]), and remove the dir.
 fn check_step(files: &[(&str, Vec<u8>)], cmd: &str, args: &[&[&str]]) -> Compiled {
-    let dir = temp_dir();
-    write_files(&dir, files);
+    // Before any of the program runs, so not the program's doing: a fault of the grader.
+    let dir = match temp_dir_with(files) {
+        Ok(d) => d,
+        Err(e) => return Compiled::Harness(e),
+    };
     let mut r = Compiled::Yes;
     for a in args {
         let mut c = std::process::Command::new(cmd);
@@ -2883,15 +2992,22 @@ fn check_step(files: &[(&str, Vec<u8>)], cmd: &str, args: &[&[&str]]) -> Compile
     r
 }
 
-fn write_files<N: AsRef<str>, B: AsRef<[u8]>>(dir: &std::path::Path, files: &[(N, B)]) {
+/// Write `files` under `dir`. An error, never a panic (#223 item 3).
+fn write_files<N: AsRef<str>, B: AsRef<[u8]>>(
+    dir: &std::path::Path,
+    files: &[(N, B)],
+) -> Result<(), String> {
     for (name, bytes) in files {
         let path = dir.join(name.as_ref());
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create dir");
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot make {}: {e}", parent.display()))?;
         }
         // Read by the interpreter, never executed directly, so no ETXTBSY race.
-        std::fs::write(path, bytes).expect("write file");
+        std::fs::write(&path, bytes)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
+    Ok(())
 }
 
 /// Grade a Python submission (run with `python3 -I`; Python 3.9 or later). A syntax error counts
@@ -2906,6 +3022,9 @@ pub fn grade_python_files(task: &str, sub: &[(String, String)], hidden: bool) ->
     let cs = cases(task, hidden);
     if entry(sub, "main.py").is_none() {
         return not_compiled(cs.len(), "the program has no `main.py`".into());
+    }
+    if let Some(e) = bad_layout(sub, Lang::Python) {
+        return not_compiled(cs.len(), e);
     }
     let mut files: Vec<(&str, Vec<u8>)> = sub
         .iter()
@@ -2949,6 +3068,9 @@ pub fn grade_ts_files(task: &str, sub: &[(String, String)], hidden: bool) -> Gra
     let cs = cases(task, hidden);
     if entry(sub, "main.ts").is_none() {
         return not_compiled(cs.len(), "the program has no `main.ts`".into());
+    }
+    if let Some(e) = bad_layout(sub, Lang::Ts) {
+        return not_compiled(cs.len(), e);
     }
     let mut files: Vec<(&str, Vec<u8>)> = sub
         .iter()
@@ -3111,24 +3233,111 @@ static NATIVE_PIDNS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 /// `unshare`'s arguments for a case of a native submission: a new user namespace (no
 /// privilege needed), a new PID namespace whose first process is the program, a `/proc` of
-/// that namespace only, and the program killed when `unshare` dies (the grader kills `unshare`
-/// at the case's limit).
+/// that namespace only, and the program sent `SIGKILL` when `unshare` dies. The program can
+/// clear that signal (`prctl(PR_SET_PDEATHSIG, 0)`), so it is not what ends a case: at the
+/// case's limit the grader kills the program itself, then `unshare` ([`end_case`]).
 const UNSHARE_ARGS: [&str; 5] = ["--user", "--pid", "--fork", "--mount-proc", "--kill-child"];
 
 /// `c` run by `unshare` in a namespace of its own and a process group of its own, after
 /// [`isolate_native_runs_checked`]: a native program sees no process of the grader, so it
-/// cannot signal it (`kill(getppid())`, `kill(0)`, `kill(-1)`) nor write to its stdout through
-/// `/proc/<pid>/fd/1` (review round 2 of PR #216, ADR-0042 decision 12). Unchanged otherwise
+/// cannot signal it (`kill(getppid())`) nor write to its stdout through `/proc/<pid>/fd/1`
+/// (review round 2 of PR #216, ADR-0042 decision 12). The program starts a session of its own
+/// (`setsid`, which then becomes the program: it stays process 1), so `kill(0)` and `kill(-1)`
+/// reach only the case's processes; before, `kill(0)` also reached `unshare` (same process
+/// group), which could then die before the program (#223 item 4). Unchanged otherwise
 /// (library use, tests).
 fn own_pidns(c: std::process::Command) -> std::process::Command {
     if NATIVE_PIDNS.get().is_none() {
         return c;
     }
     let mut w = std::process::Command::new("unshare");
-    w.args(UNSHARE_ARGS).arg(c.get_program()).args(c.get_args());
+    w.args(UNSHARE_ARGS)
+        .arg("setsid")
+        .arg(c.get_program())
+        .args(c.get_args());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut w, 0);
     w
+}
+
+/// `kill(2)`, for [`end_case`]; declared here, as this crate uses no `libc`. It reads and
+/// writes no memory of this process, so any arguments are safe; `send` passes only a single
+/// process's id (never 0 or a negative id: a group, or every process).
+#[cfg(target_os = "linux")]
+mod signal {
+    unsafe extern "C" {
+        safe fn kill(pid: i32, sig: i32) -> i32;
+    }
+    pub const KILL: i32 = 9;
+    pub const STOP: i32 = if cfg!(any(target_arch = "mips", target_arch = "mips64")) {
+        23
+    } else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+        17
+    } else {
+        19
+    };
+    /// Send `sig` to the process `pid` only, never to the grader itself or its parent;
+    /// false if it was not sent (review of #258, N2).
+    pub fn send(pid: u32, sig: i32) -> bool {
+        if pid == std::process::id() || pid == std::os::unix::process::parent_id() {
+            return false;
+        }
+        match i32::try_from(pid) {
+            Ok(p) if p > 1 => kill(p, sig) == 0,
+            _ => false,
+        }
+    }
+}
+
+/// The state and the parent of process `pid` (`/proc/PID/stat`), if it is there.
+#[cfg(target_os = "linux")]
+fn proc_state(pid: &str) -> Option<(u8, u32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `PID (COMM) STATE PPID …`: COMM may hold spaces and parentheses, so after the last `)`.
+    let mut rest = stat[stat.rfind(')')? + 1..].split_ascii_whitespace();
+    let state = *rest.next()?.as_bytes().first()?;
+    Some((state, rest.next()?.parse().ok()?))
+}
+
+/// End a native case the grader cuts at its limit, and every process of it (#223 item 2):
+/// stop its `unshare` (stopped, it can neither fork the program nor reap it, so the program's
+/// id stays its own), kill each child of it (the program, process 1 of the case's PID
+/// namespace: the kernel then kills every other process there), then kill `unshare`.
+/// Killing `unshare` alone relied on `--kill-child`, a parent-death signal the program can
+/// clear; it then ran on after its case, outside the benchmark's bwrap (which ends it with the
+/// grade). Without [`isolate_native_runs_checked`], `child` is the program: it is killed.
+fn end_case(child: &mut std::process::Child) {
+    #[cfg(target_os = "linux")]
+    if NATIVE_PIDNS.get().is_some() && signal::send(child.id(), signal::STOP) {
+        let me = child.id().to_string();
+        let t = std::time::Instant::now();
+        while t.elapsed() < std::time::Duration::from_secs(2) {
+            match proc_state(&me) {
+                Some((b'R' | b'S' | b'D', _)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(1))
+                }
+                _ => break,
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir("/proc") {
+            for e in rd.flatten() {
+                let name = e.file_name();
+                let Some(pid) = name
+                    .to_str()
+                    .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+                else {
+                    continue;
+                };
+                if proc_state(pid).is_some_and(|(_, ppid)| ppid == child.id())
+                    && let Ok(p) = pid.parse()
+                {
+                    signal::send(p, signal::KILL);
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// For a binary that grades untrusted Rust, Python or TypeScript submissions: run each of
@@ -3138,13 +3347,17 @@ fn own_pidns(c: std::process::Command) -> std::process::Command {
 pub fn isolate_native_runs_checked() -> Result<(), String> {
     use std::io::Read;
     let fail = |why: String| format!("cannot isolate native runs: {why}");
-    // In the new namespace the shell is process 1 and `/proc` shows only that namespace.
+    // In the new namespace the shell is process 1, `/proc` shows only that namespace, and the
+    // shell leads its own session and process group (`setsid`, as [`own_pidns`] runs a case):
+    // fields 5 and 6 of its `stat`.
     let mut child = std::process::Command::new("unshare")
         .args(UNSHARE_ARGS)
         .args([
+            "setsid",
             "/bin/sh",
             "-c",
-            "[ $$ = 1 ] && [ \"$(cat /proc/1/comm)\" = sh ] && [ ! -e /proc/2 ] && echo ok",
+            "[ $$ = 1 ] && [ \"$(cat /proc/1/comm)\" = sh ] && [ ! -e /proc/2 ] \
+             && set -- $(cat /proc/1/stat) && [ \"$5 $6\" = '1 1' ] && echo ok",
         ])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -3162,7 +3375,7 @@ pub fn isolate_native_runs_checked() -> Result<(), String> {
             Ok(())
         }
         _ => Err(fail(
-            "a user and PID namespace of its own cannot be made here (`unshare --user --pid --mount-proc`)".into(),
+            "a user and PID namespace of its own, with a session of its own, cannot be made here (`unshare --user --pid --mount-proc`, `setsid`)".into(),
         )),
     }
 }
@@ -3187,14 +3400,18 @@ fn run_cases(
     let mut needed = vec![probe.get_program().to_os_string()];
     if NATIVE_PIDNS.get().is_some() {
         needed.push("unshare".into());
+        needed.push("setsid".into());
     }
     if let Some(p) = needed.iter().find(|p| !on_path(p)) {
         let why = format!("`{}` is not installed (not on PATH)", p.to_string_lossy());
         return harness_fault(true, 0, cs.len(), &why);
     }
     tally(task, cs, |_, input| {
-        let dir = temp_dir();
-        write_files(&dir, files);
+        // The same files were written for the check or the compile, so a failure here is a
+        // file system filled or changed since, which the program's earlier cases can do (the
+        // temp dir is shared): the case's error, as a result file the case cannot create
+        // ([`run_case`]), never a panic of the grader (#223 item 3).
+        let dir = temp_dir_with(files).map_err(|e| format!("the case could not be set up: {e}"))?;
         let key = keyed.then(key);
         let mut c = limited(own_pidns(cmd(&dir)), limits.limits);
         // `unshare` and the program in a process group of their own, as `own_pidns` gives.
@@ -3236,8 +3453,7 @@ fn run_case(
             break s;
         }
         if start.elapsed() > wait {
-            let _ = child.kill();
-            let _ = child.wait();
+            end_case(&mut child);
             return Err(if by_net {
                 wall_net_cut(wait)
             } else if limits.wall_is_net {
@@ -3761,6 +3977,62 @@ fn spec_for(spec: &str, cand: Candidate) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Files that cannot be written: `a` is a file, so `a/b` cannot be made.
+    const UNWRITABLE: [(&str, &[u8]); 2] = [("a", b"x"), ("a/b", b"y")];
+
+    /// #223 item 3: a file the grader cannot write is an error, never a panic, and the temp
+    /// dir it made for it is gone.
+    #[test]
+    fn a_file_the_grader_cannot_write_is_an_error() {
+        let files: [(&str, &[u8]); 2] = [("unwritable", b"x"), ("unwritable/b", b"y")];
+        let e = temp_dir_with(&files).unwrap_err();
+        assert!(e.contains("unwritable"), "{e}");
+        // Other tests make temp dirs too: none of this process holds this test's file.
+        let me = format!("onuri-pilot-{}-", std::process::id());
+        for d in std::fs::read_dir(std::env::temp_dir()).unwrap().flatten() {
+            if d.file_name().to_string_lossy().starts_with(&me) {
+                assert!(
+                    !d.path().join("unwritable").exists(),
+                    "{}",
+                    d.path().display()
+                );
+            }
+        }
+    }
+
+    /// #223 item 3: before any of the program runs (a check step), a fault of the grader.
+    #[test]
+    fn a_check_step_that_cannot_be_set_up_is_a_fault_of_the_grader() {
+        assert!(matches!(
+            check_step(&UNWRITABLE.map(|(n, b)| (n, b.to_vec())), "true", &[&[]]),
+            Compiled::Harness(_)
+        ));
+    }
+
+    /// #223 item 3: a case that cannot be set up (the program's earlier cases can fill the
+    /// temp dir) is that case's failure, `crashed`: not a panic, not a fault of the grader.
+    #[test]
+    fn a_case_that_cannot_be_set_up_is_the_cases_failure() {
+        let files = UNWRITABLE.map(|(n, b)| (n, b.to_vec()));
+        let cs = cases("router", false);
+        let g = run_cases(
+            "router",
+            &cs,
+            &files,
+            true,
+            native_case("router", Lang::Python),
+            |_| std::process::Command::new("true"),
+        );
+        assert!(g.compiled && !g.ok() && !g.harness_error, "{g:?}");
+        assert_eq!(g.failure, Some(Failure::Crashed), "{g:?}");
+        assert!(
+            g.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("could not be set up")),
+            "{g:?}"
+        );
+    }
 
     #[test]
     #[should_panic(expected = "exactly the subsections")]

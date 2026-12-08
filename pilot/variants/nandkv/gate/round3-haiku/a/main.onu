@@ -1,0 +1,89 @@
+// nandkv, the Haiku re-gate program (round 3) ported to Onuri (main.py): an iterative-deepening
+// search over MOVE/ERASE actions, run only when no slot is writable.
+//
+// Where Python raises out of main (no plan within the action limit), main returns Err, which
+// traps (the run fails, as the Python program's does).
+use pkg::reader;
+use pkg::reader::{Cmd, PUT, DEL, GET, SNAP, FREE, READ};
+use pkg::chip;
+use pkg::chip::{Act, Rec, VALUE, DELETE, NONE_ADDR};
+use pkg::store;
+use pkg::planner;
+use pkg::writer;
+
+fn write_addr(ch: &chip::Chip) -> Result<u32, u32> {
+    match chip::pick_write_address(ch) {
+        Some(a) => {
+            return Ok(a);
+        }
+        None => {
+            return Err(3);
+        }
+    }
+}
+
+#[entry]
+fn main() -> Result<(), u32> {
+    var words: Vec<u32> = Vec::new();
+    reader::read_words(&mut words);
+    let h = reader::read_header(&words);
+    var ch = chip::new_chip(h.p, h.s, h.w, h.m);
+    var st = store::new_store();
+    var wr = writer::new_writer();
+    var cmds: Vec<Cmd> = Vec::new();
+    reader::parse_commands(&words, &mut cmds)?;
+    let none: Vec<Act> = Vec::new();
+    for ci in 0..cmds.len() {
+        let c = cmds[ci];
+        let num = c.num;
+        let op = c.op;
+        let a = c.a;
+        let b = c.b;
+        if op == PUT {
+            var actions: Vec<Act> = Vec::new();
+            planner::make_room(&mut ch, &st, &mut actions)?;
+            let addr = write_addr(&ch)?;
+            writer::emit(&mut wr, &actions, true, addr);
+            chip::write(&mut ch, addr, Rec { kind: VALUE, key: a, value: b, num: num })?;
+            store::put(&mut st, a, b, num);
+        } else if op == DEL {
+            if st.current.contains_key(&a) {
+                var actions: Vec<Act> = Vec::new();
+                planner::make_room(&mut ch, &st, &mut actions)?;
+                let addr = write_addr(&ch)?;
+                writer::emit(&mut wr, &actions, true, addr);
+                chip::write(&mut ch, addr, Rec { kind: DELETE, key: a, value: 0, num: num })?;
+            } else {
+                writer::emit(&mut wr, &none, true, NONE_ADDR);
+            }
+            store::delete(&mut st, a);
+        } else if op == GET {
+            var addr = NONE_ADDR;
+            match st.current.get(&a) {
+                Some(cur) => {
+                    addr = chip::find(&ch, VALUE, a, cur.num);
+                }
+                None => {}
+            }
+            writer::emit(&mut wr, &none, true, addr);
+        } else if op == SNAP {
+            store::snapshot(&mut st);
+            writer::emit(&mut wr, &none, false, 0);
+        } else if op == FREE {
+            store::free(&mut st, a)?;
+            writer::emit(&mut wr, &none, false, 0);
+        } else if op == READ {
+            var addr = NONE_ADDR;
+            let entry0 = store::snap_get(&st, a, b)?;
+            match entry0 {
+                Some(entry) => {
+                    addr = chip::find(&ch, VALUE, b, entry.num);
+                }
+                None => {}
+            }
+            writer::emit(&mut wr, &none, true, addr);
+        }
+    }
+    writer::flush(&wr);
+    return Ok(());
+}

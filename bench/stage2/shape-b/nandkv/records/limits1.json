@@ -1,0 +1,298 @@
+{
+ "host": "pop-os",
+ "start": "2026-12-09T04:09:54+0900",
+ "runs": 5,
+ "max_load": 2.0,
+ "S": {
+  "rust": {
+   "S_us": 720.5,
+   "samples": 130,
+   "lowest_us": 644,
+   "highest_us": 907
+  },
+  "python": {
+   "S_us": 17314.5,
+   "samples": 130,
+   "lowest_us": 16632,
+   "highest_us": 22662
+  },
+  "ts": {
+   "S_us": 110353.5,
+   "samples": 130,
+   "lowest_us": 106592,
+   "highest_us": 126835
+  }
+ },
+ "tasks": {
+  "nandkv": {
+   "rust": {
+    "C_us": 1077,
+    "C_case": 10,
+    "per_case_us": [
+     775,
+     765,
+     811,
+     964,
+     927,
+     798,
+     877,
+     853,
+     891,
+     884,
+     1077,
+     954,
+     887,
+     865,
+     794,
+     833,
+     851,
+     789,
+     809,
+     878,
+     833,
+     815,
+     820,
+     814,
+     774,
+     830
+    ],
+    "peak_rss_kb": 2024,
+    "L_unrounded_s": 0.3572205,
+    "L_s": 1
+   },
+   "python": {
+    "C_us": 29379,
+    "C_case": 10,
+    "per_case_us": [
+     28109,
+     27966,
+     28391,
+     28849,
+     28652,
+     28434,
+     28421,
+     28208,
+     28225,
+     28743,
+     29379,
+     28266,
+     28983,
+     28225,
+     28030,
+     28884,
+     28287,
+     27984,
+     28116,
+     28181,
+     27966,
+     28295,
+     28178,
+     28347,
+     27973,
+     28212
+    ],
+    "peak_rss_kb": 12152,
+    "L_unrounded_s": 12.0818145,
+    "L_s": 13
+   },
+   "ts": {
+    "C_us": 144939,
+    "C_case": 15,
+    "per_case_us": [
+     139702,
+     139629,
+     139805,
+     140662,
+     141402,
+     141990,
+     141819,
+     140722,
+     142984,
+     142088,
+     144256,
+     141606,
+     141601,
+     141558,
+     139956,
+     144939,
+     143188,
+     141596,
+     142512,
+     144501,
+     143201,
+     138175,
+     142534,
+     140353,
+     143983,
+     143629
+    ],
+    "peak_rss_kb": 73840,
+    "L_unrounded_s": 34.6958535,
+    "L_s": 35
+   }
+  }
+ },
+ "rounds": [
+  {
+   "task": "nandkv",
+   "lang": "rust",
+   "round": 0,
+   "load_before": 1.88,
+   "load_after": 2.21,
+   "kept": false
+  },
+  {
+   "task": "nandkv",
+   "lang": "rust",
+   "round": 0,
+   "load_before": 1.94,
+   "load_after": 1.94,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "rust",
+   "round": 1,
+   "load_before": 1.94,
+   "load_after": 1.94,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "rust",
+   "round": 2,
+   "load_before": 1.94,
+   "load_after": 1.94,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "rust",
+   "round": 3,
+   "load_before": 1.94,
+   "load_after": 1.94,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "rust",
+   "round": 4,
+   "load_before": 1.94,
+   "load_after": 1.94,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "python",
+   "round": 0,
+   "load_before": 1.94,
+   "load_after": 1.94,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "python",
+   "round": 1,
+   "load_before": 1.94,
+   "load_after": 2.11,
+   "kept": false
+  },
+  {
+   "task": "nandkv",
+   "lang": "python",
+   "round": 1,
+   "load_before": 1.94,
+   "load_after": 1.94,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "python",
+   "round": 2,
+   "load_before": 1.94,
+   "load_after": 1.94,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "python",
+   "round": 3,
+   "load_before": 1.94,
+   "load_after": 1.94,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "python",
+   "round": 4,
+   "load_before": 1.94,
+   "load_after": 1.94,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "ts",
+   "round": 0,
+   "load_before": 1.94,
+   "load_after": 1.87,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "ts",
+   "round": 1,
+   "load_before": 1.87,
+   "load_after": 2.05,
+   "kept": false
+  },
+  {
+   "task": "nandkv",
+   "lang": "ts",
+   "round": 1,
+   "load_before": 1.89,
+   "load_after": 1.98,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "ts",
+   "round": 2,
+   "load_before": 1.98,
+   "load_after": 2.06,
+   "kept": false
+  },
+  {
+   "task": "nandkv",
+   "lang": "ts",
+   "round": 2,
+   "load_before": 1.98,
+   "load_after": 1.9,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "ts",
+   "round": 3,
+   "load_before": 1.9,
+   "load_after": 2.38,
+   "kept": false
+  },
+  {
+   "task": "nandkv",
+   "lang": "ts",
+   "round": 3,
+   "load_before": 1.89,
+   "load_after": 1.98,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "ts",
+   "round": 4,
+   "load_before": 1.98,
+   "load_after": 1.9,
+   "kept": true
+  }
+ ],
+ "end": "2026-12-09T04:19:59+0900"
+}

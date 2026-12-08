@@ -1,0 +1,250 @@
+// pkg::chip: the simulated flash chip (chip.py). A state is every page's records (slot `j` of
+// page `p` at pg[p * 6 + j], filled from slot 0, empty slots 0), its fill and its erase count.
+use pkg::store::Sets;
+
+pub const NONE: u32 = 4294967295;
+
+pub struct State {
+    pg: [u32; 72],
+    len: [u32; 12],
+    cnt: [u32; 12],
+}
+
+// Up to M actions of a plan: action i is a[3i..3i+3]: (1, a, b) MOVE or (2, p, 0) ERASE.
+pub struct Acts {
+    n: u32,
+    a: [u32; 24],
+}
+
+// A list of record numbers (at most one page's worth).
+pub struct Recs {
+    n: u32,
+    r: [u32; 6],
+}
+
+pub struct Ctx {
+    p: u32,
+    s: u32,
+    w: u32,
+    m: u32,
+    rk: Vec<u32>,
+    rv: Vec<bool>,
+}
+
+// Scratch marks for set-like scans: an entry equal to `gen` is "in the set".
+pub struct Marks {
+    gen: u32,
+    stamp: Vec<u32>,
+    stamp2: Vec<u32>,
+    kstamp: Vec<u32>,
+    kbest: Vec<u32>,
+    keys: Vec<u32>,
+}
+
+pub fn empty_state() -> State {
+    return State { pg: [0u32; 72], len: [0u32; 12], cnt: [0u32; 12] };
+}
+
+pub fn no_acts() -> Acts {
+    return Acts { n: 0, a: [0u32; 24] };
+}
+
+pub fn new_marks() -> Marks {
+    var m = Marks { gen: 0, stamp: Vec::new(), stamp2: Vec::new(), kstamp: Vec::new(), kbest: Vec::new(), keys: Vec::new() };
+    for i in 0..256u32 {
+        m.stamp.push(0);
+        m.stamp2.push(0);
+        m.kstamp.push(0);
+        m.kbest.push(0);
+    }
+    return m;
+}
+
+pub fn push_act(x: &mut Acts, kind: u32, a: u32, b: u32) {
+    let i = x.n * 3;
+    x.a[i] = kind;
+    x.a[i + 1] = a;
+    x.a[i + 2] = b;
+    x.n += 1;
+}
+
+pub fn append(x: &mut Acts, y: &Acts) {
+    for i in 0..y.n {
+        push_act(x, y.a[i * 3], y.a[i * 3 + 1], y.a[i * 3 + 2]);
+    }
+}
+
+// Every needed record is present, and no deleted key's newest record is a value record.
+pub fn valid(cx: &Ctx, mk: &mut Marks, st: &State, sets: &Sets) -> bool {
+    mk.gen += 1;
+    let g = mk.gen;
+    for p in 0..cx.p {
+        for j in 0..st.len[p] {
+            mk.stamp[st.pg[p * 6 + j]] = g;
+        }
+    }
+    for i in 0..sets.nneed {
+        if mk.stamp[sets.need[i]] != g {
+            return false;
+        }
+    }
+    if sets.ndele > 0 {
+        mk.keys.clear();
+        for p in 0..cx.p {
+            for j in 0..st.len[p] {
+                let n = st.pg[p * 6 + j];
+                let k = cx.rk[n];
+                if sets.dele[k] {
+                    if mk.kstamp[k] != g {
+                        mk.kstamp[k] = g;
+                        mk.kbest[k] = n;
+                        mk.keys.push(k);
+                    } else if mk.kbest[k] < n {
+                        mk.kbest[k] = n;
+                    }
+                }
+            }
+        }
+        for i in 0..mk.keys.len() {
+            let k = mk.keys[i];
+            if cx.rv[mk.kbest[k]] {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+pub fn wear_ok_erase(cx: &Ctx, st: &State, v: u32) -> bool {
+    var hi = 0u32;
+    var lo = 4294967295u32;
+    for p in 0..cx.p {
+        var c = st.cnt[p];
+        if p == v {
+            c += 1;
+        }
+        if c > hi {
+            hi = c;
+        }
+        if c < lo {
+            lo = c;
+        }
+    }
+    return hi - lo <= cx.w;
+}
+
+// The records on page v that must be copied elsewhere before v can be erased, sorted; false if
+// v cannot be erased at all (a delete record that must stay is missing).
+pub fn must_move(cx: &Ctx, mk: &mut Marks, st: &State, v: u32, sets: &Sets, out: &mut Recs) -> bool {
+    out.n = 0;
+    mk.gen += 1;
+    let off = mk.gen;
+    for p in 0..cx.p {
+        if p != v {
+            for j in 0..st.len[p] {
+                mk.stamp[st.pg[p * 6 + j]] = off;
+            }
+        }
+    }
+    // on_v, without repeats
+    mk.gen += 1;
+    let onv = mk.gen;
+    for j in 0..st.len[v] {
+        let n = st.pg[v * 6 + j];
+        if mk.stamp2[n] != onv {
+            mk.stamp2[n] = onv;
+            if sets.isneed[n] && mk.stamp[n] != off {
+                out.r[out.n] = n;
+                out.n += 1;
+            }
+        }
+    }
+    if sets.ndele > 0 {
+        // the keys on v that are deleted
+        mk.gen += 1;
+        let kg = mk.gen;
+        mk.keys.clear();
+        for j in 0..st.len[v] {
+            let k = cx.rk[st.pg[v * 6 + j]];
+            if sets.dele[k] && mk.kstamp[k] != kg {
+                mk.kstamp[k] = kg;
+                mk.keys.push(k);
+            }
+        }
+        let nk = mk.keys.len();
+        if nk > 0 {
+            let base = out.n;
+            for ki in 0..nk {
+                let k = mk.keys[ki];
+                // newest value and delete records of k in remain (off and the moves so far)
+                var mv = 0u32;
+                var md = 0u32;
+                for p in 0..cx.p {
+                    if p != v {
+                        for j in 0..st.len[p] {
+                            let n = st.pg[p * 6 + j];
+                            if cx.rk[n] == k {
+                                if cx.rv[n] {
+                                    if n > mv {
+                                        mv = n;
+                                    }
+                                } else if n > md {
+                                    md = n;
+                                }
+                            }
+                        }
+                    }
+                }
+                for i in 0..base {
+                    let n = out.r[i];
+                    if cx.rk[n] == k {
+                        if cx.rv[n] {
+                            if n > mv {
+                                mv = n;
+                            }
+                        } else if n > md {
+                            md = n;
+                        }
+                    }
+                }
+                if mv != 0 && md < mv {
+                    var best = 0u32;
+                    for j in 0..st.len[v] {
+                        let n = st.pg[v * 6 + j];
+                        if cx.rk[n] == k && !cx.rv[n] && n > mv && n > best {
+                            best = n;
+                        }
+                    }
+                    if best == 0 {
+                        return false;
+                    }
+                    out.r[out.n] = best;
+                    out.n += 1;
+                }
+            }
+        }
+    }
+    // sort
+    for i in 1..out.n {
+        let x = out.r[i];
+        var j = i;
+        while j > 0 && out.r[j - 1] > x {
+            out.r[j] = out.r[j - 1];
+            j -= 1;
+        }
+        out.r[j] = x;
+    }
+    return true;
+}
+
+// The first slot holding record `num`, or NONE.
+pub fn find_slot(cx: &Ctx, st: &State, num: u32) -> u32 {
+    for p in 0..cx.p {
+        for j in 0..st.len[p] {
+            if st.pg[p * 6 + j] == num {
+                return p * cx.s + j;
+            }
+        }
+    }
+    return NONE;
+}

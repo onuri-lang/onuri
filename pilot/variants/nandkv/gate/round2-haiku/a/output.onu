@@ -1,0 +1,28 @@
+// pkg::output: collecting the output words (output.py).
+use pkg::chip::Act;
+
+extern fn output(v: u32);
+
+pub fn add(words: &mut Vec<u32>, actions: &Vec<Act>, result: Option<u32>) {
+    words.push(actions.len());
+    for i in 0..actions.len() {
+        let x = actions[i];
+        words.push(x.kind);
+        words.push(x.a);
+        if x.kind == 1 {
+            words.push(x.b);
+        }
+    }
+    match result {
+        Some(r) => {
+            words.push(r);
+        }
+        None => {}
+    }
+}
+
+pub fn emit(words: &Vec<u32>) {
+    for i in 0..words.len() {
+        output(words[i]);
+    }
+}
