@@ -11,6 +11,7 @@ pub static TASK: Task = Task {
     expected,
     trace: None,
     no_heap: false,
+    contract: None,
 };
 
 const CAP: u64 = 1_000_000;

@@ -11,6 +11,7 @@ pub static TASK: Task = Task {
     expected: calc,
     trace: None,
     no_heap: false,
+    contract: None,
 };
 
 /// Whether a case is within the limits the task text states.

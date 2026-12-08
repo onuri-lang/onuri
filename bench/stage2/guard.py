@@ -32,6 +32,13 @@ Usage:
            [--lang onuri,rust,python,ts] [--probe | --mini-guard]
            [--reuse EARLIER_DIR [--reuse-onuri-rev REV] [--reuse-harness-rev REV]]
            [--token-file FILE | --fake-agent DIR] TASK...
+  guard.py recheck --out DIR --task TASK --checker-version V --grader FIXED_GRADER_BIN
+
+`recheck` (ADR-0056 decision 6 rule 1): after a contract checker is fixed, every attempt of TASK
+in DIR, in every language, is checked again from its saved outputs under the fixed checker (no
+program runs), only that version is tallied, and the verdict is given again. Run it on each
+model's directory. A held attempt (a checker faulted on one of its cases) is never run again:
+it waits, untallied, for this.
 
 Each TASK is `public:<name>` (graded and prompted with `pilot`) or `hidden:<name>` (with
 `bench-hidden`), a build or a maintenance task: a maintenance task is one whose prompt has the
@@ -158,8 +165,25 @@ def sandbox(*args, check=True):
 
 def untallied(r):
     """Whether attempt record `r` is not a result: the runner broke, or the harness could not
-    finish its final grade (`final_ok` null)."""
+    finish its final grade (`final_ok` null), or the final grade is held (a contract checker
+    faulted on a case, ADR-0056 decision 6: `final_ok` null too)."""
     return "error" in r or r.get("final_ok") is None
+
+
+def held(r):
+    """Whether attempt record `r`'s final grade is held (ADR-0056 decision 6): neither a pass nor
+    a failure, and not run again: `guard.py recheck` checks its saved outputs under the fixed
+    checker, with every other attempt of the task."""
+    return "error" not in r and r.get("final_ok") is None and "final" in (r.get("held") or [])
+
+
+def held_note(results, label):
+    """The verdict text's note on held attempts, or ''."""
+    hs = [label(r) for r in results if held(r)]
+    if not hs:
+        return ""
+    return (f"; held for a recheck under a fixed checker, not run again (ADR-0056 decision 6): "
+            f"{', '.join(hs)}")
 
 
 def verdict_of(results):
@@ -184,7 +208,8 @@ def verdict_of(results):
             parts.append(f"the runner failed on {', '.join(errors)}")
         if harness:
             parts.append(f"the grader did not finish on {', '.join(harness)}")
-        verdict = f"incomplete: {'; '.join(parts)} (harness failures, not counted as failed)"
+        verdict = (f"incomplete: {'; '.join(parts)} (harness failures, not counted as failed)"
+                   + held_note(results, lambda r: r["task"]))
     elif passed == len(results):
         verdict = "ceiling: make the tasks harder and run the guard again"
     elif passed == 0:
@@ -259,7 +284,8 @@ def probe_verdict(results, tasks):
                     "failed: flag_sensitive once complete")
         out.update(verdict="incomplete", verdict_if_complete=settled, verdict_ordinary=ordinary,
                    verdict_if_flagged_fail=flagged,
-                   text=(f"incomplete: no result for {', '.join(bad)} (harness failures, not tallied; "
+                   text=(f"incomplete: no result for {', '.join(bad)}{held_note(results, attempt_label)} "
+                         "(harness failures, not tallied; "
                          "grade or run them again after a fix)" + note))
         return out
     word = probe_verdict_word(len(sep), new_passed, new_total)
@@ -409,7 +435,8 @@ def mini_verdict(results):
         settled = o if o is not None and o == f else None
         out.update(verdict="incomplete", verdict_if_complete=settled, verdict_ordinary=o, verdict_if_flagged_fail=f,
                    text=(f"incomplete: no result for {', '.join(bad)} (harness failures, not tallied; run them "
-                         "again after a fix)" + (f"; the others already decide: {settled}" if settled else "")))
+                         "again after a fix)" + held_note(results, attempt_label)
+                         + (f"; the others already decide: {settled}" if settled else "")))
         return out
     word, flagged = words(results)
     out.update(verdict=word, text=MINI_TEXT[word], verdict_ordinary=word, verdict_if_flagged_fail=flagged)
@@ -752,6 +779,9 @@ def attempt_record(base, agent, fin, chk, wall_s, acted=True):
         "load_before_final": (fin.get("final_detail") or {}).get("load_before"),
         "wall_net_regraded": "final_before_regrade" in fin,
         "wall_net_regrade_skipped": bool((fin.get("wall_net_regrade") or {}).get("skipped")),
+        # ADR-0056 decision 6: the held grades and the contract checker's version.
+        "held": fin.get("held") or [],
+        "checker_version": fin.get("checker_version") or (fin.get("final_detail") or {}).get("checker_version"),
     })
     if agent.get("fake"):
         return r
@@ -1299,7 +1329,90 @@ def say(text):
     CONSOLE.say(text, err=True)
 
 
+RECHECKED = ("final_ok", "first_try_ok", "failure_kind", "first_try_failure_kind", "harness_failure", "held",
+             "checker_version")
+
+
+def recheck(summary, out, task, version, grader, run=None):
+    """ADR-0056 decision 6 rule 1: after a contract checker fix, every attempt of `task` in the
+    guard directory `out` (every language; run it on each model's directory) is checked again
+    from its saved outputs under the fixed checker (`grader`, version `version`), and only that
+    version is tallied. No program runs. Each record keeps what it was in `recheck_of`; an
+    attempt that cannot be rechecked (its directory is not here, or the recheck failed) is
+    untallied (`error`), so no tally mixes two checker versions. Then the verdict is given
+    again (`summarize`). `run(attempt)` runs `sandbox.py recheck` (tests replace it)."""
+    results = summary["attempts"]
+    mine = [r for r in results if r["task"] == task]
+    if not mine:
+        sys.exit(f"no attempt of {task} in {out}")
+    run = run or (lambda adir: sandbox("recheck", adir, "--checker-version", version, "--grader", grader))
+    for r in mine:
+        before = {k: r.get(k) for k in RECHECKED}
+        adir = attempt_dir_of(out, r)
+        if adir is None or not os.path.isfile(os.path.join(adir, "final.json")):
+            r.update(recheck_of=before, final_ok=None, error=f"not rechecked under checker {version}: "
+                     "its attempt directory is not in this guard directory")
+            continue
+        try:
+            run(adir)
+            with open(os.path.join(adir, "final.json")) as f:
+                fin = json.load(f)
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - one bad recheck is untallied, not fatal
+            r.update(recheck_of=before, final_ok=None, error=f"not rechecked under checker {version}: "
+                     f"{type(e).__name__}: {e}"[:500])
+            continue
+        new = {
+            "final_ok": fin["final_ok"],
+            "first_try_ok": fin["first_try_ok"],
+            "failure_kind": fin.get("final_failure_kind"),
+            "first_try_failure_kind": fin.get("first_try_failure_kind"),
+            "harness_failure": fin.get("harness_failure"),
+            "held": fin.get("held") or [],
+            "checker_version": fin.get("checker_version"),
+        }
+        if "error" in r and "graded_final_ok" in r:
+            # A runner error keeps its grade apart, untallied (`attempt_record`).
+            r.update(graded_final_ok=new["final_ok"], graded_first_try_ok=new["first_try_ok"],
+                     graded_failure_kind=new["failure_kind"], checker_version=version, recheck_of=before)
+        else:
+            r.update(new, recheck_of=before)
+    summary.setdefault("rechecks", []).append({
+        "task": task, "checker_version": version, "grader": grader, "grader_sha256": sha256_file(grader),
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "attempts": len(mine)})
+    ref = {}
+    if summary.get("mode") == "probe":
+        try:
+            with open(os.path.join(out, "reference_steps.json")) as f:
+                ref = json.load(f)
+        except (OSError, ValueError):
+            ref = {}
+    return summarize(summary, results, out, ref)
+
+
+def recheck_main(argv):
+    """`guard.py recheck --out DIR --task T --checker-version V --grader BIN`."""
+    ap = argparse.ArgumentParser(prog="guard.py recheck", description=recheck.__doc__)
+    ap.add_argument("--out", required=True, help="the guard directory (its guard.json and attempts)")
+    ap.add_argument("--task", required=True)
+    ap.add_argument("--checker-version", required=True)
+    ap.add_argument("--grader", required=True, help="the grader built at the fixed checker")
+    a = ap.parse_args(argv)
+    out = os.path.realpath(a.out)
+    try:
+        with open(os.path.join(out, "guard.json")) as f:
+            summary = json.load(f)
+    except (OSError, ValueError) as e:
+        sys.exit(f"{out}: no guard.json ({type(e).__name__})")
+    CONSOLE.hidden = sorted({r["task"] for r in summary.get("attempts", []) if r.get("kind") == "hidden"})
+    CONSOLE.path = os.path.join(out, "guard.log")
+    CONSOLE.log(f"guard.py recheck {' '.join(argv)}")
+    recheck(summary, out, a.task, a.checker_version, os.path.realpath(a.grader))
+    return 0
+
+
 def main():
+    if sys.argv[1:2] == ["recheck"]:
+        return recheck_main(sys.argv[2:])
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("tasks", nargs="+")
     ap.add_argument("--out", required=True, help="outside the onuri checkout; copy it into the harness after")

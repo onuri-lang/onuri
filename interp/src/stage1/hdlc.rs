@@ -11,6 +11,7 @@ pub static TASK: Task = Task {
     expected: hdlc,
     trace: None,
     no_heap: false,
+    contract: None,
 };
 
 const FLAG: u32 = 0x7E;

@@ -65,11 +65,32 @@ pub struct Grade {
     /// run, or its process died before it reported). Empty for the other languages. What the
     /// step pool was charged, and what the third 4c computation reads (ADR-0054 decision 3).
     pub steps: Vec<Option<u64>>,
+    /// Contract-graded tasks (ADR-0056 decision 6 rule 3): the cases whose check faulted (the
+    /// checker panicked, or took more than `bench::CHECK_LIMIT_SECS`). Each is a harness fault
+    /// of its own case only: the grade goes on. A grade with any is **held**: never `ok`, and
+    /// neither a pass nor a failure of the program, until it is checked again from its saved
+    /// outputs under a fixed checker version ([`regrade_outcome`]).
+    pub held: Vec<usize>,
+    /// Contract-graded tasks: the version of the checker the outputs were checked under.
+    pub checker: Option<&'static str>,
+    /// Contract-graded tasks: every case's output as the program gave it (or its run's error),
+    /// in the saved-outputs format ([`SAVED_MAGIC`]), so the grade can be checked again without
+    /// running the program (ADR-0056 decision 6 rule 3). `None` for byte-match tasks.
+    pub outputs: Option<String>,
 }
 
 impl Grade {
     pub fn ok(&self) -> bool {
-        self.compiled && self.passed == self.total && !self.over_time && !self.harness_error
+        self.compiled
+            && self.passed == self.total
+            && !self.over_time
+            && !self.harness_error
+            && self.held.is_empty()
+    }
+
+    /// Whether the grade is held for a regrade (ADR-0056 decision 6 rule 3).
+    pub fn is_held(&self) -> bool {
+        !self.held.is_empty()
     }
 }
 
@@ -492,8 +513,9 @@ fn tally(
 ) -> Grade {
     let _net = NetClock::start();
     let visible = visible_count(task);
-    let (mut passed, mut error, mut detail) = (0, None, None);
-    let (mut failure, mut wall_net) = (None, false);
+    let contract = contract_of(task);
+    let mut saved = contract.map(|c| Saved::new(task, c.version, cs.len() > visible, cs.len()));
+    let mut count = Count::default();
     let subset = SUBSET.with(|s| s.borrow().clone());
     let order: Vec<usize> = match &subset {
         None => (0..cs.len()).collect(),
@@ -501,6 +523,11 @@ fn tally(
             let mut keep: Vec<(std::time::Duration, usize)> = (0..cs.len())
                 .filter(|&k| !(s.skip)(&cs[k]))
                 .map(|k| {
+                    // A contract task has no reference output to time: its cases keep their
+                    // order.
+                    if contract.is_some() {
+                        return (std::time::Duration::ZERO, k);
+                    }
                     let t = std::time::Instant::now();
                     expected(task, &cs[k]);
                     (t.elapsed(), k)
@@ -521,7 +548,7 @@ fn tally(
             break;
         }
         if past_grade_deadline() {
-            return over_time(true, passed, cs.len());
+            return over_time(true, count.passed, cs.len());
         }
         ran += 1;
         let input = &cs[k];
@@ -535,63 +562,123 @@ fn tally(
         };
         // A case cut short by the grade's deadline is not the program's failure.
         if result.is_err() && past_grade_deadline() {
-            return over_time(true, passed, cs.len());
+            return over_time(true, count.passed, cs.len());
         }
         // A fault of the grader is not the program's failure either.
         if let Err(e) = &result
             && let Some(why) = e.strip_prefix(HARNESS)
         {
-            return harness_fault(true, passed, cs.len(), why);
+            return harness_fault(true, count.passed, cs.len(), why);
         }
-        let want = expected(task, input);
-        let want_trace = want_trace(task, input, &want);
         let kind = match &result {
             Err(e) => Failure::of_error(e),
             Ok(_) => Failure::WrongOutput,
         };
         let runtime = result.is_err();
-        let problem = match result {
-            Err(e) => Some(e),
-            Ok(r) if r.output != want => Some(format!(
-                "case {k}: output {:?}, expected {want:?}",
-                r.output
-            )),
-            Ok(r) if want_trace.as_ref().is_some_and(|t| *t != r.trace) => Some(match task {
-                "handles" => format!(
-                    "case {k}: a file was not closed inside `archive` (close/output order {:?})",
-                    r.trace
-                ),
-                "relay" => format!(
-                    "case {k}: the connection was not opened, used and closed inside `finish` in order (trace {:?})",
-                    r.trace
-                ),
-                _ => format!(
-                    "case {k}: outputs, opens, sends and closes came in the wrong order (trace {:?})",
-                    r.trace
-                ),
-            }),
-            Ok(r)
-                if r.heap_ops > 0
-                    && crate::bench::find(task)
-                        .map_or(!matches!(task, "handles" | "budget"), |t| t.no_heap) =>
-            {
-                Some(format!("case {k}: uses the heap"))
+        let problem = if let (Some(c), Some(saved)) = (contract, saved.as_mut()) {
+            // A contract-graded task (ADR-0056 decision 6): the output is saved, then checked.
+            match result {
+                Err(e) => {
+                    saved.failed(k, input, &e);
+                    Some(e)
+                }
+                Ok(r) => {
+                    let t = std::time::Instant::now();
+                    let (verdict, max) = check_output(c, input, &r.output);
+                    // The check is the harness's time: it counts toward the grade's deadline,
+                    // never toward the cases' net (decision 6 rule 3).
+                    extend_net(t.elapsed());
+                    saved.ran(k, input, &r.output, max);
+                    match contract_problem(k, &r.output, verdict) {
+                        Ok(p) => p,
+                        Err(why) => {
+                            // A fault of the checker fails only this case, as the harness's;
+                            // the grade goes on and is held.
+                            count.hold(k, visible, &why);
+                            failed += 1;
+                            continue;
+                        }
+                    }
+                }
             }
-            Ok(r) if task == "checksum" && r.byte_copies > 0 => {
-                Some(format!("case {k}: copies bytes"))
+        } else {
+            let want = expected(task, input);
+            let want_trace = want_trace(task, input, &want);
+            match result {
+                Err(e) => Some(e),
+                Ok(r) if r.output != want => Some(format!(
+                    "case {k}: output {:?}, expected {want:?}",
+                    r.output
+                )),
+                Ok(r) if want_trace.as_ref().is_some_and(|t| *t != r.trace) => Some(match task {
+                    "handles" => format!(
+                        "case {k}: a file was not closed inside `archive` (close/output order {:?})",
+                        r.trace
+                    ),
+                    "relay" => format!(
+                        "case {k}: the connection was not opened, used and closed inside `finish` in order (trace {:?})",
+                        r.trace
+                    ),
+                    _ => format!(
+                        "case {k}: outputs, opens, sends and closes came in the wrong order (trace {:?})",
+                        r.trace
+                    ),
+                }),
+                Ok(r)
+                    if r.heap_ops > 0
+                        && crate::bench::find(task)
+                            .map_or(!matches!(task, "handles" | "budget"), |t| t.no_heap) =>
+                {
+                    Some(format!("case {k}: uses the heap"))
+                }
+                Ok(r) if task == "checksum" && r.byte_copies > 0 => {
+                    Some(format!("case {k}: copies bytes"))
+                }
+                Ok(_) => None,
             }
-            Ok(_) => None,
         };
         failed += problem.is_some() as usize;
+        count.case(k, visible, problem, kind, runtime);
+    }
+    let mut g = count.grade(ran);
+    g.checker = contract.map(|c| c.version);
+    g.outputs = saved.map(Saved::finish);
+    g
+}
+
+/// What the cases of a grade gave so far: [`tally`]'s count, and a regrade's
+/// ([`regrade_outputs`]).
+#[derive(Default)]
+struct Count {
+    passed: usize,
+    error: Option<String>,
+    detail: Option<String>,
+    failure: Option<Failure>,
+    wall_net: bool,
+    held: Vec<usize>,
+    held_error: Option<String>,
+    held_detail: Option<String>,
+}
+
+impl Count {
+    /// Case `k` (visible if below `visible`) passed (`problem` is `None`) or failed.
+    fn case(
+        &mut self,
+        k: usize,
+        visible: usize,
+        problem: Option<String>,
+        kind: Failure,
+        runtime: bool,
+    ) {
         if problem.is_some() {
-            failure.get_or_insert(kind);
-            wall_net |= kind == Failure::WallNet;
+            self.failure.get_or_insert(kind);
+            self.wall_net |= kind == Failure::WallNet;
         }
         match problem {
-            None => passed += 1,
-            Some(p) if error.is_none() => {
+            None => self.passed += 1,
+            Some(p) if self.error.is_none() => {
                 // Visible cases are in the task text; hidden ones must not leak their data.
-                error = Some(if k < visible {
+                self.error = Some(if k < visible {
                     p.clone()
                 } else {
                     let kind = if runtime {
@@ -601,24 +688,461 @@ fn tally(
                     };
                     format!("a hidden test case failed ({kind})")
                 });
-                detail = Some(p);
+                self.detail = Some(p);
             }
             Some(_) => {}
         }
     }
-    Grade {
-        compiled: true,
-        error,
-        detail,
-        passed,
-        total: ran,
-        over_time: false,
-        harness_error: false,
-        failure,
-        wall_net,
-        flags: Vec::new(),
-        steps: Vec::new(),
+
+    /// Case `k`'s check faulted (`why`): a harness fault of that case only, and the grade is
+    /// held (ADR-0056 decision 6 rule 3). The agent sees the program's own failures first; a
+    /// hidden case's fault says nothing of its data.
+    fn hold(&mut self, k: usize, visible: usize, why: &str) {
+        self.held.push(k);
+        if self.held_error.is_none() {
+            self.held_error = Some(if k < visible {
+                format!(
+                    "case {k}: the grader's checker failed on this case ({why}); a fault of the harness, not a result of the program: the grade is held for a regrade"
+                )
+            } else {
+                "a hidden test case could not be checked (a fault of the harness, not a result of the program): the grade is held for a regrade".into()
+            });
+            self.held_detail = Some(format!("{CHECKER_FAULT}case {k}: {why}"));
+        }
     }
+
+    fn grade(self, ran: usize) -> Grade {
+        Grade {
+            compiled: true,
+            error: self.error.or(self.held_error),
+            detail: self.detail.or(self.held_detail),
+            passed: self.passed,
+            total: ran,
+            over_time: false,
+            harness_error: false,
+            failure: self.failure,
+            wall_net: self.wall_net,
+            flags: Vec::new(),
+            steps: Vec::new(),
+            held: self.held,
+            checker: None,
+            outputs: None,
+        }
+    }
+}
+
+/// The start of the detail of a case whose check faulted (ADR-0056 decision 6 rule 3).
+const CHECKER_FAULT: &str = "checker fault: ";
+
+/// The contract of `task`, if it is contract-graded (ADR-0056 decision 1).
+fn contract_of(task: &str) -> Option<&'static crate::bench::Contract> {
+    crate::bench::find(task).and_then(|t| t.contract)
+}
+
+/// A contract checker's verdict on one output.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Checked {
+    Accepted,
+    /// Longer than the contract's maximum for the input: rejected before `check` ran
+    /// (ADR-0056 decision 6 rule 2).
+    TooLong {
+        len: usize,
+        max: usize,
+    },
+    Violated(crate::bench::Violation),
+    /// The checker panicked or took too long: a fault of the harness, never the program's.
+    Fault(String),
+}
+
+/// The name of the threads that run checks, whose panics the grader keeps off its stderr.
+const CHECKER_THREAD: &str = "onuri-checker";
+
+/// The stack of a checker's thread: room for a checker that recurses over its input.
+const CHECKER_STACK: usize = 64 << 20;
+
+/// The longest a check may take, in milliseconds ([`set_check_limit`] lowers it for tests).
+static CHECK_LIMIT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(crate::bench::CHECK_LIMIT_SECS * 1000);
+
+/// Set the longest a check may take from now on. For tests.
+pub fn set_check_limit(limit: std::time::Duration) {
+    CHECK_LIMIT_MS.store(
+        limit.as_millis() as u64,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+}
+
+fn check_limit() -> std::time::Duration {
+    std::time::Duration::from_millis(CHECK_LIMIT_MS.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// Keep the panics of checker threads off stderr, whose line is the grader's record: a
+/// checker's panic is reported as its case's fault instead. Other threads' panics print as
+/// before.
+fn quiet_checker_panics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if std::thread::current().name() != Some(CHECKER_THREAD) {
+                prev(info)
+            }
+        }));
+    });
+}
+
+/// Checks still running past their limit. A check that never ends would hold a core and a
+/// task of the grade's cgroup until the grader exits; past [`MAX_STRAY_CHECKS`] of them no
+/// further check starts (each is a fault of its case), so a broken checker cannot use up the
+/// grade's tasks or cores.
+static STRAY_CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// See [`STRAY_CHECKS`].
+const MAX_STRAY_CHECKS: usize = 2;
+
+/// A check's state, shared by its thread and the grader: `RUNNING`, `DONE` or `ABANDONED`.
+const CHECK_RUNNING: u8 = 0;
+const CHECK_DONE: u8 = 1;
+const CHECK_ABANDONED: u8 = 2;
+
+/// What a checker thread sends.
+enum CheckMsg {
+    /// `max_output` of the input's length.
+    Max(usize),
+    Done(Checked),
+    Panicked(String),
+}
+
+/// Check `output` for `input` under `c` (ADR-0056 decision 6): first its length against
+/// `max_output`, then `check`, in a thread of its own so that a panic or a check past
+/// [`check_limit`] fails only this case as a fault of the harness ([`Checked::Fault`]). Also
+/// the contract's maximum for this input, if `max_output` returned. A check past its limit is
+/// left to finish on its own; its verdict is never read.
+pub fn check_output(
+    c: &'static crate::bench::Contract,
+    input: &[u32],
+    output: &[u32],
+) -> (Checked, Option<usize>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    quiet_checker_panics();
+    let stray = STRAY_CHECKS.load(SeqCst);
+    if stray >= MAX_STRAY_CHECKS {
+        return (
+            Checked::Fault(format!(
+                "not checked: {stray} earlier checks are still running past their limit"
+            )),
+            None,
+        );
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (input, output) = (input.to_vec(), output.to_vec());
+    let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(CHECK_RUNNING));
+    let theirs = state.clone();
+    let spawned = std::thread::Builder::new()
+        .name(CHECKER_THREAD.into())
+        .stack_size(CHECKER_STACK)
+        .spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let max = (c.max_output)(input.len());
+                let _ = tx.send(CheckMsg::Max(max));
+                if output.len() > max {
+                    return Checked::TooLong {
+                        len: output.len(),
+                        max,
+                    };
+                }
+                match (c.check)(&input, &output) {
+                    Ok(()) => Checked::Accepted,
+                    Err(v) => Checked::Violated(v),
+                }
+            }));
+            if theirs.swap(CHECK_DONE, SeqCst) == CHECK_ABANDONED {
+                STRAY_CHECKS.fetch_sub(1, SeqCst);
+            }
+            let _ = tx.send(match r {
+                Ok(v) => CheckMsg::Done(v),
+                Err(p) => CheckMsg::Panicked(panic_text(p.as_ref())),
+            });
+        });
+    if let Err(e) = spawned {
+        return (
+            Checked::Fault(format!("the checker's thread could not start: {e}")),
+            None,
+        );
+    }
+    let (start, limit) = (std::time::Instant::now(), check_limit());
+    let mut max = None;
+    loop {
+        let left = limit.saturating_sub(start.elapsed());
+        match rx.recv_timeout(left) {
+            Ok(CheckMsg::Max(m)) => max = Some(m),
+            Ok(CheckMsg::Done(v)) => return (v, max),
+            Ok(CheckMsg::Panicked(why)) => {
+                return (Checked::Fault(format!("the checker panicked: {why}")), max);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // Left to finish on its own, counted until it does.
+                STRAY_CHECKS.fetch_add(1, SeqCst);
+                if state.swap(CHECK_ABANDONED, SeqCst) == CHECK_DONE {
+                    STRAY_CHECKS.fetch_sub(1, SeqCst);
+                }
+                return (
+                    Checked::Fault(format!(
+                        "the check took more than {} s",
+                        limit.as_secs_f64()
+                    )),
+                    max,
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return (
+                    Checked::Fault("the checker's thread ended without a verdict".into()),
+                    max,
+                );
+            }
+        }
+    }
+}
+
+/// A panic's message.
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = p.downcast_ref::<&str>() {
+        s.to_string()
+    } else if let Some(s) = p.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "a panic without a message".into()
+    }
+}
+
+/// Case `k`'s problem under a checker's verdict: `Ok(None)` if accepted, `Ok(Some(why))` if
+/// the program's output breaks the contract, `Err(why)` if the checker faulted.
+fn contract_problem(k: usize, output: &[u32], verdict: Checked) -> Result<Option<String>, String> {
+    match verdict {
+        Checked::Accepted => Ok(None),
+        Checked::TooLong { len, max } => Ok(Some(format!(
+            "case {k}: output of {len} words breaks the contract: length: longer than the {max} words it allows for this input"
+        ))),
+        Checked::Violated(v) => Ok(Some(format!(
+            "case {k}: output {output:?} breaks the contract: {v}"
+        ))),
+        Checked::Fault(why) => Err(why),
+    }
+}
+
+/// Push the cases' shared net back by `by`: time the harness spent, not the program.
+fn extend_net(by: std::time::Duration) {
+    NET_END.with(|e| {
+        if let Some(end) = e.get() {
+            e.set(Some(end.checked_add(by).unwrap_or(end)));
+        }
+    });
+}
+
+/// The first line of a grade's saved outputs (ADR-0056 decision 6 rule 3). The lines after it:
+///
+/// ```text
+/// task NAME
+/// checker VERSION                      the checker the grade ran under
+/// cases hidden|visible N               which case set, and its size
+/// case K DIGEST ok LEN W1 W2 ...       the program ended normally; its LEN output words
+/// case K DIGEST err HEX                its run failed; the error text, hex-encoded
+/// end                                  the grade finished
+/// ```
+///
+/// `DIGEST` is the case's input (FNV-1a, 64 bits, hex), so a regrade refuses outputs of other
+/// cases. An output longer than the contract allows is saved only up to one word past its
+/// maximum (the regrade's verdict is the same), so saved outputs stay bounded.
+pub const SAVED_MAGIC: &str = "onuri-outputs 1";
+
+/// The most words of one output saved when the contract's maximum is not known (its
+/// `max_output` faulted; the grade is then held).
+const SAVED_WORDS_CAP: usize = 1 << 16;
+
+/// The saved outputs of a grade in progress.
+struct Saved(String);
+
+fn input_digest(input: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for w in input {
+        for b in w.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+impl Saved {
+    fn new(task: &str, version: &str, hidden: bool, n: usize) -> Saved {
+        let set = if hidden { "hidden" } else { "visible" };
+        Saved(format!(
+            "{SAVED_MAGIC}\ntask {task}\nchecker {version}\ncases {set} {n}\n"
+        ))
+    }
+
+    fn ran(&mut self, k: usize, input: &[u32], output: &[u32], max: Option<usize>) {
+        use std::fmt::Write;
+        let keep = max.map_or(SAVED_WORDS_CAP, |m| m.saturating_add(1));
+        let _ = write!(
+            self.0,
+            "case {k} {:016x} ok {}",
+            input_digest(input),
+            output.len()
+        );
+        for w in &output[..output.len().min(keep)] {
+            let _ = write!(self.0, " {w}");
+        }
+        self.0.push('\n');
+    }
+
+    fn failed(&mut self, k: usize, input: &[u32], error: &str) {
+        use std::fmt::Write;
+        let _ = write!(self.0, "case {k} {:016x} err ", input_digest(input));
+        for b in error.bytes() {
+            let _ = write!(self.0, "{b:02x}");
+        }
+        self.0.push('\n');
+    }
+
+    fn finish(mut self) -> String {
+        self.0.push_str("end\n");
+        self.0
+    }
+}
+
+/// Check the saved outputs `saved` of a grade of `task` again under checker `version`, without
+/// running the program (ADR-0056 decision 6 rules 1 and 3): the regrade after a checker fix.
+/// `version` must be this grader's checker version for the task, so a regrade always names
+/// the version it ran under. Cases whose run failed stay failed as they were; every other
+/// case is checked again. Also whether the saved grade was of the hidden cases.
+///
+/// `Err` (no grade) if the task is not contract-graded, the version differs, the outputs are
+/// malformed or of other cases, or the grade they record did not finish.
+pub fn regrade_outputs(task: &str, saved: &str, version: &str) -> Result<(Grade, bool), String> {
+    let c = contract_of(task)
+        .ok_or_else(|| format!("`{task}` is not a contract-graded task: nothing to regrade"))?;
+    if c.version != version {
+        return Err(format!(
+            "this grader checks `{task}` with checker version `{}`, not `{version}`: regrade with a grader built at that version",
+            c.version
+        ));
+    }
+    let bad = |what: &str| format!("malformed saved outputs: {what}");
+    let mut lines = saved.lines();
+    if lines.next() != Some(SAVED_MAGIC) {
+        return Err(bad("no header"));
+    }
+    if lines.next().and_then(|l| l.strip_prefix("task ")) != Some(task) {
+        return Err(format!("the saved outputs are not of `{task}`"));
+    }
+    lines
+        .next()
+        .and_then(|l| l.strip_prefix("checker "))
+        .ok_or_else(|| bad("no checker line"))?;
+    let (hidden, n) = match lines
+        .next()
+        .and_then(|l| l.strip_prefix("cases "))
+        .and_then(|l| l.split_once(' '))
+    {
+        Some(("hidden", n)) => (true, n),
+        Some(("visible", n)) => (false, n),
+        _ => return Err(bad("no cases line")),
+    };
+    let n: usize = n.parse().map_err(|_| bad("the number of cases"))?;
+    let cs = cases(task, hidden);
+    if cs.len() != n {
+        return Err(format!(
+            "the saved outputs are of {n} cases; `{task}` now has {}",
+            cs.len()
+        ));
+    }
+    let visible = visible_count(task);
+    let mut count = Count::default();
+    let mut seen = vec![false; n];
+    let mut ran = 0;
+    let mut ended = false;
+    for line in lines {
+        if line == "end" {
+            ended = true;
+            break;
+        }
+        let mut w = line.split(' ');
+        let (Some("case"), Some(k), Some(digest), Some(how)) =
+            (w.next(), w.next(), w.next(), w.next())
+        else {
+            return Err(bad(line.get(..40).unwrap_or(line)));
+        };
+        let k: usize = k
+            .parse()
+            .ok()
+            .filter(|&k| k < n)
+            .ok_or_else(|| bad("a case number"))?;
+        if std::mem::replace(&mut seen[k], true) {
+            return Err(bad("a case saved twice"));
+        }
+        let input = &cs[k];
+        if digest != format!("{:016x}", input_digest(input)) {
+            return Err(format!("case {k}'s input differs from the saved one"));
+        }
+        ran += 1;
+        match how {
+            "ok" => {
+                let len: usize = w
+                    .next()
+                    .and_then(|l| l.parse().ok())
+                    .ok_or_else(|| bad("an output length"))?;
+                let words = w
+                    .map(|x| x.parse::<u32>())
+                    .collect::<Result<Vec<u32>, _>>()
+                    .map_err(|_| bad("an output word"))?;
+                if words.len() > len {
+                    return Err(bad("an output longer than its length"));
+                }
+                let (mut verdict, max) = check_output(c, input, &words);
+                if words.len() < len {
+                    // Saved only up to one word past the maximum it was graded under.
+                    match max {
+                        Some(m) if len > m => verdict = Checked::TooLong { len, max: m },
+                        Some(_) => {
+                            return Err(format!(
+                                "case {k}'s output was saved cut to {} of its {len} words, and checker `{version}` allows more: it cannot be checked again",
+                                words.len()
+                            ));
+                        }
+                        None => {}
+                    }
+                }
+                match contract_problem(k, &words, verdict) {
+                    Ok(p) => count.case(k, visible, p, Failure::WrongOutput, false),
+                    Err(why) => count.hold(k, visible, &why),
+                }
+            }
+            "err" => {
+                let hex = w.next().unwrap_or("");
+                let bytes = (0..hex.len() / 2)
+                    .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16))
+                    .collect::<Result<Vec<u8>, _>>()
+                    .map_err(|_| bad("an error text"))?;
+                if hex.len() % 2 != 0 || w.next().is_some() {
+                    return Err(bad("an error text"));
+                }
+                let e = String::from_utf8(bytes).map_err(|_| bad("an error text"))?;
+                let kind = Failure::of_error(&e);
+                count.case(k, visible, Some(e), kind, true);
+            }
+            _ => return Err(bad("a case's kind")),
+        }
+    }
+    if !ended {
+        return Err(
+            "the saved outputs end before the grade finished: there is no grade to check again"
+                .into(),
+        );
+    }
+    let mut g = count.grade(ran);
+    g.checker = Some(c.version);
+    Ok((g, hidden))
 }
 
 /// A test on a case's input.
@@ -665,6 +1189,9 @@ fn not_compiled(total: usize, e: String) -> Grade {
         wall_net: false,
         flags: Vec::new(),
         steps: Vec::new(),
+        held: Vec::new(),
+        checker: None,
+        outputs: None,
     }
 }
 
@@ -812,6 +1339,9 @@ fn over_time(compiled: bool, passed: usize, total: usize) -> Grade {
         wall_net: false,
         flags: Vec::new(),
         steps: Vec::new(),
+        held: Vec::new(),
+        checker: None,
+        outputs: None,
     }
 }
 
@@ -837,6 +1367,9 @@ fn harness_fault(compiled: bool, passed: usize, total: usize, why: &str) -> Grad
         wall_net: false,
         flags: Vec::new(),
         steps: Vec::new(),
+        held: Vec::new(),
+        checker: None,
+        outputs: None,
     }
 }
 
@@ -2863,6 +3396,10 @@ pub struct Report {
     /// The grader met a fault of its own ([`Grade::harness_error`]): both lines end with
     /// `"harness_error": true`; `pilot grade` exits with 3, as for `over_time`.
     pub harness_error: bool,
+    /// The grade is held ([`Grade::held`], ADR-0056 decision 6): a checker faulted on a case.
+    /// Both lines end with `"held": true`; `pilot grade` exits with 3. Neither a pass nor a
+    /// failure until [`regrade_outcome`] checks the saved outputs again.
+    pub held: bool,
 }
 
 /// [`grade_report`], and whether the grade passed its deadline.
@@ -2875,12 +3412,34 @@ pub fn grade_outcome(
     check_limits(task)?;
     let files = load_submission(path, lang)?;
     let g = grade_files(task, lang, &files, !visible_only);
+    Ok(report(&g, visible_only, false))
+}
+
+/// The regrade of a contract-graded task's saved outputs (the file at `path`, as a grade's
+/// stderr line gave them under `"outputs"`) under checker `version` (ADR-0056 decision 6 rules
+/// 1 and 3): the lines `pilot grade` prints, from the outputs alone, without running the
+/// program. The stdout line has the form of the saved grade's (visible cases only, or every
+/// case); the stderr line adds `"regraded": true` and the `"checker_version"` it ran under.
+/// See [`regrade_outputs`] for when there is no grade.
+pub fn regrade_outcome(
+    task: &str,
+    path: &std::path::Path,
+    version: &str,
+) -> Result<Report, String> {
+    let saved = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (g, hidden) = regrade_outputs(task, &saved, version)?;
+    Ok(report(&g, !hidden, true))
+}
+
+/// The two lines of grade `g` ([`Report`]).
+fn report(g: &Grade, visible_only: bool, regraded: bool) -> Report {
     let opt = |s: &Option<String>| s.as_deref().map_or("null".into(), json_str);
-    // Only a grade that passed its deadline has the key: every other line is as before.
-    // Only a grade that passed its deadline or met a fault of the grader has such a key.
-    let late = match (g.over_time, g.harness_error) {
-        (true, _) => ", \"grade_timed_out\": true",
-        (_, true) => ", \"harness_error\": true",
+    // Only a grade that passed its deadline, met a fault of the grader, or is held has such a
+    // key: every other line is as before.
+    let late = match (g.over_time, g.harness_error, g.is_held()) {
+        (true, _, _) => ", \"grade_timed_out\": true",
+        (_, true, _) => ", \"harness_error\": true",
+        (_, _, true) => ", \"held\": true",
         _ => "",
     };
     // The record's fields (ADR-0054 decision 3), each only when it has something to say, so the
@@ -2903,6 +3462,21 @@ pub fn grade_outcome(
             .map(|n| n.map_or("null".into(), |n| n.to_string()))
             .collect();
         record += &format!(", \"steps\": [{}]", steps.join(", "));
+    }
+    // A contract-graded task's (ADR-0056 decision 6): the checker's version, the held cases,
+    // and every case's saved output, on the researchers' line only.
+    if let Some(v) = g.checker {
+        record += &format!(", \"checker_version\": {}", json_str(v));
+    }
+    if g.is_held() {
+        let ks: Vec<String> = g.held.iter().map(usize::to_string).collect();
+        record += &format!(", \"held_cases\": [{}]", ks.join(", "));
+    }
+    if regraded {
+        record += ", \"regraded\": true";
+    }
+    if let Some(o) = &g.outputs {
+        record += &format!(", \"outputs\": {}", json_str(o));
     }
     let detail = format!(
         "{{\"passed\": {}, \"total\": {}, \"detail\": {}{record}{late}}}",
@@ -2927,13 +3501,14 @@ pub fn grade_outcome(
             opt(&g.error)
         )
     };
-    Ok(Report {
+    Report {
         out,
         detail,
         ok: g.ok(),
         over_time: g.over_time,
         harness_error: g.harness_error,
-    })
+        held: g.is_held(),
+    }
 }
 
 /// A JSON string literal.

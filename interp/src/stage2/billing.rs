@@ -18,6 +18,7 @@ pub static TASK: Task = Task {
     expected,
     trace: None,
     no_heap: false,
+    contract: None,
 };
 
 /// The starting program's behaviour: the same text and cases, the old expected outputs.
@@ -28,6 +29,7 @@ pub static START: Task = Task {
     expected: expected_start,
     trace: None,
     no_heap: false,
+    contract: None,
 };
 
 /// The most input words a case has (the text's limit).

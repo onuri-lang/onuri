@@ -212,12 +212,81 @@ pub struct Task {
     /// The visible examples (the first two; they appear in `text`), then, if `hidden`, the
     /// hidden cases.
     pub cases: fn(hidden: bool) -> Vec<Vec<u32>>,
+    /// The output a case must give, byte for byte. For a contract-graded task (`contract`), the
+    /// example output the text shows for each visible case instead: one the contract accepts,
+    /// never compared against (the grader calls it on visible cases only, to check the text).
     pub expected: fn(&[u32]) -> Vec<u32>,
     /// The required order of outputs, opens, sends and closes, when the task checks it.
     pub trace: Option<fn(&[u32]) -> Trace>,
     /// Fail a run that uses the heap. Only for tasks whose text forbids it.
     pub no_heap: bool,
+    /// A contract-graded task (ADR-0056 decision 1, "shape B"): its outputs are checked by
+    /// this checker instead of compared with `expected`. `None` for every byte-match task.
+    pub contract: Option<&'static Contract>,
 }
+
+/// The checker of a contract-graded task (ADR-0056 decisions 1 and 6). It is trusted code in
+/// the grader and must be:
+///
+/// - **deterministic and stateless:** no clock, no randomness, no state between cases; it sees
+///   only the case's input and the program's output, never the language or the attempt;
+/// - **bounded:** the grader rejects an output longer than `max_output(input.len())` before
+///   `check` sees it (decision 6 rule 2), so `check` runs on at most that many words, and it
+///   must finish each case well within [`CHECK_LIMIT_SECS`];
+/// - **panic-free, with checked arithmetic:** `check` returns `Err` for every malformed output
+///   and never wraps (use `checked_*` or 64-bit arithmetic; the example checker in
+///   `interp/tests/contract.rs` is held to it by `clippy::arithmetic_side_effects`). A panic,
+///   or a case over [`CHECK_LIMIT_SECS`], is a harness fault of that case only: the grade goes
+///   on, and the grade is **held**, neither a pass nor a failure, until the attempt is graded
+///   again from its saved outputs under a fixed checker version (`pilot::regrade_outcome`).
+///
+/// Hidden tasks' checkers live only in `onuri-lang/harness` (ADR-0008 decision 2).
+pub struct Contract {
+    /// The checker's version. A regrade names the version it grades under, and every grade
+    /// records it (decision 6 rule 1: one checker version per task in a tally). Change it with
+    /// every change to `max_output` or `check`.
+    pub version: &'static str,
+    /// The longest output the contract allows for an input of this many words, as the text
+    /// states it (decision 6 rule 2). Checked arithmetic here too.
+    pub max_output: fn(input_len: usize) -> usize,
+    /// Whether `output` meets the contract for `input`; `Err` names the first violated
+    /// property. Only called with `output.len() <= max_output(input.len())`.
+    pub check: fn(input: &[u32], output: &[u32]) -> Result<(), Violation>,
+}
+
+/// The first property of a contract an output violates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Violation {
+    /// The property's name, as the task text names it. A fixed string, so it cannot carry a
+    /// case's data.
+    pub property: &'static str,
+    /// What is wrong, for this case: shown to the agent for visible cases only (as a wrong
+    /// output shows the expected one); for hidden cases only to researchers.
+    pub detail: String,
+}
+
+impl Violation {
+    pub fn new(property: &'static str, detail: impl Into<String>) -> Violation {
+        Violation {
+            property,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for Violation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.detail.is_empty() {
+            write!(f, "{}", self.property)
+        } else {
+            write!(f, "{}: {}", self.property, self.detail)
+        }
+    }
+}
+
+/// The longest one check of a contract-graded case may take, in seconds (ADR-0056 decisions 1
+/// and 6): past it the case is a harness fault and the grade is held.
+pub const CHECK_LIMIT_SECS: u64 = 1;
 
 pub const BENCH: [&str; 10] = [
     "varint",
@@ -321,13 +390,36 @@ pub fn any_u32(rng: &mut Lcg) -> u32 {
 pub fn check_text(t: &Task) -> Result<(), String> {
     limits(t)?;
     let join = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
+    if t.contract.is_some() && (t.trace.is_some() || t.no_heap) {
+        // The grader checks only a contract task's outputs (ADR-0056 decision 1).
+        return Err(format!(
+            "{}: a contract-graded task cannot also check a trace or the heap",
+            t.name
+        ));
+    }
     for input in (t.cases)(false) {
-        let row = format!("| {} | {} |", join(&input), join(&(t.expected)(&input)));
+        let shown = (t.expected)(&input);
+        let row = format!("| {} | {} |", join(&input), join(&shown));
         if !t.text.contains(&row) {
             return Err(format!(
                 "{}: the text lacks the example row `{row}`",
                 t.name
             ));
+        }
+        // A contract task's example output must be one its checker accepts.
+        if let Some(c) = t.contract {
+            if shown.len() > (c.max_output)(input.len()) {
+                return Err(format!(
+                    "{}: the example output of `{row}` is longer than the contract allows",
+                    t.name
+                ));
+            }
+            if let Err(v) = (c.check)(&input, &shown) {
+                return Err(format!(
+                    "{}: the checker rejects the example row `{row}`: {v}",
+                    t.name
+                ));
+            }
         }
     }
     let words = t
@@ -377,6 +469,7 @@ const fn task(
         expected,
         trace: None,
         no_heap: false,
+        contract: None,
     }
 }
 

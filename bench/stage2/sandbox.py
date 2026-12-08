@@ -59,6 +59,10 @@ Commands:
                                                run one Claude Code agent in the agent view
   sandbox.py final  ATTEMPT                    grade first try and final state on all cases
   sandbox.py regrade ATTEMPT                  grade final/sub again; that grade becomes the final
+  sandbox.py recheck ATTEMPT --checker-version V [--grader BIN]
+                                               a contract-graded task (ADR-0056 decision 6): check
+                                               the saved outputs of the final and first-try
+                                               grades again under checker V, without the program
   sandbox.py preflight --grader BIN --task T [--lang L]...
                                                the grader's isolation works in the grading
                                                view, and it fails closed (exit 1 if not)
@@ -77,6 +81,10 @@ Layout of ATTEMPT (`work/` is the agent's `/work`; the rest only this script wri
   check.json       the isolation check
   rounds/<n>/      the snapshot graded in round n, with its stdout, stderr, exit status and
                    the 1-minute load before the grade
+  */outputs*.txt   contract-graded tasks (ADR-0056 decision 6): every case's output of a grade,
+                   saved next to the program it graded (`final/outputs.txt`, the first try's
+                   `rounds/<n>/outputs.txt`, a round's own `rounds/<n>/outputs.visible.txt`), so
+                   `recheck` can check it again; hidden tasks' stay in the run's results only
   agent.json       Claude Code's JSON result (tokens, cost, turns), in `agent` mode, with
                    `host_stream`: what the runner recorded of its stream-json events
   agent.stream.jsonl  every stdout line of Claude Code, appended as it arrived (token redacted)
@@ -87,7 +95,8 @@ Layout of ATTEMPT (`work/` is the agent's `/work`; the rest only this script wri
                    grader killed at GRADER_TIMEOUT, or its own deadline: `grade_timed_out`),
                    whose `*_ok` is then null: never a failure of the language;
                    `final_failure_kind` (and `first_try_failure_kind`) says what kind of
-                   failure a failed grade is (`FAILURE_KINDS`)
+                   failure a failed grade is (`FAILURE_KINDS`); `held` lists the grades a
+                   contract checker faulted on (`final`, `first_try`): untallied until `recheck`
 
 Environment:
   ONURI_NODE    Node.js directory (default ~/.nvm/versions/node/v24.11.1)
@@ -960,7 +969,31 @@ def harness_failure(grade):
         return f"the grade passed the grader's deadline: {grade.get('error')}"
     if grade.get("harness_error") is True:
         return f"the grader met a fault of its own: {grade.get('error')}"
+    if grade.get("held") is True:
+        return f"{HELD}{grade.get('error')}"
     return None
+
+
+# The start of the `harness_failure` of a held grade (ADR-0056 decision 6): a contract checker
+# faulted on a case. Neither a pass nor a failure; not run again: `recheck` checks the saved
+# outputs under the fixed checker.
+HELD = "held: a contract checker faulted; recheck the saved outputs under the fixed checker: "
+
+
+def save_outputs(detail, path, attempt):
+    """Move a contract grade's saved outputs (its stderr line's `outputs`, ADR-0056 decision 6)
+    out of `detail` into the file `path` (written only by this script, outside the agent's view),
+    and name the file in `detail` (`outputs_file`, relative to the attempt). Byte-match grades
+    have none: nothing changes."""
+    if not isinstance(detail, dict) or not isinstance(detail.get("outputs"), str):
+        return detail
+    text = detail.pop("outputs")
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+    detail["outputs_file"] = os.path.relpath(path, attempt)
+    return detail
 
 
 # What kind of failure a failed grade is (ADR-0053: timeouts and memory-limit failures are
@@ -1022,7 +1055,11 @@ def classify(out, err, code):
         # a harness failure, which a submission could otherwise choose (review round 2 of
         # PR #216). `bench-hidden` exits 0 on a failed grade too, which stays a failure.
         if "\n" in out or (g["ok"] and code != 0):
+            # Nor can such a line name a fault of the harness or hold the grade: those keys
+            # are dropped (a forged `held` would otherwise make the attempt no result).
+            g = {k: v for k, v in g.items() if k not in ("grade_timed_out", "harness_error", "held")}
             g = dict(g, ok=False, grade_mismatch=f"stdout is not one grade line agreeing with exit status {code}")
+            return g, None
         return g, harness_failure(g)
     if line and code == 3 and harness_failure(g):
         # Past the deadline or a fault of the grader: the line says which.
@@ -1076,9 +1113,12 @@ def graded(attempt, sub):
         why = f"the grader failed: {type(e).__name__}: {e}"[:500]
         return {"ok": None, "harness_failure": why}, {"harness_failure": why}
     g, why = classify(out, err, code)
-    detail = parse_grade(err) if not g.get("harness_failure") else {"harness_failure": why, "stderr": err[:500]}
+    detail = parse_detail(err) if not g.get("harness_failure") else {"harness_failure": why, "stderr": err[:500]}
     if not isinstance(detail, dict):
         detail = {"raw": detail}
+    if code in (0, 1, 3) and not g.get("grade_mismatch"):
+        # A contract grade's outputs, next to the program it graded (ADR-0056 decision 6).
+        detail = save_outputs(detail, os.path.join(os.path.dirname(sub), "outputs.txt"), attempt)
     # The 1-minute load before the grade, and the scope's counters (ADR-0054 decisions 2 and 3).
     detail["load_before"] = LAST_SCOPE.get("load_before")
     detail["scope"] = LAST_SCOPE.get("scope")
@@ -1116,6 +1156,10 @@ def grade_round(attempt, lock=threading.Lock()):
                 out, err, code = run_grader(attempt, os.path.join(snap, "sub"), True)
         except Exception as e:  # noqa: BLE001 - a grader timeout uses the round
             out, err, code = json.dumps({"error": f"the grader failed: {type(e).__name__}"}), str(e), None
+        # A contract grade's outputs of the visible cases (ADR-0056 decision 6), kept apart.
+        d = parse_detail(err) if code in (0, 1, 3) else None
+        if isinstance(d, dict) and isinstance(d.get("outputs"), str):
+            save_outputs(d, os.path.join(snap, "outputs.visible.txt"), attempt)
         # The exit status is kept, so `final` can tell a round the harness could not grade.
         for name, text in (("stdout", out), ("stderr", err), ("code", str(code)),
                            ("time", time.strftime("%Y-%m-%dT%H:%M:%S%z")),
@@ -1446,6 +1490,20 @@ def parse_grade(out):
         return {"raw": out}
 
 
+def parse_detail(err):
+    """The grader's stderr line: its last line that is a JSON object. The grader may print a note
+    before it (a candidate task's), and only the grader writes its stderr (a native case's and an
+    Onuri case child's stderr go to files or nowhere). As `parse_grade` when no line is one."""
+    for line in reversed(err.splitlines()):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict):
+            return d
+    return parse_grade(err)
+
+
 # What a program left in `solution/` can cause when it is copied: a link (ELOOP), a path that
 # is gone or not a directory (ENOENT, ENOTDIR, EISDIR), a file or directory it made unreadable
 # (EACCES, EPERM: mode 000), a name too long (ENAMETOOLONG), a file that is not regular, past
@@ -1528,11 +1586,17 @@ def final_attempt(attempt):
             failures.append(f"{key}: {why}")
         res[f"{key}_failure_kind"] = failure_kind(res[key], res.get(f"{key}_detail"))
     res["harness_failure"] = "; ".join(failures) or None
+    res["held"] = held_grades(res)
     with open(os.path.join(attempt, "final.json"), "w") as f:
         json.dump(res, f, indent=1)
     print(json.dumps({k: res[k] for k in ("final_ok", "first_try_ok", "rounds_used", "rounds_to_pass",
                                            "harness_failure")}))
     return 0
+
+
+def held_grades(res):
+    """The grades of final.json `res` that are held (ADR-0056 decision 6): `final`, `first_try`."""
+    return [k for k in ("final", "first_try") if isinstance(res.get(k), dict) and res[k].get("held") is True]
 
 
 def regrade_final(attempt):
@@ -1556,10 +1620,108 @@ def regrade_final(attempt):
     if why:
         failures.insert(0, f"final: {why}")
     res["harness_failure"] = "; ".join(failures) or None
+    res["held"] = held_grades(res)
     with open(os.path.join(attempt, "final.json"), "w") as f:
         json.dump(res, f, indent=1)
     print(json.dumps({k: res[k] for k in ("final_ok", "final_failure_kind", "harness_failure")}))
     return 0
+
+
+def run_recheck_as(grader, task, outputs, version, timeout=GRADER_TIMEOUT):
+    """Run `grader regrade TASK OUTPUTS --checker-version VERSION` in the grading view under the
+    grade's host nets, as every grader run: the saved outputs' directory is `/sub`, read-only.
+    No program runs. (stdout, stderr, exit status)."""
+    args = ["/opt/grader/grader", "regrade", task, "/sub/" + os.path.basename(outputs),
+            "--checker-version", version]
+    workdir = tempfile.mkdtemp(prefix="onuri-grade-", dir=short_tmp())
+    try:
+        cmd = grading_command(grader, os.path.dirname(outputs), args, workdir)
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=host_env(),
+                               errors="replace")
+        finally:
+            scope_report(workdir)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    return p.stdout.strip(), p.stderr.strip(), p.returncode
+
+
+# The keys of a grade's stderr line that a recheck gives anew; the rest (steps, flags, the load
+# and the scope) are the program's run's and stay.
+RECHECKED_KEYS = ("passed", "total", "detail", "failure", "wall_net", "held_cases", "checker_version",
+                  "outputs", "regraded", "harness_failure", "stderr", "raw")
+
+
+def recheck_attempt(attempt, version, grader=None, run=None):
+    """ADR-0056 decision 6 rules 1 and 3: check the saved outputs of the attempt's final and
+    first-try grades again under checker `version` (the grader built at the fixed checker,
+    `grader`; by default the attempt's own), and make those the grades. No program runs, so a
+    native program's nondeterminism cannot re-roll it. Each earlier grade is kept in
+    `<key>_before_recheck`, and `checker_version` names the version. A grade with no saved
+    outputs (a contract grade that never ran its cases: no compile, or a harness failure before
+    the cases) is left as it was, named in `recheck.skipped`."""
+    attempt = os.path.abspath(attempt)
+    run = run or run_recheck_as
+    with open(os.path.join(attempt, "final.json")) as f:
+        res = json.load(f)
+    m = meta(attempt)
+    grader = grader or m["grader"]
+    rechecked, skipped, cache = [], [], {}
+    for key in ("final", "first_try"):
+        rel = (res.get(f"{key}_detail") or {}).get("outputs_file")
+        path = os.path.join(attempt, rel) if isinstance(rel, str) else None
+        if not path or not os.path.isfile(path):
+            skipped.append(key)
+            continue
+        if path not in cache:
+            try:
+                out, err, code = run(grader, m["task"], path, version)
+            except Exception as e:  # noqa: BLE001 - a grader that cannot run is the harness's
+                out, err, code = "", f"the grader failed: {type(e).__name__}: {e}"[:500], None
+            cache[path] = (out, err, code)
+        out, err, code = cache[path]
+        g, why = classify(out, err, code)
+        old = res.get(f"{key}_detail") or {}
+        detail = {k: v for k, v in old.items() if k not in RECHECKED_KEYS}
+        new = parse_detail(err) if not g.get("harness_failure") else {"harness_failure": why, "stderr": err[:500]}
+        detail.update(new if isinstance(new, dict) else {"raw": new})
+        detail["outputs_file"] = rel
+        res[f"{key}_before_recheck"] = {k: res.get(k) for k in (key, f"{key}_detail", f"{key}_ok",
+                                                               f"{key}_failure_kind")}
+        res[key], res[f"{key}_detail"] = g, detail
+        res[f"{key}_ok"] = None if why else g.get("ok") is True
+        res[f"{key}_failure_kind"] = failure_kind(g, detail)
+        rechecked.append(key)
+    if "first_try" in skipped and "final" in rechecked and res.get("rounds_used") == 0:
+        # Without rounds the first try is the final grade (`final_attempt`).
+        res["first_try"], res["first_try_detail"] = res["final"], res["final_detail"]
+        res["first_try_ok"], res["first_try_failure_kind"] = res["final_ok"], res["final_failure_kind"]
+        skipped.remove("first_try")
+        rechecked.append("first_try")
+    failures = []
+    for key in ("final", "first_try"):
+        why = harness_failure(res[key]) if isinstance(res.get(key), dict) else None
+        if why:
+            failures.append(f"{key}: {why}")
+    res["harness_failure"] = "; ".join(failures) or None
+    res["held"] = held_grades(res)
+    res["checker_version"] = version
+    res["recheck"] = {"version": version, "grader": grader, "grader_sha256": sha256_of(grader),
+                      "rechecked": rechecked, "skipped": skipped}
+    with open(os.path.join(attempt, "final.json"), "w") as f:
+        json.dump(res, f, indent=1)
+    print(json.dumps({k: res[k] for k in ("final_ok", "first_try_ok", "held", "checker_version",
+                                           "harness_failure")}))
+    return 0
+
+
+def sha256_of(path):
+    import hashlib
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
 
 
 # ---------------------------------------------------------------- the grader's preflight
@@ -1952,6 +2114,10 @@ def main():
     f.add_argument("attempt")
     rg = sub.add_parser("regrade")
     rg.add_argument("attempt")
+    rc = sub.add_parser("recheck")
+    rc.add_argument("attempt")
+    rc.add_argument("--checker-version", required=True)
+    rc.add_argument("--grader", help="the grader built at the fixed checker (default: the attempt's)")
     pf = sub.add_parser("preflight")
     pf.add_argument("--grader", required=True)
     pf.add_argument("--task", required=True)
@@ -1984,6 +2150,8 @@ def main():
         return final(a)
     if a.cmd == "regrade":
         return regrade_final(a.attempt)
+    if a.cmd == "recheck":
+        return recheck_attempt(a.attempt, a.checker_version, a.grader and os.path.realpath(a.grader))
 
 
 if __name__ == "__main__":

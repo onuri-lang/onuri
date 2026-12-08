@@ -12,6 +12,7 @@ pub static TASK: Task = Task {
     expected,
     trace: Some(trace),
     no_heap: false,
+    contract: None,
 };
 
 const CLOSED: u32 = 0;
