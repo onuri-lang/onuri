@@ -1,6 +1,6 @@
 # Shape B: the design agent's drafts (ADR-0056 decisions 1, 2 and 6; amendment 1)
 
-**Status: round 2, pending the ADR-0056 gate.** The round-1 public draft `lower` was **rejected
+**Status: `nandkv` passed the ADR-0056 gate (round 2; [`gate-2.md`](gate-2.md)).** The round-1 public draft `lower` was **rejected
 at the gate because Haiku passed** (40/40 on its first grade; Opus 40/40 in 2 runs). Its record is
 kept below (sections 1-8) as it was. Round 2 (section 0) is a redesign in amendment 1's
 direction: `nandkv`. Nothing is authored: no references in four languages, no Rust checker.
@@ -105,6 +105,9 @@ chip); a program that can no longer write anything, because it cleans too late.
 - **The reference's work:** 25 ms in Python for all 40 cases. A naive form that re-checks every
   rule by scanning the whole chip and history after every action (the brute force does that) takes
   47 ms for all 40.
+- **The reference's time:** at most 2.4 ms per case in Python (1.0 ms on average) on the 40 gate
+  cases. The native limits must come from references this fast. The gate's Opus solution
+  searched, and said it could take about 40 s on a case it cannot solve (`gate-2.md`).
 - **One middle form is flagged:** a search that tries candidate actions and keeps one that passes
   a full self-check (round 1's Haiku used randomized retries). At about 50 candidates per action
   it costs about 50 times the naive re-check: about 2·10^6 basic operations per case. At 10 Onuri
