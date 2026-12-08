@@ -245,7 +245,11 @@ fn slots(t: &Ty) -> u64 {
 /// - **Memory that holds a function pointer** and may lie inside a struct (from `field.addr`,
 ///   or a pointer this function cannot trace): `elem.addr` into an array takes a constant
 ///   index below its length or an index checked by a dominating `bounds.check` against a
-///   constant no larger than the length; stepping from an element pointer is not allowed;
+///   constant no larger than the length; stepping from an element pointer is not allowed,
+///   except from `%q = elem.addr %a, c` (constant `c`, `%a` a pointer to `[E; n]`) by an index
+///   `x` with `c + x < n` shown the same way (a constant, or a dominating `bounds.check %x`
+///   against a constant no larger than `n - c`): that step is the index `c + x` into `%a`,
+///   which the previous rule accepts (the frontend's `for g in &s.cbs`, #228);
 ///   `copy.bytes` copies a constant count of at most the pointee's slots. Past the end of a
 ///   whole object (`stack.alloc`, `heap.alloc_n`, …) is outside it, which is already an error
 ///   in the interpreter and undefined natively (section 4, `elem.addr`). A struct written by
@@ -353,6 +357,32 @@ fn pointer_steps(f: &Func, st: &Structs, ty: &HashMap<&str, Ty>, errs: &mut Vec<
             })
         })
     };
+    // `%q = elem.addr %a, %c` with `%a` a pointer to an array `[E; n]` and `%c` a constant
+    // `0..=n` (#228): a step `elem.addr %q, %x` is the index `c + x` into that array, so it
+    // stays inside it under the same evidence a direct index needs, a constant `c + x` below
+    // `n` or a dominating `bounds.check %x` against a constant no larger than `n - c`.
+    let elem_of: HashMap<&str, (&str, &str)> = insts(f)
+        .filter_map(|i| match (&i.dest, &i.op) {
+            (Some(d), Op::ElemAddr(a, c)) => Some((d.as_str(), (a.as_str(), c.as_str()))),
+            _ => None,
+        })
+        .collect();
+    let step_in_array = |at_b: usize, at_k: usize, q: &str, x: &str| {
+        let Some(&(a, c)) = elem_of.get(q) else {
+            return false;
+        };
+        let (Some(Ty::Array(_, n)), Some(&c)) = (pointee(a), konst.get(c)) else {
+            return false;
+        };
+        if c < 0 || c as u64 > n {
+            return false;
+        }
+        let room = n - c as u64;
+        match konst.get(x) {
+            Some(&x) => x >= 0 && (x as u64) < room,
+            None => checked(at_b, at_k, x, room),
+        }
+    };
     for (b, bl) in f.blocks.iter().enumerate() {
         for (k, i) in bl.insts.iter().enumerate() {
             let mut bad = |msg: String| errs.push(verify_err(f, i.line, msg));
@@ -382,9 +412,14 @@ fn pointer_steps(f: &Func, st: &Structs, ty: &HashMap<&str, Ty>, errs: &mut Vec<
                             Prov::One { .. } => bad(format!(
                                 "elem.addr {p}, {x}: `{p}` points at one object or field, not at an array element; only an element pointer may step (spec section 4, elem.addr)"
                             )),
-                            prov if st.has_fnptr(&pt) && prov.interior() => bad(format!(
-                                "elem.addr {p}, {x}: stepping a pointer to memory that holds a function pointer and may lie inside a struct would reach the next field (RFC-0011 4.2)"
-                            )),
+                            prov if st.has_fnptr(&pt)
+                                && prov.interior()
+                                && !step_in_array(b, k, p, x) =>
+                            {
+                                bad(format!(
+                                    "elem.addr {p}, {x}: stepping a pointer to memory that holds a function pointer and may lie inside a struct would reach the next field; step only an element pointer `elem.addr %arr, const c` of a known array by a constant or `bounds.check`ed index that stays below its length (RFC-0011 4.2)"
+                                ))
+                            }
                             _ => {}
                         },
                     }

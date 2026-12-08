@@ -9627,7 +9627,10 @@ impl Fx<'_> {
         let b = match view {
             Some((_, _, _, Some(_))) => Binding::Value(scalar.unwrap(), u32t()),
             Some((p, et, m, None)) => {
-                if force {
+                // Over memory that holds a function pointer the verifier steps the element
+                // pointer only under a `bounds.check` against the length (RFC-0011 4.2, #228):
+                // over an array field the check is against its constant length.
+                if force || et.has_fnptr() {
                     self.emit_void(Op::BoundsCheck(iv.clone(), hi), line);
                 }
                 let ep = self.emit(Op::ElemAddr(p, iv), line);
