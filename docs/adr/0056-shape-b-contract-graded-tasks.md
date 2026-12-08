@@ -211,3 +211,43 @@ Decided by: the decision agent (for Lumina), on the coordinator's brief.
 - Restore decision 2 as written: up to two redesigns per slot, whatever the direction. Full authoring before any mini guard is already decision 2's rule.
 - Drop the direction rule.
 
+## Amendment 2 (2026-12-09): `nandkv`'s scale and case set before authoring, and a fresh gate
+
+Decided by: the decision agent (for Lumina), on the coordinator's brief, from the independent design review of `nandkv` (#262, `https://github.com/onuri-lang/onuri/pull/262#issuecomment-7524906384`). `nandkv` is the public slot's redesign.
+
+### Why
+
+**F1, speed.** The Opus gate program (a beam search, a plausible primary-model solution) takes 4.1 s of Python CPU over the 40 cases. That is about 160 times the reference. By ADR-0054's calibration (about 9·10^8 Onuri steps for 2.69 s of Python CPU), it is about 1.4·10^9 steps against the 1.6·10^9 pool. That breaks decision 5's rule that every plausible design stays at least 10× under the pool. A search-style solution could fail only in Onuri.
+
+**F2, output length.** The 256-word output cap ties the cases to the reference design's economy:
+- graded cases reach 240 and 225 words;
+- a valid design that spends about 6 more MOVEs fails on length alone;
+- the second reference design (O) has not been run against the cap.
+
+### Decision
+
+1. **The scale is fixed before authoring**, by the design agent, under two acceptance rules.
+   - **Speed.** Every program the gate produced that passes the checker, and both reference designs, must take at most 0.48 s of Python CPU over all graded cases, measured as the review measured it. That is 1.6·10^8 steps, a tenth of the pool, by the same calibration. In authoring, the Onuri port of the search-style middle form is measured in steps, and it must be at most 1.6·10^8 for the whole grade. That measurement, not the conversion, decides.
+   - **Output length.** A case is admitted only if both reference designs, G and O (O prototyped now), fit in at most 192 words. The record gives the smallest headroom in the set.
+   - **How.** The designer may reduce the case count, the script lengths, the chip size or the action budget per command. It must keep the case families the gate's Haiku failed (one erase per command with pinned snapshots), at sizes that meet both rules, and not drop them.
+   - The two gate programs are kept under `pilot/variants/nandkv/gate/`, where authoring grades them under the limits, and their real times on the graded cases are recorded.
+2. **The slot goes through the gate again.** The scale is stated in the text, so the solvers would see a different task.
+   - **Re-gate:** fresh Opus and Haiku cold solves, with the benchmark prompt (amendment 1).
+   - **Why, rather than regrading the old programs:** a smaller scale could plausibly make the task easier for Haiku. Its failures were on large cases near the cap, which the length rule may shrink.
+   - **The outcome follows amendment 1:**
+     - Haiku fails and Opus passes: authoring goes ahead;
+     - Haiku passes: no second redesign, and the slot is authored in full for the mini guard;
+     - Opus fails: the second redesign is kept.
+3. **F3, size.** The Rust and Onuri references use whichever of designs G and O is the natural larger one. If neither reaches 500 code lines without padding, the case comes back to the decision agent before review.
+4. **F4, wording.**
+   - Rule 1 reads "before this command" instead of "so far".
+   - The text says that for a DEL of an absent key, either NONE or a delete record is accepted.
+   - The redundant "every slot after it is empty too" may stay.
+   - Authoring fills the limits section and the examples.
+5. **F5, record.** `gate-2.md` fills in Haiku's grade runs and time, or says why they are unknown. It also notes the thin margin: 38/40, both failures in one family.
+
+### To revert
+
+- Drop the two acceptance rules: the scale stays as drafted, and the cap stays at 256 words without headroom.
+- Drop the re-gate: authoring follows the first gate's result.
+
