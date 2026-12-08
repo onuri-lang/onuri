@@ -20,8 +20,77 @@ pub fn programs() -> Vec<(&'static str, &'static str, Vec<u32>, bool)> {
             vec![9, 16, 25, 36, 49, 14, 4, 64, 12],
             false,
         ),
+        ("fn_array_field_for", FN_ARRAY_FIELD_FOR, vec![7], false),
+        (
+            "fn_array_field_views",
+            FN_ARRAY_FIELD_VIEWS,
+            vec![14, 6, 14, 15, 2],
+            false,
+        ),
     ]
 }
+
+/// Issue #228: `for g in &s.cbs` over an array of function pointers that is a struct field.
+/// The frontend steps the element-0 pointer under a `bounds.check` against the array's
+/// constant length, which the verifier reads as an index into the array (RFC-0011 4.2).
+const FN_ARRAY_FIELD_FOR: &str = "
+extern fn output(v: u32);
+struct S {
+    cbs: [fn(u32) -> u32; 2],
+    n: u32,
+}
+fn dbl(x: u32) -> u32 { return x * 2; }
+fn inc(x: u32) -> u32 { return x + 1; }
+#[entry]
+fn main() {
+    let s = S { cbs: [dbl, inc], n: 3 };
+    var t: u32 = s.n;
+    for g in &s.cbs { t = g(t); }
+    output(t);
+}
+";
+
+/// More shapes of #228: the array field between other fields, through a `&S` parameter, in a
+/// nested struct with a `break`, a `cap(no_heap)` array next to a plain pointer field iterated
+/// in a `cap(no_heap)` function (each call class-checked), and a local array.
+const FN_ARRAY_FIELD_VIEWS: &str = "
+extern fn output(v: u32);
+struct S { tag: u32, cbs: [fn(u32) -> u32; 3], n: u32 }
+struct O { a: u32, s: S, after: fn(u32) -> u32 }
+struct H { hs: [#[cap(no_heap)] fn(u32) -> u32; 2], plain: fn(u32) -> u32 }
+fn dbl(x: u32) -> u32 { return x * 2; }
+fn inc(x: u32) -> u32 { return x + 1; }
+#[cap(no_heap)] fn sq(x: u32) -> u32 { return x * x; }
+#[cap(no_heap)] fn dec(x: u32) -> u32 { return x - 1; }
+fn run(s: &S, t0: u32) -> u32 {
+    var t: u32 = t0;
+    for g in &s.cbs { t = g(t); }
+    return t;
+}
+#[cap(no_heap)] fn run_nh(h: &H, t0: u32) -> u32 {
+    var t: u32 = t0;
+    for g in &h.hs { t = g(t); }
+    return t;
+}
+#[entry]
+fn main() {
+    let s = S { tag: 9, cbs: [dbl, inc, dbl], n: 3 };
+    var t: u32 = s.n;
+    for g in &s.cbs { t = g(t); }
+    output(t);
+    output(run(&s, 1));
+    let o = O { a: 1, s: S { tag: 0, cbs: [inc, inc, dbl], n: 5 }, after: dbl };
+    var u: u32 = o.s.n;
+    for g in &o.s.cbs { if u > 100 { break; } u = g(u); }
+    output(u);
+    let h = H { hs: [sq, dec], plain: dbl };
+    output(run_nh(&h, 4));
+    let a: [fn(u32) -> u32; 2] = [inc, dbl];
+    var v: u32 = 0;
+    for g in &a { v = g(v); }
+    output(v);
+}
+";
 
 /// Coerced function pointers stored to memory (review of #131, B1): a `no_heap` function in a
 /// plain `var`, a reassignment, a struct field, an `Option`, an array, an `if`-joined

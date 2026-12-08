@@ -138,6 +138,14 @@ The set of struct names whose definition holds a function pointer is computed on
 
 To revert: drop the `near` set in `check::pointer_steps` and its two uses (the constant array index and the constant `copy.bytes` count). The refused variants of `arrays_inside_a_struct_with_a_function_pointer_stay_in_bounds`, and P2 and P4 in cg-a64's `relabelled_memory_traps_fnptr_class`, are then accepted again and trap `fnptr_class` at run time; the class check still holds them. To make the rule stricter, change the frontend's array views first and keep `tests/adversarial/fnptr_views/` accepted. Keep the precomputed name set; it changes no answer.
 
+### 13. A step from an element of a known array of function pointers (#228)
+
+Decision 12 kept the rule for memory whose own type holds a function pointer: inside a struct, no step from an element pointer. So `for g in &s.cbs`, with `cbs: [fn(u32) -> u32; 2]` a struct field, was refused by every back end's `verify`: the frontend gives `%q = elem.addr %cbs, 0` and then `elem.addr %q, %i`, bounded only by the loop condition.
+
+Decision: the frontend puts `bounds.check %i, %len` before that step when the element type holds a function pointer (for an array field `%len` is the constant length). The verifier accepts a step `elem.addr %q, %x` from `%q = elem.addr %a, c`, with `c` a constant and `%a` a pointer to `[E; n]`, when `c + x < n` is shown as for a direct index: `x` a constant, or a dominating `bounds.check %x` against a constant no larger than `n - c`. That address is element `c + x` of `%a`, which `elem.addr %a, c + x` reaches under the existing rule, so the step reaches nothing the direct index does not. Everything else stays refused: a step without the check, a check against more than `n - c`, a non-constant `c`, a check after the step or of another value, a base that is not an array (`interp/tests/fnptr.rs`, `a_step_over_a_function_pointer_array_field_needs_its_bound`), and a slice parameter or a subslice, whose length is not a constant (`function_pointer_views_that_stay_refused`). The extra `bounds.check` runs only in loops over function-pointer views, which were refused before or iterate a local array.
+
+To revert: drop `step_in_array` in `check::pointer_steps` and the frontend's `et.has_fnptr()` condition in `lower_for`; `tests/adversarial/fnptr_views/fn_array_field_for.onu` and the two `fn_array_field_*` programs of `cg-a64/tests/fnptr_src_corpus` are then refused again.
+
 ## Consequences
 
 - A module that fails these rules is a bug in whoever produced it (section 8). The producers found emitting such IR when the rules were turned on are listed in the PR, each fixed at the producer.

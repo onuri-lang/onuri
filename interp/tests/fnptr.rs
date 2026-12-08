@@ -1053,6 +1053,365 @@ fn @main() -> unit {
     assert!(e.contains("copy.bytes %f0, %t0, %two"), "{e}");
 }
 
+/// Issue #228: `for g in &s.cbs` over an array of function pointers that is a struct field
+/// next to a function-pointer field `f`. The frontend gives `%q = elem.addr %cbs, 0` and, in
+/// the loop, `bounds.check %i, %len` (`%len` the constant 2) before `elem.addr %q, %i`; the
+/// verifier reads that step as the index `0 + i` into `[fnptr; 2]`. Each mutation below breaks
+/// one part of that evidence and must still be refused.
+const FIELD_FOR: &str = "
+struct S { cbs: [fn(u32) -> u32; 2], f: fn(u32) -> u32, n: u32 }
+fn dbl(x: u32) -> u32 { return x * 2; }
+fn inc(x: u32) -> u32 { return x + 1; }
+#[entry]
+fn main() -> u32 {
+    let s = S { cbs: [dbl, inc], f: dbl, n: 3 };
+    var t: u32 = s.n;
+    for g in &s.cbs { t = g(t); }
+    return t;
+}
+";
+
+/// Where #228's loop lies in `@main`: (block, position) of `bounds.check`; the step follows it.
+fn field_for_parts(m: &onuri_interp::ir::Module) -> (usize, usize) {
+    use onuri_interp::ir::Op;
+    let f = m.fns.iter().find(|f| f.name == "@main").unwrap();
+    for (b, bl) in f.blocks.iter().enumerate() {
+        for (k, i) in bl.insts.iter().enumerate() {
+            if matches!(i.op, Op::BoundsCheck(..)) {
+                assert!(matches!(bl.insts[k + 1].op, Op::ElemAddr(..)), "{bl:?}");
+                return (b, k);
+            }
+        }
+    }
+    panic!("no bounds.check in @main");
+}
+
+#[test]
+fn a_step_over_a_function_pointer_array_field_needs_its_bound() {
+    use onuri_interp::front::{Candidate, compile_with};
+    use onuri_interp::ir::{Inst, Lit, Module, Op};
+    let base = compile_with(FIELD_FOR, Candidate::A).unwrap_or_else(|d| panic!("{}", d.to_json()));
+    let errs = |m: &Module| match check(m) {
+        Ok(_) => String::new(),
+        Err(e) => e.iter().map(|d| d.to_json()).collect::<Vec<_>>().join("\n"),
+    };
+    let ret = |m: &Module| {
+        let mut vm = Machine::new(m, TaskHost::new(vec![])).map_err(|d| d.to_json())?;
+        vm.run_entry()
+            .map(|o| format!("{o:?}"))
+            .map_err(|d| d.to_json())
+    };
+    // The issue's program: accepted, and 3 * 2 + 1.
+    assert_eq!(errs(&base), "");
+    assert!(ret(&base).unwrap().contains("v: 7"), "{:?}", ret(&base));
+    let (lb, lk) = field_for_parts(&base);
+    let main = base.fns.iter().position(|f| f.name == "@main").unwrap();
+    // `%name = const u32 v`, put at the top of the entry block.
+    let konst = |m: &mut Module, name: &str, v: i128| {
+        m.fns[main].blocks[0].insts.insert(
+            0,
+            Inst {
+                dest: Some(name.into()),
+                op: Op::Const(U32, Lit::Int(v)),
+                line: 0,
+            },
+        );
+    };
+    let step = |m: &Module| match &m.fns[main].blocks[lb].insts[lk + 1].op {
+        Op::ElemAddr(q, x) => (q.clone(), x.clone()),
+        o => panic!("{o:?}"),
+    };
+    // The definition of `v` in `@main`.
+    let def = |m: &mut Module, v: &str| -> (usize, usize) {
+        for (b, bl) in m.fns[main].blocks.iter().enumerate() {
+            if let Some(k) = bl.insts.iter().position(|i| i.dest.as_deref() == Some(v)) {
+                return (b, k);
+            }
+        }
+        panic!("{v} undefined");
+    };
+    let refused = "would reach the next field";
+    let mutate = |what: &str, f: &dyn Fn(&mut Module), want: &str| {
+        let mut m = base.clone();
+        f(&mut m);
+        let e = errs(&m);
+        if want.is_empty() {
+            assert_eq!(e, "", "{what}");
+        } else {
+            assert!(e.contains(want), "{what}: {e}");
+        }
+        m
+    };
+    // 1. No bounds.check: the step has no bound.
+    mutate(
+        "no bounds.check",
+        &|m| {
+            m.fns[main].blocks[lb].insts.remove(lk);
+        },
+        refused,
+    );
+    // 2. A bound one past the array's length.
+    mutate(
+        "bounds.check against 3",
+        &|m| {
+            if let Op::BoundsCheck(_, n) = &mut m.fns[main].blocks[lb].insts[lk].op {
+                *n = "%three".into();
+            }
+            konst(m, "%three", 3);
+        },
+        refused,
+    );
+    // 3. The bounds.check guards another value (`i + 1`), not the step's index.
+    mutate(
+        "bounds.check of another value",
+        &|m| {
+            let (_, x) = step(m);
+            let other = m.fns[main].blocks[lb].insts[..lk]
+                .iter()
+                .rev()
+                .find_map(|i| match &i.op {
+                    Op::Bin(_, _, a, _) if *a == x => i.dest.clone(),
+                    _ => None,
+                })
+                .expect("i + 1");
+            if let Op::BoundsCheck(i, _) = &mut m.fns[main].blocks[lb].insts[lk].op {
+                *i = other;
+            }
+        },
+        refused,
+    );
+    // 4. The bounds.check comes after the step, so it does not guard it.
+    mutate(
+        "bounds.check after the step",
+        &|m| {
+            let insts = &mut m.fns[main].blocks[lb].insts;
+            insts.swap(lk, lk + 1);
+        },
+        refused,
+    );
+    // 5. The element pointer starts at index 1: `1 + i` reaches index 2, the field `f`.
+    let start = |m: &mut Module, op: Op| {
+        let (q, _) = step(m);
+        let (b, k) = def(m, &q);
+        let Op::ElemAddr(_, c) = m.fns[main].blocks[b].insts[k].op.clone() else {
+            panic!()
+        };
+        let (b, k) = def(m, &c);
+        m.fns[main].blocks[b].insts[k].op = op;
+    };
+    mutate(
+        "start at index 1",
+        &|m| start(m, Op::Const(U32, Lit::Int(1))),
+        refused,
+    );
+    // ... unless the bound shrinks with it: then `1 + i < 2`, accepted, and the second
+    // iteration traps at the bounds.check instead of reaching `f`.
+    let shrunk = mutate(
+        "start at index 1, bound 1",
+        &|m| {
+            start(m, Op::Const(U32, Lit::Int(1)));
+            if let Op::BoundsCheck(_, n) = &mut m.fns[main].blocks[lb].insts[lk].op {
+                *n = "%one_".into();
+            }
+            konst(m, "%one_", 1);
+        },
+        "",
+    );
+    let e = ret(&shrunk).unwrap_err();
+    assert!(e.contains("out of bounds"), "{e}");
+    // 6. A start index that is not a constant.
+    mutate(
+        "dynamic start index",
+        &|m| {
+            let n = m.fns[main]
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find_map(|i| match &i.op {
+                    Op::Load(p) => Some((i.dest.clone().unwrap(), p.clone())),
+                    _ => None,
+                })
+                .unwrap();
+            start(m, Op::Load(n.1));
+        },
+        refused,
+    );
+    // 7. Not an array: the element-0 pointer of the single function-pointer field `f`, stepped
+    //    as if it were the array (`for g in &s.f` with the types kept consistent).
+    mutate(
+        "step over a field that is not an array",
+        &|m| {
+            let (q, _) = step(m);
+            let (b, k) = def(m, &q);
+            let Op::ElemAddr(fa, _) = m.fns[main].blocks[b].insts[k].op.clone() else {
+                panic!()
+            };
+            let (b, k) = def(m, &fa);
+            let Op::FieldAddr(s, _) = m.fns[main].blocks[b].insts[k].op.clone() else {
+                panic!()
+            };
+            m.fns[main].blocks[b].insts[k].op = Op::FieldAddr(s, 1);
+        },
+        refused,
+    );
+}
+
+/// Issue #228 from source: what stays refused next to `for g in &s.cbs`.
+#[test]
+fn function_pointer_views_that_stay_refused() {
+    use onuri_interp::front::{Candidate, compile_with};
+    let head = "
+struct S { cbs: [fn(u32) -> u32; 2], f: fn(u32) -> u32, n: u32 }
+fn dbl(x: u32) -> u32 { return x * 2; }
+fn inc(x: u32) -> u32 { return x + 1; }
+";
+    let outcome = |body: &str| {
+        let src = format!("{head}{body}");
+        match compile_with(&src, Candidate::A) {
+            Err(d) => d.to_json(),
+            Ok(m) => match check(&m) {
+                Ok(_) => String::new(),
+                Err(e) => e.iter().map(|d| d.to_json()).collect::<Vec<_>>().join("\n"),
+            },
+        }
+    };
+    let main = |stmt: &str| {
+        format!(
+            "#[entry]\nfn main() -> u32 {{\n    let s = S {{ cbs: [dbl, inc], f: dbl, n: 3 }};\n    var t: u32 = s.n;\n    {stmt}\n    return t;\n}}\n"
+        )
+    };
+    // The issue's loop: accepted.
+    assert_eq!(outcome(&main("for g in &s.cbs { t = g(t); }")), "");
+    let cases: Vec<(&str, String, &str)> = vec![
+        // Not an array: a single function-pointer field.
+        (
+            "non-array field",
+            main("for g in &s.f { t = g(t); }"),
+            "expected an array or a view",
+        ),
+        (
+            "by value",
+            main("for g in s.cbs { t = g(t); }"),
+            "not_iterable",
+        ),
+        // A call through the element with the wrong signature.
+        (
+            "wrong argument",
+            main("for g in &s.cbs { t = g(true); }"),
+            "expected Int",
+        ),
+        (
+            "wrong arity",
+            main("for g in &s.cbs { t = g(t, t); }"),
+            "takes 1 argument(s), got 2",
+        ),
+        // A `cap(no_heap)` function may not call through the plain pointers of the array.
+        (
+            "plain pointer in no_heap",
+            format!(
+                "#[cap(no_heap)] fn run(s: &S, t0: u32) -> u32 {{\n    var t: u32 = t0;\n    for g in &s.cbs {{ t = g(t); }}\n    return t;\n}}\n{}",
+                main("t = run(&s, t);")
+            ),
+            "which is not `#[cap(no_heap)]`",
+        ),
+        // A slice parameter has no array this function can see: the step rule still refuses it.
+        (
+            "slice parameter",
+            format!(
+                "fn run(cbs: &[fn(u32) -> u32], t0: u32) -> u32 {{\n    var t: u32 = t0;\n    for g in cbs {{ t = g(t); }}\n    return t;\n}}\n{}",
+                main("t = run(&s.cbs, t);")
+            ),
+            "would reach the next field",
+        ),
+    ];
+    for (what, body, want) in cases {
+        let e = outcome(&body);
+        assert!(e.contains(want), "{what}: {e}");
+    }
+}
+
+/// The `bounds.check` that bounds an index into an array of function pointers must dominate
+/// the index's use across blocks, not only precede it in one block (review of #254). Each
+/// shape is checked for the step of #228 (`elem.addr %q, %x` from `%q = elem.addr %a, 0`) and
+/// for the direct index (`elem.addr %a, %x`). `%a` is a parameter, so it may lie inside a
+/// struct, next to the field after it. Reviewer's IR (`r254/sibling.oir`, `otherbr.oir`,
+/// `latch.oir`).
+#[test]
+fn a_bounds_check_guards_an_array_index_only_where_it_dominates() {
+    let module = |body: &str, direct: bool| {
+        let step = if direct {
+            "elem.addr %a, %x"
+        } else {
+            "elem.addr %q, %x"
+        };
+        format!(
+            "onuri.ir 0
+fn @g(%a: ptr<[fnptr<(u32) -> u32>; 2], private>, %x: u32, %k: bool) -> u32 {{
+^entry:
+    %c = const u32 0
+    %n = const u32 2
+    %q = elem.addr %a, %c
+{}
+}}
+",
+            body.replace("STEP", step)
+        )
+    };
+    let call = "    %p = STEP\n    %f = load %p\n    %r = call_indirect %f(%x)";
+    let cases: Vec<(&str, String, bool)> = vec![
+        // Controls: a check before the step in its block, and one in a dominating block.
+        (
+            "same block",
+            format!("    bounds.check %x, %n\n{call}\n    ret %r"),
+            true,
+        ),
+        (
+            "dominating block",
+            format!("    bounds.check %x, %n\n    br ^s\n^s:\n{call}\n    ret %r"),
+            true,
+        ),
+        // The check in one arm of a diamond, the step at the join.
+        (
+            "diamond",
+            format!(
+                "    cond_br %k, ^l, ^r\n^l:\n    bounds.check %x, %n\n    br ^j\n^r:\n    br ^j\n^j:\n{call}\n    ret %r"
+            ),
+            false,
+        ),
+        // The check in one branch, the step in the other.
+        (
+            "other branch",
+            format!(
+                "    cond_br %k, ^l, ^r\n^l:\n    bounds.check %x, %n\n    ret %x\n^r:\n{call}\n    ret %r"
+            ),
+            false,
+        ),
+        // The step in the loop header, the check in the latch: the first iteration is unchecked.
+        (
+            "latch",
+            format!(
+                "    br ^h\n^h:\n{call}\n    br ^l\n^l:\n    bounds.check %x, %n\n    cond_br %k, ^h, ^e\n^e:\n    ret %r"
+            ),
+            false,
+        ),
+    ];
+    for direct in [false, true] {
+        let refused = if direct {
+            "needs a constant index below 2 or a dominating bounds.check"
+        } else {
+            "would reach the next field"
+        };
+        for (what, body, ok) in &cases {
+            let e = errors(&module(body, direct));
+            if *ok {
+                assert_eq!(e, "", "{what} (direct {direct})");
+            } else {
+                assert!(e.contains(refused), "{what} (direct {direct}): {e}");
+            }
+        }
+    }
+}
+
 /// The general rule: only a pointer to an array element steps.
 #[test]
 fn only_element_pointers_step() {

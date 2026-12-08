@@ -101,8 +101,8 @@ accept
 []: interp [] ok (ret=11) | x64 n/a | a64 same | thumb n/a | wasm n/a
 
 == fnptr_views/fn_array_field_for.onu
-known-bug: #228, the frontend steps the element-0 pointer of an array of function pointers that is a struct field, which the verifier refuses
-check-reject verify line=13 msg=elem.addr %t17, %t26: stepping a pointer to memory that holds a function pointer and may lie inside a struct would reach the next field (RFC-0011 4.2)
+accept
+[]: interp [] ok (ret=7) | x64 n/a | a64 same | thumb n/a | wasm n/a
 
 == fnptr_views/for_over_field.onu
 accept
