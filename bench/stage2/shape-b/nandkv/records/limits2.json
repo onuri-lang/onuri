@@ -1,0 +1,258 @@
+{
+ "host": "pop-os",
+ "start": "2026-12-09T04:19:59+0900",
+ "runs": 5,
+ "max_load": 2.0,
+ "S": {
+  "rust": {
+   "S_us": 721.0,
+   "samples": 130,
+   "lowest_us": 671,
+   "highest_us": 806
+  },
+  "python": {
+   "S_us": 17325.0,
+   "samples": 130,
+   "lowest_us": 16732,
+   "highest_us": 19721
+  },
+  "ts": {
+   "S_us": 109699.5,
+   "samples": 130,
+   "lowest_us": 106298,
+   "highest_us": 120088
+  }
+ },
+ "tasks": {
+  "nandkv": {
+   "rust": {
+    "C_us": 1036,
+    "C_case": 10,
+    "per_case_us": [
+     765,
+     782,
+     790,
+     969,
+     906,
+     804,
+     872,
+     857,
+     951,
+     893,
+     1036,
+     967,
+     880,
+     848,
+     818,
+     790,
+     788,
+     820,
+     797,
+     863,
+     831,
+     822,
+     822,
+     810,
+     793,
+     835
+    ],
+    "peak_rss_kb": 2024,
+    "L_unrounded_s": 0.315721,
+    "L_s": 1
+   },
+   "python": {
+    "C_us": 29358,
+    "C_case": 10,
+    "per_case_us": [
+     28084,
+     27523,
+     28279,
+     29011,
+     28216,
+     28217,
+     28286,
+     28435,
+     28029,
+     28448,
+     29358,
+     28468,
+     28639,
+     28420,
+     27729,
+     28486,
+     27679,
+     27787,
+     28120,
+     28412,
+     28014,
+     28074,
+     28039,
+     28450,
+     27984,
+     28065
+    ],
+    "peak_rss_kb": 12180,
+    "L_unrounded_s": 12.050325,
+    "L_s": 13
+   },
+   "ts": {
+    "C_us": 146718,
+    "C_case": 14,
+    "per_case_us": [
+     138874,
+     142543,
+     143988,
+     140553,
+     140862,
+     143850,
+     141607,
+     143936,
+     141647,
+     141939,
+     143606,
+     141625,
+     140634,
+     144139,
+     146718,
+     143467,
+     138982,
+     140900,
+     143034,
+     139860,
+     140584,
+     140832,
+     141376,
+     141300,
+     141230,
+     140692
+    ],
+    "peak_rss_kb": 73828,
+    "L_unrounded_s": 37.1281995,
+    "L_s": 38
+   }
+  }
+ },
+ "rounds": [
+  {
+   "task": "nandkv",
+   "lang": "rust",
+   "round": 0,
+   "load_before": 1.9,
+   "load_after": 1.9,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "rust",
+   "round": 1,
+   "load_before": 1.9,
+   "load_after": 1.9,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "rust",
+   "round": 2,
+   "load_before": 1.9,
+   "load_after": 1.9,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "rust",
+   "round": 3,
+   "load_before": 1.9,
+   "load_after": 1.91,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "rust",
+   "round": 4,
+   "load_before": 1.91,
+   "load_after": 1.91,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "python",
+   "round": 0,
+   "load_before": 1.91,
+   "load_after": 1.91,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "python",
+   "round": 1,
+   "load_before": 1.91,
+   "load_after": 1.91,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "python",
+   "round": 2,
+   "load_before": 1.91,
+   "load_after": 1.92,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "python",
+   "round": 3,
+   "load_before": 1.92,
+   "load_after": 1.92,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "python",
+   "round": 4,
+   "load_before": 1.92,
+   "load_after": 1.92,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "ts",
+   "round": 0,
+   "load_before": 1.92,
+   "load_after": 1.93,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "ts",
+   "round": 1,
+   "load_before": 1.93,
+   "load_after": 1.94,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "ts",
+   "round": 2,
+   "load_before": 1.94,
+   "load_after": 1.94,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "ts",
+   "round": 3,
+   "load_before": 1.94,
+   "load_after": 1.87,
+   "kept": true
+  },
+  {
+   "task": "nandkv",
+   "lang": "ts",
+   "round": 4,
+   "load_before": 1.87,
+   "load_after": 1.81,
+   "kept": true
+  }
+ ],
+ "end": "2026-12-09T04:20:41+0900"
+}

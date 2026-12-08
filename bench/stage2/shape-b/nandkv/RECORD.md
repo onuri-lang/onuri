@@ -147,17 +147,46 @@ above ran with cargo-mutants' own directories.
 - **Round 3's Python results** above are this record's runs of the kept programs with the
   checker, not the coordinator's gate record, which is kept elsewhere.
 
-LIMITS_SECTION
+## Native limits (ADR-0054 decision 2, amendments 6 and 7)
 
-## Commands
+`measure.py limits --tasks nandkv --runs 5 --max-load 2` twice, then one `measure.py grade` of
+each reference with `--max-load 2` (amendment 7's draws, load below 2 before and after). `C` of a
+limits run is the largest per-case median; of a grade, the largest case. Raw records:
+`records/`.
 
-- Tests: `cargo test --release -p onuri-interp --test stage2_nandkv` (Python and Node.js on
-  `PATH` for their references).
-- The authoring fuzz: `python3 bench/stage2/shape-b/nandkv/corpus.py fuzz 10000 100000 >
-  inputs.txt`, the four references run on it (outputs as `label|input|output` lines), then
-  `FUZZ_FILE=… cargo test --release -p onuri-interp --test stage2_nandkv -- --ignored --exact
-  fuzz_from_file --nocapture`.
-- Onuri steps of any package: `PKG=dir cargo test --release -p onuri-interp --test
-  stage2_nandkv -- --ignored --exact onuri_steps --nocapture`.
-- Limits: `pilot/variants/measure.py limits --tasks nandkv --runs 5 --max-load 2`, and `grade
-  nandkv reference|gate/<program> <lang>`.
+| Draw (time order) | Load | `S` Rust / Python / TS (µs) | `C` Rust / Python / TS (µs) | `L` unrounded, s (Rust / Python / TS) |
+|---|---|---|---|---|
+| limits 1, 04:09–04:19 | 1.87–1.98 kept (5 rounds redone) | 720 / 17,314 / 110,354 | 1,077 / 29,379 / 144,939 (cases 10, 10, 15) | 0.357 / 12.082 / 34.696 |
+| limits 2, 04:19–04:20 | 1.81–1.94 | 721 / 17,325 / 109,700 | 1,036 / 29,358 / 146,718 (10, 10, 14) | 0.316 / 12.050 / 37.128 |
+| reference grades, 04:20, gate 2 | 1.81–1.82 | the day's smallest: 720 / 17,314 / 109,700 | 1,029 / 38,450 / 156,600 (10, 24, 2) | 0.310 / 21.156 / 47.010 |
+
+**Held-out test.** Limits 2 lies under limits 1's 2 / 50 / 200 s, and the gated grades under them
+too (0.31 < 2, 21.2 < 50, 47.0 < 200): no breach, so the multiplier stays 3.44. **The limits**
+(3.44 × the largest admitted draw, then the grid): **Rust** 0.357 → 1.23 → **2 s**; **Python**
+21.156 → 72.8 → **100 s**; **TypeScript** 47.010 → 161.7 → **200 s**. Python's cell rises one
+grid step through its grade draw (a small case, 38 ms, as in `fairshare`). TypeScript's `C − S`
+is 35–47 ms, under the 145 ms line of `DESIGN.md`. Peak RSS: 2.0 MiB (Rust), 11.9 MiB (Python),
+72 MiB (TypeScript, start-up included). The re-gate's text stated `fairshare`'s limits (Rust 5 s);
+the text now states the measured 2 s, the only change against the re-gated text in that
+paragraph.
+
+**Onuri:** the reference takes 1,250,299 steps for the whole grade (the 26 cases), against the
+pool of 1.6·10^9; the plausible search designs, 1.15·10^7 and 1.46·10^8 (above). Every program
+here keeps decision 1's 10× margin.
+
+**The gate programs under the limits** (`measure.py grade nandkv gate/<program> python --limit
+none`, one run per case, load 1.82, not load-gated; `records/gate-*.json`): all far under
+Python's 100 s.
+
+| Program | Result | Largest case CPU | Whole grade CPU |
+|---|---|---|---|
+| Round 2, Opus | 26 / 26 | 47.9 ms (case 9) | 0.85 s |
+| Round 3, Opus | 26 / 26 | 33.6 ms (case 5) | 0.63 s |
+| Round 2, Haiku | 26 / 26 | 21.2 ms (case 8) | 0.54 s |
+| Round 3, Haiku | fails case 10 (raises "no plan within the action limit") | 21.9 ms (case 1) | 0.23 s (cases 0–9) |
+
+**Bias list:** no entry so far. The two Opus searches pass in Onuri with over 10× margin on the
+pool and in Python far under its limit. **Open:** decision 5 asks for every plausible middle
+form in all four languages; the gate's searches exist in Python and Onuri only (no Rust or
+TypeScript ports were written here). At 34–48 ms of Python CPU per case, a native port would sit
+far under 2 s and 200 s, so no verdict could differ, but that is an estimate, not a measurement.
