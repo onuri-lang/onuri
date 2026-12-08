@@ -82,7 +82,9 @@
 //! wider or narrower than 32 bits for `atomic.rmw`, volatile accesses
 //! other than to 8 to 32-bit integers (bool included), `copy.bytes` of
 //! mixed-size scalars (a struct or enum value) with a count that is not a
-//! constant, and a function whose frame is larger than the stack.
+//! constant, a function whose frame is larger than the stack, and `inttoptr`
+//! to a pointer that is not volatile (an integer address is a device
+//! address; the interpreter stops a plain access there with E7, #207).
 
 use std::collections::HashMap;
 
@@ -1718,7 +1720,21 @@ impl<'m> E<'m> {
                 self.norm(R0, t);
                 store(self, R0)?;
             }
-            Op::IntToPtr(a, _) => {
+            Op::IntToPtr(a, t) => {
+                // Every integer address is a device address in an executable (spec/ir-v0.md
+                // section 3), and a plain access to one is the interpreter's E7 error. A
+                // non-volatile pointer from `inttoptr` has no use but such an access (also
+                // after `field.addr`/`elem.addr`, a call or a store to memory), and those
+                // flows are not tracked, so the conversion itself is refused (#207). This
+                // closes the direct route only: an out-of-bounds `elem.addr` or `copy.bytes`
+                // that the verifier accepts can still read a stored volatile pointer back as
+                // a plain one (#259).
+                if !matches!(t, Ty::Ptr { volatile: true, .. }) {
+                    return Err(fx.err(format!(
+                        "inttoptr to {}: this target supports only a volatile pointer (a device register, `Volatile<T>::at`); a plain access through an integer address is E7, use volatile.load/store",
+                        onuri_interp::ir::print::ty(t)
+                    )));
+                }
                 self.ld(fx, a, R0)?;
                 store(self, R0)?;
             }
