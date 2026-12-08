@@ -51,13 +51,21 @@ changed:
 No method hint was added; the notes describe the shown outputs only, and say other outputs may be
 valid.
 
-## The checker (`check.rs`, version `nandkv-2`)
+## The checker (`check.rs`, version `nandkv-3`)
 
 - **Version `nandkv-2`** (review of #268): `max_output` now uses `checked_*` only (no
   `saturating_*`, which #267's rules forbid), and the two `impl Into<String>` parameters take a
   `String`. The results are the same for every input (`max_output_follows_the_text` pins them,
   `usize::MAX` included), but the code of `max_output` changed, so the version moves (decision 6
   rule 1).
+- **Version `nandkv-3`** (re-check of #268, #267's authoring rule (a): an overflow never becomes a
+  sentinel, no `min`/`map_or` on a checked result): `max_output` is a table lookup with no
+  arithmetic (`BOUNDS`, `26·n` for `n` = `N − 4` from 0 to 9, then the cap of 256), and `check`
+  compares the length with `(N − 4)·(3M + 2)` with no `min` (the cap of 256 already held through
+  `max_output`, checked first; a comparison with 256 there was redundant, which mutation testing
+  showed, and was removed). The verdicts are the same
+  for every input (`max_output_follows_the_text` compares the table with `min(256, 26·(N − 4))`
+  for every `N` up to 1,000, and `usize::MAX`); only the `length` detail's wording changed.
 - `max_output(n) = min(256, 26·(n − 4))`: the text's bound with `M` at most 8 (the grader's
   length check, before `check`). `check` applies the bound with the input's own `M` first, before
   it reads any word.

@@ -142,6 +142,12 @@ fn max_output_follows_the_text() {
     assert_eq!(max_output(14), 256);
     assert_eq!(max_output(128), 256);
     assert_eq!(max_output(usize::MAX), 256);
+    // The table form gives the text's min(256, 26·(N − 4)) for every input length up to and
+    // past the input cap.
+    for n in 0..=1000usize {
+        let want = if n < 4 { 0 } else { (26 * (n - 4)).min(256) };
+        assert_eq!(max_output(n), want, "N = {n}");
+    }
 }
 
 /// Each kind of wrong output names its rule. The input: P 3, S 2, W 1, M 2; PUT 1, PUT 2, GET 1,

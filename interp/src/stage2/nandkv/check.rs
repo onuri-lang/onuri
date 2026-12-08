@@ -36,7 +36,7 @@ use std::fmt;
 
 /// The version of this checker (ADR-0056 decision 6 rule 1): change it with every change to
 /// [`check`] or [`max_output`].
-pub const VERSION: &str = "nandkv-2";
+pub const VERSION: &str = "nandkv-3";
 
 /// The word for "no slot" (`4294967295`).
 pub const NONE: u32 = u32::MAX;
@@ -89,15 +89,16 @@ fn bound(what: &str) -> Violation {
 /// at most 256 words, and at most `(N − 4)·(3·M + 2)` with `M` at most 8. [`check`] also applies
 /// the bound with the input's own `M`.
 pub fn max_output(input_len: usize) -> usize {
-    // Under 4 words there is no command, so no output. A product past `usize` is over the cap.
+    // No arithmetic: `26·(N − 4)` for the inputs it is below the cap, then the cap itself.
+    // Under 4 words there is no command, so no output.
     match input_len.checked_sub(4) {
         None => 0,
-        Some(n) => match n.checked_mul(26) {
-            None => MAX_OUTPUT,
-            Some(x) => x.min(MAX_OUTPUT),
-        },
+        Some(n) => BOUNDS.get(n).copied().unwrap_or(MAX_OUTPUT),
     }
 }
+
+/// `26·n` for `n` = `N − 4` from 0 to 9; from `n` = 10 on, `26·n` is past the cap of 256 words.
+const BOUNDS: [usize; 10] = [0, 26, 52, 78, 104, 130, 156, 182, 208, 234];
 
 /// One command of the input.
 #[derive(Clone, Copy, Debug)]
@@ -497,13 +498,13 @@ pub fn check(input: &[u32], output: &[u32]) -> Result<(), Violation> {
         .len()
         .checked_sub(4)
         .and_then(|x| x.checked_mul(per))
-        .ok_or_else(|| bound("output bound"))?
-        .min(MAX_OUTPUT);
+        .ok_or_else(|| bound("output bound"))?;
+    // The cap of 256 already held: `max_output` (at most 256) was checked above.
     if output.len() > own {
         return Err(Violation::new(
             "length",
             format!(
-                "{} words, over the bound of {own} (N = {}, M = {})",
+                "{} words, over the bound of (N − 4)·(3·M + 2) = {own} (N = {}, M = {})",
                 output.len(),
                 input.len(),
                 header.budget
