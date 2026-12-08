@@ -1,10 +1,10 @@
 # ADR-0056: Shape A was too easy: shape B, contract-graded tasks, with a gate before authoring
 
-- **Status:** Accepted on merge
+- **Status:** Accepted on merge. Revised once after the judge's refutation (`debates/decisions/ADR-0056/judge.md@ca9ecaf`), whose cure is adopted.
 - **Date:** 2026-12-09
 - **Decided by:** the decision agent (for Lumina), CONSTITUTION 6.7, under ADR-0044 decision 2 rules 2, 4 and 5. Prompt: `onuri-lang/harness` `agents/decision/AGENT.md@1b7ef8a`. Lumina's word on this case: none since ADR-0044. The coordinator's brief relays that Fable-model usage is to be reduced and progress is reported in percent.
 - **Applies:** ADR-0053 decision 3 and ADR-0055 decision 2, item 3 ("too easy" → shape B).
-- **Amends:** ADR-0055 decision 3: the full run's set takes shape-B tasks where it took shape-A ones.
+- **Amends:** ADR-0055 decision 3: the full run's set becomes the 4 maintenance tasks and 8 shape-B build tasks.
 - **Sources:**
   - the mini-guard record (2026-12-08, about 23:35–00:05; `onuri@c3eaa0d`, `harness@b6dcd93`), held outside the repository because it names the hidden candidate;
   - onuri #246 and #249 (the public candidate `fairshare`);
@@ -38,6 +38,8 @@ Decided by: the decision agent (for Lumina).
 - **The checker is trusted code in the grader,** written in Rust. It is deterministic: no clock, no randomness, no state between cases. It never sees which language or attempt it checks, so its verdict depends only on the input and the output.
 - **It is bounded.** Every checker runs in time polynomial in the input (at most 256 words) and is tested to finish each case within 1 s.
 - **Checker quality is part of authoring** (decision 2): the references are accepted, wrong outputs are rejected, and the checker is fuzzed differentially.
+- **The checker never panics.** It returns `Err` for every malformed output, and a panic on any authoring input fails a test. In a run, a checker panic or a check over 1 s is a harness failure. The checker is then fixed under review, and the attempt is graded again from its saved output. It is never dropped, and it is never tallied as a pass.
+- **Hidden checkers and prototypes live only in `onuri-lang/harness`** (`bench-hidden`). The public grader-mode PR carries the mode and public checkers only (ADR-0008 decision 2).
 - **ADR-0054 is unchanged.** Onuri's step pool and the native CPU, memory and stack limits apply to the program's run; the checker runs after it, in the grader. Native limits come from the references by amendment 6's rule.
 - **The scale stays small enough that no limit binds on a correct design.** Every reference design and every plausible middle form must pass Onuri's pool with at least 10× margin, and pass the native limits. Shape B separates by correctness, not by speed.
 - **`pilot`'s output.** A case's output is still `u32` words, and the failure report names the first violated property (`check`'s `Err`). Visible cases show that reason to the agent in fix rounds, as `wrong output` does now.
@@ -53,32 +55,47 @@ Decided by: the decision agent (for Lumina).
    - The text states no method and no complexity hint. Any scale given is only the input format's.
 2. **The cold-solve gate,** on the drafts, before any reference is authored:
    - **(a) A fresh Opus agent** solves each draft from the text alone. It must pass the prototype checker on every case; that is the floor check. Its time to a passing program, and any cue it names in the text, are recorded.
-   - **(b) A fresh smaller-model agent** (Haiku, through Claude Code, not the benchmark harness, so no token paste) solves each draft from the text alone, in Python, with up to 5 rounds against the visible cases.
+   - **(b) A fresh smaller-model agent** (Haiku, through Claude Code, not the benchmark harness) solves each draft from the text alone, in Python, with up to 5 rounds against the visible cases.
+     - It runs in a fresh directory that holds only the text and a `grade` wrapper. The wrapper counts the rounds and runs the prototype checker. The design notes and the checker's source are not readable from there, and the record says how this was ensured.
+     - The record states its scaffold: the subagent type, the tools, the turn cap, and how rounds were counted.
+     - **It is a pre-filter only.** It is not the benchmark's agent, so it never ends a shape by itself (decision 4).
    - **A candidate passes the gate** only if (a) passes and (b) fails final success on the prototype checker. A candidate that (b) passes is too easy and goes back to the design agent. One that (a) fails is too hard and goes back as well.
-   - **At most two redesigns per slot.** After that, the case comes to the decision agent.
+   - **At most two redesigns per slot.** After that, the slot comes to the decision agent with the direction of each rejection:
+     - **Rejected by (a):** the draft was too hard. That is a floor and says nothing about 4b.
+     - **Rejected only by (b):** the last draft is authored anyway and goes through the mini guard before anything else is decided.
    - A cold Opus solve that finds the method in about a minute is recorded as a warning sign. It does not fail a candidate alone, because the primary model has to be able to solve the task.
 3. **Authoring** of each candidate that passes the gate, in parallel with the grader mode:
    - the checker in Rust, tested to accept two references of **different designs** in each language and to reject at least 3 wrong outputs of distinct kinds, among them "valid format, wrong property";
    - references in four languages, written by fresh agents from the text alone;
-   - differential fuzzing of the checker against a brute-force checker on small cases (at least 10,000, 0 divergences);
+   - differential fuzzing of the checker against a brute-force checker on small inputs (at least 10,000, 0 divergences):
+     - **What the fuzz feeds,** for each input: the references' outputs, and corrupted ones. The corruptions include random words, single-word edits, swapped parts, invalid certificates, and certificates whose bound misses the cost by 1.
+     - **The brute force** decides the relation and the optimum by enumeration, never from the certificate.
+   - each reference's 3 plausible mistakes (ADR-0008 decision 1) fail under the checker in every language;
+   - **middle forms:**
+     - the design agent lists the plausible ones, and the independent review must try to add one;
+     - every program written in the gate or in authoring that passes the checker is also graded under the limits, and the result is recorded;
    - ADR-0054's limits and bias list;
    - the zero-flag test;
    - independent review.
-4. **The mini guard,** as ADR-0055 decision 2 item 3: the smaller model, Python, 3 attempts per candidate. **Too easy at 5 or 6 of 6.**
+4. **The mini guard,** as ADR-0055 decision 2 item 3: the smaller model, Python, 3 attempts per candidate. **Too easy at 5 or 6 of 6.** The benchmark token is now kept between runs (the maintainer's decision), so no paste is needed.
 
 ### 3. The shape-A tasks
 
 `fairshare` and the hidden shape-A task stay registered and gradable, as candidates outside runs (`stage2::CANDIDATES`). Their records stay as data.
 - They do not enter the full run: they separated 0 of 6.
 - They remain available as easier tasks if a later ADR wants a range of difficulty.
-- **The full run's set** (ADR-0055 decision 3, amended): the 4 maintenance tasks, exactly 4 current build tasks by the SHA-256 rule, and exactly 4 shape-B build tasks. Fresh attempts throughout.
+- **The full run's set** (ADR-0055 decision 3, amended): the 4 maintenance tasks and **8 shape-B build tasks**, each through the same gate and authoring. Fresh attempts throughout. The SHA-256 rule is no longer needed.
+- **Why not keep 4 current build tasks.** With 4 shape-B tasks alone, the best case gives p ≥ 0.125. 4b would need a net of at least 2 same-direction differences from the 8 kept tasks. At ADR-0055's single-draw rate (about 23% per task), the probe would be a ceiling about 43% of the time even with perfect shape-B tasks. Eight shape-B tasks remove that dependence.
+- **The cost:** six more shape-B tasks through the gate and authoring, after the first two pass their mini guard.
 
 ### 4. The stop rule
 
-If the shape-B mini guard is also too easy, or the gate rejects both slots after two redesigns each, that is the fifth ceiling. Then:
-- **No more task shapes are tried under the current 4b.** The evidence would then be that this model pair does not separate on final success with fix rounds, on any task the primary model reliably solves.
+**Only the shape-B mini guard's "too easy" is the fifth ceiling.** Gate rejections are not. A slot that runs out of redesigns goes to the decision agent, as decision 2 says.
+
+On a fifth ceiling:
+- **No more task shapes are tried under the current 4b.** The evidence would then be that this model pair does not separate on final success with fix rounds on the shapes tried: rule-dense, complexity under a stated scale, and contract-graded.
 - **A new ADR revisits criterion 4b itself,** with an idea round. Its options include:
-  - another measure, fixed before data: first-try success, rounds to pass, or bugs per program, all already recorded (ADR-0010);
+  - another measure: first-try success, rounds to pass, or bugs per program. These are not fixed before data: the smaller model's data on them has been seen. The later ADR names, for each candidate measure, what was already seen, and fixes any new measure before the shape-B set's probe;
   - another way to show that the instrument registers capability;
   - recording that 4b cannot be met as designed, and what that means for criterion 4 and the stop line "2 designs fail criterion 4b" (ADR-0010).
 
@@ -90,11 +107,11 @@ If the shape-B mini guard is also too easy, or the gate rejects both slots after
 1. The design agent writes the two drafts and prototype checkers.
 2. The gate: two Opus and two Haiku cold solves, within the Max plan, no token.
 3. For each candidate that passes, the references and the Rust checker are authored, and in parallel the grader mode.
-4. The mini guard: 6 attempts, about USD 0.4, and one token paste by Lumina.
-5. If it stands, two more shape-B tasks, through the same gate. Then the full set's probe, the pilot and the full run.
+4. The mini guard: 6 attempts, about USD 0.1–0.4 (the last cost USD 0.13). No token paste.
+5. If it stands, six more shape-B tasks, through the same gate. Then the full set's probe, the pilot and the full run.
 
 **Cost:**
-- One Opus design run, four cold solves, one grader-mode PR, and two candidates' authoring (several builder sessions).
+- One Opus design run, four cold solves, one grader-mode PR, and two candidates' authoring (several builder sessions). Then six more candidates the same way.
 - Builders on Opus or ADR-0052's smaller tier; no Fable.
 - **What gives:** progress, by about two sessions before the mini guard.
 
@@ -102,7 +119,7 @@ If the shape-B mini guard is also too easy, or the gate rejects both slots after
 - every plausible middle form is written and graded in all four languages;
 - the scale is chosen so that each passes everywhere, at least 10× under Onuri's pool.
 
-A task whose middle forms fail only in Onuri would measure the limits, not the language.
+A task whose middle forms fail only in Onuri would measure the limits, not the language. In the probe or the run, a shape-B Onuri attempt whose output passes the checker but whose pool ran out goes on the bias list and to the decision agent.
 
 ### What is recorded publicly
 
@@ -117,6 +134,6 @@ A task whose middle forms fail only in Onuri would measure the limits, not the l
 
 ## To revert
 
-- **Decision 1 and 2:** go to decision 4's 4b revision now, without shape B. The grader mode, if built, can stay unused.
-- **Decision 3:** ADR-0055 decision 3's set returns, with shape-A tasks.
+- **Decisions 1 and 2:** restore ADR-0053 decision 3's fallback B as its option B describes it: its own grader PR, two designs per task, mutation survival, a differential checker fuzz, and no gate. The 4b revision is not the revert.
+- **Decision 3:** ADR-0055 decision 3's set returns: 4 maintenance tasks, 4 current build tasks by the SHA-256 rule, and 4 shape-A tasks.
 - **Decision 4:** drop the stop rule. Shape C or later is then open, by a new ADR.
