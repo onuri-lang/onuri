@@ -506,7 +506,10 @@ its lines carry none of the keys below.
   overflow panics, a held case, never a wrapped pass (decision 6 rule 4). CI runs the contract
   tests in release too, with the review's wrapping-sum reproducer (`fixtures::SUM`). Test
   fixtures are behind the crate's `fixtures` feature, which only the tests enable. The
-  harness's hidden checkers follow the same pattern in a crate of their own.
+  harness's hidden checkers follow the same pattern in a crate of their own, which builds its
+  contracts with `Contract::external`: only with the feature `external-checkers`, off by
+  default and enabled by no crate of this repository (CI checks), and binding that crate to the
+  same lints, release override, source checks and release-mode tests.
 - **A checker fault** (a panic, an overflow, or a check over
   `bench::CHECK_LIMIT_SECS` = 1 s) fails only its case, as the harness's: the grade goes on and
   is **held** (`"held": true` on both lines, `held_cases` on the stderr line, exit status 3;

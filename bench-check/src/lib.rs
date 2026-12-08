@@ -32,6 +32,11 @@
 //! Public checkers of benchmark tasks go here, one module each, with a `pub static` contract.
 //! The harness's hidden checkers follow the same pattern in a crate of their own.
 
+// Without `external-checkers`, no crate but this one can build a contract.
+#![cfg_attr(
+    not(feature = "external-checkers"),
+    doc = "\n```compile_fail,E0599\nfn ok(_: &[u32], _: &[u32]) -> Result<(), bench_check::Violation> { Ok(()) }\nstatic C: bench_check::Contract = bench_check::Contract::external(\"x\", |n| n, ok);\n```\n"
+)]
 #![forbid(
     clippy::arithmetic_side_effects,
     clippy::indexing_slicing,
@@ -92,6 +97,37 @@ impl Contract {
             max_output,
             check,
         }
+    }
+
+    /// A contract built by a checker crate outside this repository: the harness's crate of
+    /// hidden checkers (ADR-0008 decision 2), which cannot live here. Only with the feature
+    /// `external-checkers`, off by default, which no crate of this repository enables (CI
+    /// checks). A crate that enables it is bound by this crate's rules, and checks them itself:
+    ///
+    /// - `#![forbid(clippy::arithmetic_side_effects, clippy::indexing_slicing,
+    ///   clippy::as_conversions)]`, with clippy `-D warnings` in its CI;
+    /// - `[profile.release.package.<crate>] overflow-checks = true` in its workspace;
+    /// - every contract a `pub static` of that crate, built with this function there, whose
+    ///   `max_output` and `check` are plain functions of that crate: no `#[inline]`, no
+    ///   `allow(`, no generic `pub fn` (the same source check as `.github/workflows/ci.yml`);
+    /// - its contract tests run in release too, with a wrapping-sum reproducer that must be a
+    ///   fault, never accepted.
+    ///
+    /// ```
+    /// fn check(_: &[u32], _: &[u32]) -> Result<(), bench_check::Violation> { Ok(()) }
+    /// fn max_output(n: usize) -> usize { n }
+    /// pub static CONTRACT: bench_check::Contract =
+    ///     bench_check::Contract::external("x-1", max_output, check);
+    /// assert_eq!(CONTRACT.version(), "x-1");
+    /// ```
+    #[cfg(feature = "external-checkers")]
+    #[doc(hidden)]
+    pub const fn external(
+        version: &'static str,
+        max_output: fn(usize) -> usize,
+        check: fn(&[u32], &[u32]) -> Result<(), Violation>,
+    ) -> Contract {
+        Contract::new(version, max_output, check)
     }
 
     /// The checker's version: every grade records it, and a regrade names it (decision 6 rule 1).

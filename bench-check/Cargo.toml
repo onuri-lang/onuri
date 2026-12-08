@@ -10,3 +10,7 @@ edition = "2024"
 [features]
 # Test fixtures (`fixtures`): contracts the grader's tests use, never in a benchmark grader.
 fixtures = []
+# `Contract::external`, for a checker crate outside this repository (the harness's hidden
+# checkers). OFF by default; no crate of this repository enables it (CI checks). A crate that
+# does must keep this crate's rules: see `Contract::external`.
+external-checkers = []
