@@ -145,3 +145,37 @@ Three fresh `opus` idea agents, each given the same brief without the others' an
 - The coordinator starts the shape-A design agent (decision 2, item 1).
 - The next status page and the README table follow decision 4.
 - No code changes in this pull request.
+
+## Amendment 1 (2026-12-08): the reference size rule for shape-A tasks
+
+Decided by: the decision agent (for Lumina), on the coordinator's brief, from the shape-A design (onuri #246 for the public candidate; the hidden one in the harness). No hidden name or figure is stated here.
+
+### Why
+
+**The rule.** Build-task references in Onuri and Rust must have at least 600 code lines.
+- Where it comes from: ADR-0010 decision 5 ("at least 600 non-blank lines") and ADR-0020 decision 1 (load e: "size is load, not padding").
+- Where it is checked: `bench/stage2/README.md`, "Task design" and "Authoring a task", and `interp/tests/stage2.rs` (`MIN_LINES`).
+- **Its purpose:** comparable load across the set, reached by richer tasks, never by padding.
+
+**The problem.** The hidden shape-A candidate's core is about 100 lines. With the commands the design names (ones that carry no scale and leak nothing), its Rust reference is estimated at 550–650 lines. So the rule may bind.
+
+**What the rule's premise is worth now.** ADR-0053 found that size was not load: the smaller model wrote 700 correct lines in one pass. Shape A carries its load in the unnamed algorithm, not in length. More commands added to reach 600 would add transcribable rules: the kind of load that has failed three times.
+
+**What the current set shows.** The active build tasks' Rust references have 610–927 code lines.
+
+### Decision
+
+- **For shape-A tasks**, the Onuri and Rust references need at least **500** code lines, not 600.
+- **No padding.** Only the commands the design names may carry the size, and no command may be added just to reach a line count.
+- **Comparability.** 500 is within about 20% of the smallest active build reference (610 lines), so the set stays comparable in size. The design's estimate of 550–650 lies inside that.
+- **Everything else is unchanged:** at least 6 files, the four languages, the variants and the other rules.
+- **The test.** `interp/tests/stage2.rs` gets a shape-A list with its own minimum of 500 (the builder of the first shape-A task adds it). Other tasks keep 600.
+
+**Why this option.** It is one constant for one class of tasks, and the easiest to revert. Requiring more commands would add exactly the transcribable load ADR-0053 showed does not separate the models. An open-ended exception would not keep the set comparable.
+
+**For the record.** A cold Opus run solved both candidates from the text drafts in about 7 minutes. The risk of a floor is low. The risk of a ceiling is real, and the mini guard (decision 2, item 3) decides it.
+
+### To revert
+
+Set the shape-A minimum back to 600, and require the design to name further commands that carry no scale until the references reach it.
+
