@@ -787,59 +787,69 @@ impl Module {
         None
     }
 
-    /// The first function named `name`. O(1) while an [`Module::index_scope`] of this module
-    /// is open on the thread, a linear search otherwise; the answer is the same.
+    /// The first function named `name`. O(1) inside [`Module::with_index`] of this module, a
+    /// linear search otherwise; the answer is the same.
     pub fn func(&self, name: &str) -> Option<&Func> {
-        let f = match lookup(self, |ix| ix.fns.get(name).copied()) {
-            Some(k) => k.map(|k| &self.fns[k]),
-            None => self.fns.iter().find(|f| f.name == name),
-        };
+        let f = indexed(
+            self,
+            &self.fns,
+            |ix| ix.fns.get(name).copied(),
+            |f| f.name == name,
+        );
         debug_assert!(same(f, self.fns.iter().find(|f| f.name == name)));
         f
     }
     /// The first extern named `name`; indexed like [`Module::func`].
     pub fn ext(&self, name: &str) -> Option<&Extern> {
-        let e = match lookup(self, |ix| ix.exts.get(name).copied()) {
-            Some(k) => k.map(|k| &self.externs[k]),
-            None => self.externs.iter().find(|e| e.name == name),
-        };
+        let e = indexed(
+            self,
+            &self.externs,
+            |ix| ix.exts.get(name).copied(),
+            |e| e.name == name,
+        );
         debug_assert!(same(e, self.externs.iter().find(|e| e.name == name)));
         e
     }
 
-    /// Makes [`Module::func`] and [`Module::ext`] O(1) on this thread until the returned
-    /// guard drops (issue #218: the verifier looks a callee up at every call, which made it
-    /// quadratic in the number of functions). The index is built once, here, and cannot go
-    /// stale: the guard borrows the module, so nothing changes it while the index is open.
-    /// A scope opened while one of the same module is open costs nothing.
-    pub fn index_scope(&self) -> IndexScope<'_> {
-        let open = INDEXES.with(|s| {
-            let mut s = s.borrow_mut();
-            if s.iter().any(|ix| ix.of(self)) {
-                return false;
+    /// Runs `f` with [`Module::func`] and [`Module::ext`] of this module O(1) on this thread
+    /// (issue #218: the verifier looks a callee up at every call, which made it quadratic in
+    /// the number of functions). The index is built once, here, and dropped when `f` returns
+    /// or unwinds. It cannot go stale: `self` stays borrowed for the whole call, so nothing
+    /// changes the module while the index exists, and no handle to the index is given out,
+    /// so it cannot outlive the call (a guard that could be leaked would leave an index
+    /// behind for a module changed, or a new one put at the same address, later). Inside a
+    /// call for the same module, a nested call builds nothing.
+    pub fn with_index<R>(&self, f: impl FnOnce() -> R) -> R {
+        /// Closes the indexes opened above `depth` when the call ends, also on unwind.
+        struct Close(usize);
+        impl Drop for Close {
+            fn drop(&mut self) {
+                INDEXES.with(|s| s.borrow_mut().truncate(self.0));
             }
-            // The first item of a name wins, as in the linear search.
-            fn first<'a>(names: impl Iterator<Item = &'a str>) -> HashMap<Box<str>, usize> {
-                let mut m = HashMap::new();
-                for (k, n) in names.enumerate() {
-                    m.entry(n.into()).or_insert(k);
-                }
-                m
-            }
-            s.push(FnIndex {
-                module: self,
-                fns_at: (self.fns.as_ptr(), self.fns.len()),
-                exts_at: (self.externs.as_ptr(), self.externs.len()),
-                fns: first(self.fns.iter().map(|f| f.name.as_str())),
-                exts: first(self.externs.iter().map(|e| e.name.as_str())),
-            });
-            true
-        });
-        IndexScope {
-            module: self,
-            open,
-            _not_send: std::marker::PhantomData,
         }
+        let _close = INDEXES.with(|s| {
+            let mut s = s.borrow_mut();
+            let depth = s.len();
+            if !s.iter().any(|ix| ix.of(self)) {
+                // The first item of a name wins, as in the linear search.
+                fn first<'a>(names: impl Iterator<Item = &'a str>) -> HashMap<Box<str>, usize> {
+                    let mut m = HashMap::new();
+                    for (k, n) in names.enumerate() {
+                        m.entry(n.into()).or_insert(k);
+                    }
+                    m
+                }
+                s.push(FnIndex {
+                    module: self,
+                    fns_at: (self.fns.as_ptr(), self.fns.len()),
+                    exts_at: (self.externs.as_ptr(), self.externs.len()),
+                    fns: first(self.fns.iter().map(|f| f.name.as_str())),
+                    exts: first(self.externs.iter().map(|e| e.name.as_str())),
+                });
+            }
+            Close(depth)
+        });
+        f()
     }
 }
 
@@ -848,11 +858,11 @@ fn same<T>(a: Option<&T>, b: Option<&T>) -> bool {
     a.map(std::ptr::from_ref) == b.map(std::ptr::from_ref)
 }
 
-/// The name index of one module, open while its [`IndexScope`] lives.
+/// The name index of one module, open during its [`Module::with_index`] call.
 struct FnIndex {
     module: *const Module,
     /// Where the module's lists were when the index was built: a second, cheap check that
-    /// the index matches `module` as it is now (the scope's borrow already guarantees it).
+    /// the index matches `module` as it is now (the call's borrow already guarantees it).
     fns_at: (*const Func, usize),
     exts_at: (*const Extern, usize),
     fns: HashMap<Box<str>, usize>,
@@ -872,30 +882,18 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// `get` on the open index of `m`; `None` when no scope of `m` is open on this thread.
-fn lookup(m: &Module, get: impl FnOnce(&FnIndex) -> Option<usize>) -> Option<Option<usize>> {
-    INDEXES.with(|s| s.borrow().iter().rev().find(|ix| ix.of(m)).map(get))
-}
-
-/// An open name index of a module: see [`Module::index_scope`]. Bound to its thread.
-#[must_use = "the index closes when the scope drops"]
-pub struct IndexScope<'m> {
-    module: &'m Module,
-    open: bool,
-    _not_send: std::marker::PhantomData<*const ()>,
-}
-
-impl Drop for IndexScope<'_> {
-    fn drop(&mut self) {
-        if self.open {
-            INDEXES.with(|s| {
-                let mut s = s.borrow_mut();
-                let k = s.iter().rposition(|ix| ix.of(self.module));
-                debug_assert!(k.is_some(), "the index of an open scope is gone");
-                if let Some(k) = k {
-                    s.remove(k);
-                }
-            });
-        }
+/// The first item of `items` that `is` holds for: from the open index of `m` (`get`) when
+/// there is one, else by a linear search. A hit whose item does not hold `is` (an index that
+/// does not match the list, which [`Module::with_index`] rules out) falls back to the search.
+fn indexed<'a, T>(
+    m: &Module,
+    items: &'a [T],
+    get: impl FnOnce(&FnIndex) -> Option<usize>,
+    is: impl Fn(&T) -> bool,
+) -> Option<&'a T> {
+    match INDEXES.with(|s| s.borrow().iter().rev().find(|ix| ix.of(m)).map(get)) {
+        Some(None) => None,
+        Some(Some(k)) if items.get(k).is_some_and(&is) => items.get(k),
+        _ => items.iter().find(|x| is(x)),
     }
 }

@@ -1,7 +1,9 @@
-//! `Module::index_scope` (issue #218): inside a scope, `Module::func` and `Module::ext` answer
+//! `Module::with_index` (issue #218): inside the call, `Module::func` and `Module::ext` answer
 //! from a name index, and the answer is the linear search's: the first item of a name, `None`
-//! for a missing one. Outside every scope (after the guard drops, or for another module) they
-//! search the lists as they are now, so a change made after a scope closed is seen.
+//! for a missing one. The index ends with the call (also on unwind), so a module changed
+//! afterwards, or another module put at the same address, is never answered from it. The
+//! changes below keep the lists' buffer and length, so only a removed index gives the answers
+//! checked here; run these in release too, where no debug assertion compares the answers.
 
 use onuri_interp::ir::Module;
 use onuri_interp::parse::parse;
@@ -43,39 +45,84 @@ fn lookups(m: &Module) -> [Option<usize>; 5] {
 }
 
 #[test]
-fn a_scope_gives_the_linear_answer() {
+fn the_index_gives_the_linear_answer() {
     let m = ir(SRC);
     let plain = lookups(&m);
     // A duplicate name finds the first item, as `Iterator::find` does.
     assert_eq!(plain, [Some(0), Some(2), None, Some(0), None]);
-    let _ix = m.index_scope();
-    assert_eq!(lookups(&m), plain);
-    // A nested scope of the same module, and a scope of another module, change nothing.
-    let other = ir("fn @h() -> unit {\n^entry:\n    ret\n}\n");
-    {
-        let _a = m.index_scope();
-        let _b = other.index_scope();
+    m.with_index(|| {
         assert_eq!(lookups(&m), plain);
-        assert_eq!(at(&other.fns, other.func("@h")), Some(0));
-        assert_eq!(other.func("@f").map(|f| &f.name), None);
-    }
-    assert_eq!(lookups(&m), plain);
+        // A nested call for the same module, and one for another module, change nothing.
+        let other = ir("fn @h() -> unit {\n^entry:\n    ret\n}\n");
+        m.with_index(|| {
+            other.with_index(|| {
+                assert_eq!(lookups(&m), plain);
+                assert_eq!(at(&other.fns, other.func("@h")), Some(0));
+                assert!(other.func("@f").is_none());
+            })
+        });
+        assert_eq!(lookups(&m), plain);
+    });
+}
+
+/// Renamed and reordered in place: the lists keep their buffer and their length.
+fn change(m: &mut Module) {
+    m.fns[2].name = "@h".into();
+    m.fns.swap(0, 1);
+    m.externs[0].name = "@x".into();
+}
+
+/// What [`lookups`] gives after [`change`]: `@g` is gone and `@h` exists; the first `@e` is
+/// now the second extern, and `@x` exists. An index of the old lists would miss `@h` and `@x`.
+const CHANGED: [Option<usize>; 5] = [Some(0), None, Some(2), Some(1), Some(0)];
+
+#[test]
+fn no_index_outlives_its_call() {
+    let mut m = ir(SRC);
+    m.with_index(|| assert_eq!(lookups(&m), [Some(0), Some(2), None, Some(0), None]));
+    change(&mut m);
+    assert_eq!(lookups(&m), CHANGED);
+    m.with_index(|| assert_eq!(lookups(&m), CHANGED));
 }
 
 #[test]
-fn a_closed_scope_leaves_no_stale_index() {
+fn no_index_outlives_a_panic() {
     let mut m = ir(SRC);
-    {
-        let _ix = m.index_scope();
-        assert_eq!(lookups(&m), [Some(0), Some(2), None, Some(0), None]);
-    }
-    // Renamed, reordered and removed after the scope closed: the lookups see the new lists,
-    // with or without a new scope.
-    m.fns[2].name = "@h".into();
-    m.fns.swap(0, 1);
-    m.externs.remove(0);
-    let want = [Some(0), None, Some(2), Some(0), None];
-    assert_eq!(lookups(&m), want);
-    let _ix = m.index_scope();
-    assert_eq!(lookups(&m), want);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        m.with_index(|| {
+            assert_eq!(lookups(&m), [Some(0), Some(2), None, Some(0), None]);
+            panic!("inside the index");
+        })
+    }));
+    assert!(r.is_err());
+    change(&mut m);
+    assert_eq!(lookups(&m), CHANGED);
+}
+
+#[test]
+fn a_new_module_at_the_same_address_is_not_answered_from_an_old_index() {
+    // The same heap slot holds one module, then another, built on the first one's list
+    // buffers (as an allocator may hand them out again) with the same lengths.
+    let mut slot = Box::new(ir(SRC));
+    let at_before = (
+        std::ptr::from_ref::<Module>(&slot),
+        slot.fns.as_ptr(),
+        slot.externs.as_ptr(),
+    );
+    slot.with_index(|| assert_eq!(lookups(&slot), [Some(0), Some(2), None, Some(0), None]));
+    let mut next = Module {
+        fns: std::mem::take(&mut slot.fns),
+        externs: std::mem::take(&mut slot.externs),
+        ..Module::default()
+    };
+    change(&mut next);
+    *slot = next;
+    let at_after = (
+        std::ptr::from_ref::<Module>(&slot),
+        slot.fns.as_ptr(),
+        slot.externs.as_ptr(),
+    );
+    assert_eq!(at_after, at_before);
+    assert_eq!(lookups(&slot), CHANGED);
+    slot.with_index(|| assert_eq!(lookups(&slot), CHANGED));
 }
