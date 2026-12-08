@@ -507,7 +507,17 @@ its lines carry none of the keys below.
   arithmetic is left (or widening to `u64` with `checked_*`). CI checks the attribute, greps
   the source for `#[inline]`, `allow`, generic `pub fn`, `unsafe` and those names, and runs
   `bench-check/lint-canary.sh`, which adds each forbidden form to a copy of the crate and
-  requires clippy to reject it. It is also built with overflow
+  requires clippy to reject it. Also disallowed: `<<` (banned by `bench-check/source-rules.sh`;
+  a left shift drops high bits unchecked), `checked_shl` (it checks only the amount),
+  `rotate_*`, `from_{le,be,ne}_bytes` (truncation modulo 2^bits), and `HashMap`/`HashSet`
+  (their iteration order, and so the first violation reported, varies between runs).
+- **Authoring and review rules** that no lint checks (bench-check's documentation; the
+  reviewer of each checker checks them, and the harness's checker crate follows them too):
+  (a) an overflow becomes `Err(Violation)` or a panic, never a sentinel value (`?`/`ok_or` on
+  every `checked_*`; no `unwrap_or`, `unwrap_or_default`, `map_or`, `min` or `clamp` on a
+  checked result, no `try_from(..).unwrap_or(..)`); (b) each checker's mutation and fuzz suite
+  includes extreme outputs that must be rejected: `u32::MAX` words, totals just past 2^32 and
+  2^64; (c) no iteration over hashed collections. It is also built with overflow
   checks in release (`[profile.release.package.bench-check]`), as defence in depth: an
   overflow panics, a held case, never a wrapped pass (decision 6 rule 4). CI runs the contract
   tests in release too, with the review's wrapping-sum reproducer (`fixtures::SUM`). Test
@@ -517,8 +527,8 @@ its lines carry none of the keys below.
   default. No crate of this repository enables it, and the public grader cannot be built with
   it (`pilot` fails to compile; CI checks both, with `cargo tree`). Only the harness binary may
   enable it, and the harness's checker crate must carry, in the harness's CI, every rule here:
-  the forbid list, `clippy.toml`, the source greps, the lint canary and the release-mode
-  wrapping fixtures.
+  the forbid list, `clippy.toml`, `source-rules.sh`, the lint canary, the release-mode
+  wrapping fixtures and the authoring rules below.
 - **A checker fault** (a panic, an overflow, or a check over
   `bench::CHECK_LIMIT_SECS` = 1 s) fails only its case, as the harness's: the grade goes on and
   is **held** (`"held": true` on both lines, `held_cases` on the stderr line, exit status 3;

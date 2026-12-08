@@ -24,11 +24,9 @@ jobs:
       - run: cargo clippy -p bench-check --all-targets --all-features -- -D warnings
       - name: bench-check keeps its rules
         run: |
-          grep -Pzq '#!\[forbid\(\s*unsafe_code,\s*clippy::arithmetic_side_effects,\s*clippy::indexing_slicing,\s*clippy::as_conversions,\s*clippy::float_arithmetic,\s*clippy::disallowed_methods,\s*clippy::disallowed_types,?\s*\)\]' bench-check/src/lib.rs
-          if grep -rnE '#\[inline|allow\(|pub (const )?fn [A-Za-z0-9_]+<|impl<|: impl |unsafe *[{]|unsafe (fn|impl|extern)|wrapping_|overflowing_|saturating_|unchecked_|Wrapping|Saturating' bench-check/src | grep -vE '^[^:]+:[0-9]+:\s*//'; then
-            echo "bench-check: no #[inline], allow, generic pub fn, unsafe or wrapping/saturating arithmetic (ADR-0056 decision 6 rule 4)"; exit 1
-          fi
-          # The lints fire: each forbidden form, added to a copy of the crate, fails clippy.
+          bench-check/source-rules.sh
+          # The rules fire: each forbidden form, added to a copy of the crate, fails clippy or
+          # source-rules.sh.
           bench-check/lint-canary.sh
           # `external-checkers` is for the harness binary only: no crate of this repository
           # enables it, and no build of the public grader has it.

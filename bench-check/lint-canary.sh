@@ -1,7 +1,7 @@
 #!/bin/bash
-# Proves bench-check's rules fire (security re-review of #267): each forbidden form of
-# arithmetic is added, as a real contract, to a copy of the crate, and clippy must reject it
-# with the expected lint. The unchanged copy must pass, so a broken harness cannot pass
+# Proves bench-check's rules fire (security re-reviews of #267): each forbidden form is added,
+# as a real contract, to a copy of the crate, and clippy must reject it with the expected lint
+# (or, for `source-rules`, source-rules.sh must reject it). The unchanged copy must pass, so a broken harness cannot pass
 # vacuously. Run from the repository root; CI runs it.
 set -u
 src=$(cd "$(dirname "$0")" && pwd)
@@ -23,6 +23,9 @@ copy
 if ! out=$(clippy); then
     echo "lint-canary: the unchanged crate fails clippy:"; echo "$out"; exit 1
 fi
+if ! out=$("$src/source-rules.sh" "$work/c"); then
+    echo "lint-canary: the unchanged crate fails source-rules.sh:"; echo "$out"; exit 1
+fi
 
 fail=0
 # name | expected lint | the checker body over `input: &[u32]` (a sum that must be 1)
@@ -39,6 +42,14 @@ fn canary(input: &[u32], _: &[u32]) -> Result<(), Violation> {
     if s == 1 { Ok(()) } else { Err(Violation::new("sum", String::new())) }
 }
 RS
+    if [ "$lint" = source-rules ]; then
+        if out=$("$src/source-rules.sh" "$work/c"); then
+            echo "lint-canary: FAIL: '$name' passes source-rules.sh"; fail=1
+        else
+            echo "lint-canary: ok: '$name' rejected by source-rules.sh"
+        fi
+        continue
+    fi
     out=$(clippy)
     if [ $? -eq 0 ]; then
         echo "lint-canary: FAIL: '$name' passes clippy"; fail=1
@@ -58,6 +69,12 @@ Wrapping as a type|disallowed_types|{ let w: std::num::Wrapping<u32> = Default::
 unsafe unchecked_add|unsafe_code|input.iter().fold(0u32, |a, x| unsafe { a.unchecked_add(*x) })
 allow under forbid|forbid|{ #[allow(clippy::disallowed_methods)] let v = input.iter().fold(0u32, |a, x| a.wrapping_add(*x)); v }
 plain +|arithmetic_side_effects|input.iter().fold(0u32, |a, x| a + x)
+shift operator|source-rules|input.first().copied().unwrap_or(0) << 1
+checked_shl|disallowed_methods|input.first().copied().unwrap_or(0).checked_shl(1).unwrap_or(0)
+rotate_left|disallowed_methods|input.first().copied().unwrap_or(0).rotate_left(1)
+from_le_bytes truncation|disallowed_methods|{ let s: u64 = input.iter().map(|&x| u64::from(x)).sum(); let [a, b, c, d, ..] = s.to_le_bytes(); u32::from_le_bytes([a, b, c, d]) }
+HashMap|disallowed_types|{ let m: std::collections::HashMap<u32, u32> = std::collections::HashMap::new(); u32::from(m.is_empty()) }
+HashSet|disallowed_types|{ let m: std::collections::HashSet<u32> = std::collections::HashSet::new(); u32::from(m.is_empty()) }
 float|float_arithmetic|{ let f: f64 = input.iter().map(|&x| f64::from(x)).fold(0.0, |a, x| a + x); u32::from(f > 0.5) }
 CASES
 exit $fail

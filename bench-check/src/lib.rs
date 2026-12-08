@@ -30,6 +30,21 @@
 //!   `-D warnings`, checks the attribute, greps the source for `#[inline]`, `allow(`, generic
 //!   `pub fn` and the disallowed names, and proves the lints fire: `lint-canary.sh` adds each
 //!   forbidden form to a copy of this crate and requires clippy to reject it.
+//! - **No shifts left, no rotations, no byte reassembly, no hash iteration.** `<<` drops high
+//!   bits with no overflow check, and `checked_shl` checks only the amount: neither is allowed
+//!   (`source-rules.sh` bans the operator; `clippy.toml` the methods); for `2^k` use
+//!   `checked_pow`. `rotate_*` and `from_{le,be,ne}_bytes` are disallowed (contracts are over
+//!   whole `u32` words). `HashMap` and `HashSet` are disallowed: their iteration order differs
+//!   between runs, so the first violation reported would too; use `BTreeMap` or a sorted `Vec`.
+//! - **Authoring and review rules** that no lint can check (security re-review 3 of #267;
+//!   the reviewer of each checker, ADR-0056 decision 2, checks them):
+//!   - (a) an overflow becomes `Err(Violation)` (an impossible total from the program's output
+//!     is a violation) or a panic, **never a sentinel value**: `?` or `ok_or` on every
+//!     `checked_*`, and no `unwrap_or`, `unwrap_or_default`, `map_or`, `min` or `clamp` on a
+//!     checked result, nor `try_from(..).unwrap_or(..)`;
+//!   - (b) the checker's authoring suite (decision 2's mutations and fuzz) includes extreme
+//!     outputs that must be rejected: `u32::MAX` words, and totals just past 2^32 and 2^64;
+//!   - (c) no iteration over hashed collections (also disallowed above).
 //! - **Overflow checks in release too** (`[profile.release.package.bench-check]` in the
 //!   workspace), as defence in depth for what the lints do not see (`Iterator::sum`, for
 //!   example): an overflow panics, which the grader makes a held grade, never a pass. The
@@ -121,6 +136,8 @@ impl Contract {
     /// - this crate's whole `#![forbid(...)]` list (`unsafe_code`, the arithmetic, indexing,
     ///   cast and float lints, `disallowed_methods`, `disallowed_types`) and a copy of its
     ///   `clippy.toml`, with clippy `-D warnings` in its CI;
+    /// - a copy of `source-rules.sh` run on it, and the authoring and review rules (a)–(c)
+    ///   of this crate's documentation;
     /// - `[profile.release.package.<crate>] overflow-checks = true` in its workspace;
     /// - every contract a `pub static` of that crate, built with this function there, whose
     ///   `max_output` and `check` are plain functions of that crate: no `#[inline]`, no
