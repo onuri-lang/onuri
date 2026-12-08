@@ -1,0 +1,54 @@
+// pkg::reader: the input words, and the commands they spell (reader.py).
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+
+// A command tuple: (1, k, v), (op, k) for 2 and 3, (4,), (5, s), (6, s, k). `n` is the tuple's
+// length less one (the operands in `a`).
+pub struct Cmd {
+    op: u32,
+    n: u32,
+    a: [u32; 2],
+}
+
+pub struct Header {
+    p: u32,
+    s: u32,
+    w: u32,
+    m: u32,
+}
+
+pub fn read_input(words: &mut Vec<u32>) {
+    let n = input_len();
+    for i in 0..n {
+        words.push(input(i));
+    }
+}
+
+// Fills `cmds`; returns P, S, W, M.
+pub fn parse(words: &Vec<u32>, cmds: &mut Vec<Cmd>) -> Header {
+    let h = Header { p: words[0], s: words[1], w: words[2], m: words[3] };
+    var i = 4u32;
+    let n = words.len();
+    while i < n {
+        let op = words[i];
+        if op == 1 {
+            cmds.push(Cmd { op: 1, n: 2, a: [words[i + 1], words[i + 2]] });
+            i += 3;
+        } else if op == 2 || op == 3 {
+            cmds.push(Cmd { op: op, n: 1, a: [words[i + 1], 0] });
+            i += 2;
+        } else if op == 4 {
+            cmds.push(Cmd { op: 4, n: 0, a: [0u32, 0] });
+            i += 1;
+        } else if op == 5 {
+            cmds.push(Cmd { op: 5, n: 1, a: [words[i + 1], 0] });
+            i += 2;
+        } else if op == 6 {
+            cmds.push(Cmd { op: 6, n: 2, a: [words[i + 1], words[i + 2]] });
+            i += 3;
+        } else {
+            break;
+        }
+    }
+    return h;
+}

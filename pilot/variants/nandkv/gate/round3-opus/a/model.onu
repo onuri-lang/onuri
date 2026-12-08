@@ -1,0 +1,190 @@
+// pkg::model: the logical store and snapshots, per-command phase information (model.py).
+//
+// Record numbers (1..n, n <= 124) and key ids (0..nkeys) index fixed arrays of CAP entries.
+// A Python dict keyed by a store key becomes an array indexed by the key's id (`kid`): ids are
+// given in order of first PUT or DEL; the key's value itself is kept in `rkey`.
+use pkg::reader::Cmd;
+
+pub const VALUE: u32 = 0;
+pub const DELETE: u32 = 1;
+pub const CAP: u32 = 128;
+pub const NONE: u32 = 4294967295;
+
+// Phase(req, instore): `req` is the frozenset of records that must be present (as a list and as
+// flags by record); `inst` the store dict, key id -> version (0: key not in the store).
+pub struct Phase {
+    nreq: u32,
+    req: [u32; 128],
+    isreq: [bool; 128],
+    inst: [u32; 128],
+}
+
+// The per-command dict `d`: op, num, key (id, NONE if none), exists, want (0: None).
+pub struct Info {
+    op: u32,
+    num: u32,
+    key: u32,
+    exists: bool,
+    want: u32,
+}
+
+// The results of build_phases: (pre, post, rkey, rkind, info, live_until), plus the key ids.
+pub struct Model {
+    pre: Vec<Phase>,
+    post: Vec<Phase>,
+    rkey: Vec<u32>,
+    rkid: Vec<u32>,
+    rkind: Vec<u32>,
+    info: Vec<Info>,
+    lu: Vec<i32>,
+    nkeys: u32,
+}
+
+// A snapshot: snaps[id] = dict(store).
+struct Snap {
+    id: u32,
+    ver: [u32; 128],
+}
+
+fn key_id(ids: &mut Map<u32, u32>, k: u32) -> u32 {
+    match ids.get(&k) {
+        Some(x) => {
+            return x;
+        }
+        None => {}
+    }
+    let n = ids.len();
+    ids.insert(k, n);
+    return n;
+}
+
+fn lookup(ids: &Map<u32, u32>, k: u32) -> u32 {
+    match ids.get(&k) {
+        Some(x) => {
+            return x;
+        }
+        None => {
+            return NONE;
+        }
+    }
+}
+
+// phase(): req = set(store.values()) updated with every snapshot's values; Phase(frozenset(req),
+// dict(store)).
+fn phase(store: &[u32; 128], nk: u32, snaps: &Vec<Snap>) -> Phase {
+    var ph = Phase { nreq: 0, req: [0u32; 128], isreq: [false; 128], inst: [0u32; 128] };
+    for k in 0..nk {
+        let r = store[k];
+        if r != 0 && !ph.isreq[r] {
+            ph.isreq[r] = true;
+            ph.req[ph.nreq] = r;
+            ph.nreq += 1;
+        }
+    }
+    for si in 0..snaps.len() {
+        for k in 0..nk {
+            let r = snaps[si].ver[k];
+            if r != 0 && !ph.isreq[r] {
+                ph.isreq[r] = true;
+                ph.req[ph.nreq] = r;
+                ph.nreq += 1;
+            }
+        }
+    }
+    for k in 0..nk {
+        ph.inst[k] = store[k];
+    }
+    return ph;
+}
+
+pub fn build_phases(cmds: &Vec<Cmd>) -> Model {
+    var ids: Map<u32, u32> = Map::new();
+    var store = [0u32; 128];
+    var snaps: Vec<Snap> = Vec::new();
+    var nsnap = 0u32;
+    let n = cmds.len();
+    var md = Model {
+        pre: Vec::new(),
+        post: Vec::new(),
+        rkey: Vec::new(),
+        rkid: Vec::new(),
+        rkind: Vec::new(),
+        info: Vec::new(),
+        lu: Vec::new(),
+        nkeys: 0,
+    };
+    for i in 0..n + 1 {
+        md.rkey.push(0);
+        md.rkid.push(0);
+        md.rkind.push(VALUE);
+    }
+    for idx in 0..n {
+        let c = cmds[idx];
+        let num = idx + 1;
+        md.pre.push(phase(&store, ids.len(), &snaps));
+        let op = c.op;
+        var d = Info { op: op, num: num, key: NONE, exists: false, want: 0 };
+        if op == 1 {
+            let k = key_id(&mut ids, c.a[0]);
+            md.rkey[num] = c.a[0];
+            md.rkid[num] = k;
+            md.rkind[num] = VALUE;
+            store[k] = num;
+            d.key = k;
+        } else if op == 2 {
+            let k = key_id(&mut ids, c.a[0]);
+            d.key = k;
+            d.exists = store[k] != 0;
+            md.rkey[num] = c.a[0];
+            md.rkid[num] = k;
+            md.rkind[num] = DELETE;
+            if store[k] != 0 {
+                store[k] = 0;
+            }
+        } else if op == 3 {
+            let k = lookup(&ids, c.a[0]);
+            if k != NONE {
+                d.want = store[k];
+            }
+        } else if op == 4 {
+            nsnap += 1;
+            var s = Snap { id: nsnap, ver: [0u32; 128] };
+            for k in 0..ids.len() {
+                s.ver[k] = store[k];
+            }
+            snaps.push(s);
+        } else if op == 5 {
+            var si = 0u32;
+            while snaps[si].id != c.a[0] {
+                si += 1;
+            }
+            let _ = snaps.remove(si);
+        } else if op == 6 {
+            var si = 0u32;
+            while snaps[si].id != c.a[0] {
+                si += 1;
+            }
+            let k = lookup(&ids, c.a[1]);
+            if k != NONE {
+                d.want = snaps[si].ver[k];
+            }
+        }
+        md.post.push(phase(&store, ids.len(), &snaps));
+        md.info.push(d);
+    }
+    md.nkeys = ids.len();
+    for i in 0..n + 1 {
+        md.lu.push(-1);
+    }
+    for i in 0..n {
+        for x in 0..md.pre[i].nreq {
+            let r = md.pre[i].req[x];
+            md.lu[r] = i as i32;
+        }
+        for x in 0..md.post[i].nreq {
+            let r = md.post[i].req[x];
+            md.lu[r] = (i + 1) as i32;
+        }
+    }
+    return md;
+}

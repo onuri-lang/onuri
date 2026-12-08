@@ -1,0 +1,13 @@
+// pkg::writer: writing the output words (writer.py).
+extern fn output(v: u32);
+
+pub const NONE: u32 = 4294967295;
+
+// emit(per_cmd): per_cmd[i] is the list of n[i] words at pool[at[i]].
+pub fn emit(at: &Vec<u32>, n: &Vec<u32>, pool: &Vec<u32>) {
+    for i in 0..n.len() {
+        for j in 0..n[i] {
+            output(pool[at[i] + j]);
+        }
+    }
+}

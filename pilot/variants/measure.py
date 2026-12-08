@@ -29,6 +29,11 @@ first failing case. With `--runs N`, each case (or each of `--cases`) runs N tim
 and the per-case medians are reported. With `--max-load`, a grade starts only below that 1-minute
 load and is done again if the load before or after it was not below it.
 
+**Contract tasks** (ADR-0056, shape B; `CONTRACT_TASKS`): the cases come from the task's own
+test (`print_cases`) with no expected output; every output is kept and then checked by the
+task's Rust checker (`check_outputs_file`), and a rejected output is `wrong_output`. A VARIANT
+under `gate/` (the gate's programs) is a whole program, not files over the reference.
+
 The cases and their expected outputs come from `interp/tests/stage2_limits.rs`
 (`print_active_cases`; `CASES=<file>` reads them from a file of its output instead). Needs `cc`, `rustc`, `python3`, `node` (or `$NODE`) and `unshare`.
 """
@@ -45,6 +50,8 @@ import tempfile
 import time
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+# Contract-graded tasks (ADR-0056): task -> the integration test that prints and checks its cases.
+CONTRACT_TASKS = {"nandkv": "stage2_nandkv"}
 TASKS_ACTIVE = ["minidb", "linker", "regex", "billing", "router", "transport", "sched"]
 TASKS = list(TASKS_ACTIVE)
 LANGS = ["rust", "python", "ts"]
@@ -65,7 +72,47 @@ def wait_for_load(max_load):
         time.sleep(10)
 
 
+def contract_cases():
+    cs = {}
+    for t, test in CONTRACT_TASKS.items():
+        if t not in TASKS:
+            continue
+        out = subprocess.run(
+            ["cargo", "test", "--release", "-q", "-p", "onuri-interp", "--test", test,
+             "--", "--ignored", "--nocapture", "--exact", "print_cases"],
+            cwd=REPO, capture_output=True, text=True, check=True).stdout
+        for line in out.splitlines():
+            if line.startswith("CASE "):
+                c = json.loads(line[5:])
+                cs.setdefault(c["task"], []).append(c)
+    return cs
+
+
+def contract_verdicts(task, outputs):
+    """The task's checker on {case k: output words}: {k: None if accepted, else the reason}."""
+    path = os.path.join(WORK, "outputs.txt")
+    with open(path, "w") as f:
+        for k, o in outputs.items():
+            f.write(f"{k}|{' '.join(map(str, o))}\n")
+    out = subprocess.run(
+        ["cargo", "test", "--release", "-q", "-p", "onuri-interp", "--test", CONTRACT_TASKS[task],
+         "--", "--ignored", "--nocapture", "--exact", "check_outputs_file"],
+        cwd=REPO, capture_output=True, text=True, check=True, env=dict(os.environ, OUTPUTS=path)).stdout
+    res = {}
+    for line in out.splitlines():
+        if line.startswith("VERDICT "):
+            _, k, v = line.split(" ", 2)
+            res[int(k)] = None if v == "ok" else v
+    return res
+
+
 def all_cases():
+    if any(t in CONTRACT_TASKS for t in TASKS):
+        cs = contract_cases()
+        if all(t in CONTRACT_TASKS for t in TASKS):
+            return cs
+    else:
+        cs = {}
     if os.environ.get("CASES"):  # a file of `print_active_cases` lines, to skip the build
         out = open(os.environ["CASES"]).read()
     else:
@@ -107,6 +154,7 @@ class Program:
 
     def __init__(self, lang, files):
         self.lang = lang
+        self.seen = {}  # case -> output, for a contract task
         prelude = open(os.path.join(REPO, f"pilot/{lang}/prelude{EXT[lang]}"), "rb").read()
         if lang == "rust":
             self.dir = tempfile.mkdtemp(dir=WORK)
@@ -180,7 +228,10 @@ class Program:
             lines = [ln.split() for ln in results.splitlines()]
             outs = [int(w[1]) for w in lines if w[0] == "out"]
             trace = [[w[0], int(w[1])] for w in lines if w[0] in ("out", "open", "send", "close")]
-            if outs != case["want"]:
+            if case["want"] is None:  # a contract task: checked later (contract_verdicts)
+                self.seen[case["k"]] = outs
+                why = None
+            elif outs != case["want"]:
                 why = "wrong_output"
             elif case["trace"] is not None and trace != case["trace"]:
                 why = "wrong_trace"
@@ -197,6 +248,8 @@ def signal_xcpu():
 def submission(task, variant, lang):
     ref = os.path.join(REPO, "pilot/reference", task, "a" if lang == "a" else lang)
     files = read_dir(ref, EXT[lang])
+    if variant.startswith("gate/"):  # a gate program: a whole program of its own
+        return read_dir(os.path.join(REPO, "pilot/variants", task, variant, lang), EXT[lang])
     if variant != "reference":
         files.update(read_dir(os.path.join(REPO, "pilot/variants", task, variant, lang), EXT[lang]))
     return files
@@ -240,6 +293,10 @@ def limits_cmd(runs, max_load, out):
                 s_samples += s_round
                 s_i += len(cs[t])
                 r += 1
+            if t in CONTRACT_TASKS:
+                bad = {k: v for k, v in contract_verdicts(t, prog.seen).items() if v}
+                if bad or len(prog.seen) != len(cs[t]):
+                    sys.exit(f"{t} {lang} reference rejected by the checker: {bad}")
             med = [statistics.median(x) for x in per]
             c = max(med)
             res["tasks"][t][lang] = {"C_us": c, "C_case": med.index(c), "per_case_us": med,
@@ -304,6 +361,12 @@ def grade_once(task, variant, lang, limit, runs, only):
                 failure = [c["k"], why]
                 break
             passed += 1
+        if task in CONTRACT_TASKS and prog.seen:
+            verdicts = contract_verdicts(task, prog.seen)
+            first = next((k for k in sorted(verdicts) if verdicts[k]), None)
+            if first is not None:
+                passed = sum(1 for k in verdicts if k < first)
+                failure = [first, "wrong_output: " + verdicts[first]]
         # The per-case times are kept in the record, on stdout and in `--out` alike (a reference's
         # grade run is a draw of `L`, ADR-0054 amendment 7, whose per-case records are committed).
         res.update(passed=passed, total=len(picked), failure=failure, max_case_cpu_us=max(cpu or [0]),
