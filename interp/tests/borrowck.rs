@@ -380,6 +380,13 @@ fn all_scope_errors(f: &MarkedFunc) -> Vec<String> {
 /// task state), and nothing uses that slot, or a pointer derived from it, after the
 /// `storage.dead` on any path until the slot is written again (a store or copy into it, or a
 /// call that fills it as its result slot).
+///
+/// The paths are those of the control-flow graph, with one exception: the fill loop of an
+/// array literal `[v; N]` (`fill` in lowering) runs its body `N` times, so when `N > 0` the
+/// edge that enters it cannot take the loop's exit before the body stored into the array.
+/// The entry edge of such a loop counts as the body's store ([`counted_fill`]); without it,
+/// `var a = [0u32; 4];` in a loop body reads as used after the previous turn's
+/// `storage.dead` on the never-taken zero-trip path.
 fn dead_errors(f: &MarkedFunc) -> Vec<String> {
     let func = &f.func;
     let defs: HashMap<String, Op> = func
@@ -532,10 +539,20 @@ fn dead_errors(f: &MarkedFunc) -> Vec<String> {
                 ));
             }
         }
+        let filled = match t {
+            Term::Br(h, a) if a.is_empty() => idx
+                .get(h.as_str())
+                .and_then(|&h| counted_fill(func, &idx, bi, h))
+                .map(|p| root_of(&p)),
+            _ => None,
+        };
         for n in succ(t) {
             let mut next = at[n].clone().unwrap_or_default();
             let before = at[n].clone();
             for d in &dead {
+                if filled.as_ref() == Some(d) {
+                    continue;
+                }
                 if !next.contains(d) {
                     next.push(d.clone());
                 }
@@ -547,6 +564,82 @@ fn dead_errors(f: &MarkedFunc) -> Vec<String> {
         }
     }
     errs
+}
+
+/// When block `from` enters, at block `head`, the counted loop lowering emits to fill an
+/// array literal `[v; N]` with `N > 0`, the pointer the loop's body stores through (indexed
+/// by the counter). The shape is exactly `fill`'s:
+///
+/// ```text
+///   from:  ... store %i, 0;  br ^head
+///   head:  %iv = load %i;  %n = const N;  %more = lt %iv, %n;  cond_br %more, ^body, ^exit
+///   body:  %p = elem.addr %arr, %iv;  store %p, %v;  %one = const 1;
+///          %next = add.wrap %iv, %one;  store %i, %next;  br ^head
+/// ```
+///
+/// The counter starts at 0 below `N`, so the first test takes `^body`: every path from `from`
+/// through `head` stores through `%arr` before it can reach `^exit`, and `head` uses nothing
+/// else.
+fn counted_fill(
+    func: &Func,
+    idx: &HashMap<&str, usize>,
+    from: usize,
+    head: usize,
+) -> Option<String> {
+    let int = |v: &str, insts: &[Inst]| {
+        insts.iter().find_map(|i| match &i.op {
+            Op::Const(_, onuri_interp::ir::Lit::Int(k)) if i.dest.as_deref() == Some(v) => Some(*k),
+            _ => None,
+        })
+    };
+    let pre = &func.blocks[from].insts;
+    let Some(Op::Store(ctr, zero)) = pre.last().map(|i| &i.op) else {
+        return None;
+    };
+    if int(zero, pre) != Some(0) {
+        return None;
+    }
+    let h = &func.blocks[head];
+    let [load, len, more] = &h.insts[..] else {
+        return None;
+    };
+    let (Some(iv), Some(n), Some(c)) = (&load.dest, &len.dest, &more.dest) else {
+        return None;
+    };
+    if load.op != Op::Load(ctr.clone())
+        || int(n, &h.insts).is_none_or(|k| k <= 0)
+        || more.op != Op::Cmp(onuri_interp::ir::CmpOp::Lt, iv.clone(), n.clone())
+    {
+        return None;
+    }
+    let Term::CondBr(cv, (body, ba), (_, ea)) = &h.term else {
+        return None;
+    };
+    if cv != c || !ba.is_empty() || !ea.is_empty() {
+        return None;
+    }
+    let b = &func.blocks[*idx.get(body.as_str())?];
+    let [addr, store, one, add, bump] = &b.insts[..] else {
+        return None;
+    };
+    let Op::ElemAddr(arr, i) = &addr.op else {
+        return None;
+    };
+    let (Some(p), Some(o), Some(nx)) = (&addr.dest, &one.dest, &add.dest) else {
+        return None;
+    };
+    let back =
+        matches!(&b.term, Term::Br(l, a) if a.is_empty() && idx.get(l.as_str()) == Some(&head));
+    let stores = matches!(&store.op, Op::Store(q, _) if q == p);
+    let adds =
+        matches!(&add.op, Op::Bin(onuri_interp::ir::BinOp::Add, _, x, y) if x == iv && y == o);
+    (i == iv
+        && stores
+        && int(o, &b.insts) == Some(1)
+        && adds
+        && bump.op == Op::Store(ctr.clone(), nx.clone())
+        && back)
+        .then(|| arr.clone())
 }
 
 fn op_uses(op: &Op, v: &str) -> bool {
@@ -1335,4 +1428,135 @@ const HALF: u32 = CAP / 2;
     });
     r.unwrap_or_else(|d| panic!("{}", d.to_json()));
     assert_eq!(funcs.iter().filter(|f| f.func.name == "@main").count(), 1);
+}
+
+/// An array literal `[v; N]` bound in a loop body: its slot ends with the body's scope and the
+/// next turn's fill loop writes it again before any read. The fill is a counted loop, so the
+/// control-flow graph has a zero-trip path from the end of one turn to the next turn's first
+/// read that no run takes; `dead_errors` reported a use after `storage.dead` on it (a
+/// multi-module search program with `var gl = [0u32; 12];` in a loop body, on #262 and #268).
+/// The check knows the fill loop runs its body (`counted_fill`), and still reports each way
+/// the slot really can be read dead.
+#[test]
+fn a_fill_loop_writes_its_array_again() {
+    let src = "extern fn output(v: u32);
+#[entry]
+fn main() {
+    for i in 0..3u32 {
+        var a = [0u32; 4];
+        var g = [[i; 2]; 3];
+        output(a[i] + g[i][1]);
+        a[i] = 7;
+        g[i][1] = 9;
+    }
+}";
+    let m = marked(src);
+    let f = func(&m, "@main");
+    let errs = all_scope_errors(f);
+    assert!(errs.is_empty(), "{errs:#?}\n{}", borrowck::dump(f));
+    // The fill loops of `a` and `g`, as (block entering, header, constant of the bound).
+    let idx: HashMap<&str, usize> = f
+        .func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.label.as_str(), i))
+        .collect();
+    let fills: Vec<(usize, usize)> = f
+        .func
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(bi, b)| match &b.term {
+            Term::Br(h, _) => {
+                let h = idx[h.as_str()];
+                counted_fill(&f.func, &idx, bi, h).map(|_| (bi, h))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills.len(), 2, "{}", borrowck::dump(f));
+    let reported = |g: &MarkedFunc| {
+        dead_errors(g)
+            .iter()
+            .any(|e| e.contains("after its storage.dead"))
+    };
+    for &(from, head) in &fills {
+        // A bound of 0: the zero-trip path is real, and the read finds the slot dead.
+        let mut g = f.clone();
+        let n = g.func.blocks[head].insts[1].dest.clone().unwrap();
+        g.func.blocks[head].insts[1].op = Op::Const(
+            Ty::Int {
+                signed: false,
+                bits: 32,
+            },
+            onuri_interp::ir::Lit::Int(0),
+        );
+        assert_eq!(g.func.blocks[head].insts[1].dest.as_ref(), Some(&n));
+        assert!(
+            reported(&g),
+            "bound 0 went unnoticed in\n{}",
+            borrowck::dump(&g)
+        );
+        // The counter not set to 0 on entry: the first test may fail.
+        let mut g = f.clone();
+        g.func.blocks[from].insts.pop();
+        assert!(
+            reported(&g),
+            "no counter start went unnoticed in\n{}",
+            borrowck::dump(&g)
+        );
+        // The body stores into another slot: the array is never written again.
+        let mut g = f.clone();
+        let other = g.func.blocks[0]
+            .insts
+            .iter()
+            .find_map(|i| match &i.op {
+                Op::StackAlloc(Ty::Int { .. }) => i.dest.clone(),
+                _ => None,
+            })
+            .unwrap();
+        let Term::CondBr(_, (body, _), _) = g.func.blocks[head].term.clone() else {
+            unreachable!()
+        };
+        let b = idx[body.as_str()];
+        let Op::ElemAddr(_, iv) = g.func.blocks[b].insts[0].op.clone() else {
+            unreachable!()
+        };
+        g.func.blocks[b].insts[0].op = Op::ElemAddr(other, iv);
+        assert!(
+            reported(&g),
+            "a fill of another slot went unnoticed in\n{}",
+            borrowck::dump(&g)
+        );
+    }
+    // A fill loop does not hide a read before it: a load of an array slot just before its
+    // fill loop starts (on the next turn, after the slot's `storage.dead`) is still reported.
+    let mut g = f.clone();
+    let (from, _) = fills[0];
+    let Op::Store(_, _) = &g.func.blocks[from].insts.last().unwrap().op else {
+        unreachable!()
+    };
+    let slot = g.func.blocks[0]
+        .insts
+        .iter()
+        .find_map(|i| match &i.op {
+            Op::StackAlloc(Ty::Array(..)) => i.dest.clone(),
+            _ => None,
+        })
+        .unwrap();
+    let at = g.func.blocks[from].insts.len() - 1;
+    g.func.blocks[from].insts.insert(
+        at,
+        Inst {
+            dest: Some("%t.early".into()),
+            op: Op::Load(slot),
+            line: 4,
+        },
+    );
+    assert!(
+        reported(&g),
+        "a read before the fill went unnoticed in\n{}",
+        borrowck::dump(&g)
+    );
 }
