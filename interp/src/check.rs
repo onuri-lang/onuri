@@ -468,6 +468,11 @@ fn reachable<'a>(m: &'a Module, roots: impl Iterator<Item = &'a Func>) -> HashSe
 }
 
 pub fn check(m: &Module) -> Result<Report, Vec<Diag>> {
+    m.with_index(|| check_indexed(m))
+}
+
+/// [`check`] inside [`Module::with_index`] (issue #218).
+fn check_indexed(m: &Module) -> Result<Report, Vec<Diag>> {
     verify(m)?;
     let mut errs = Vec::new();
 
@@ -2532,6 +2537,11 @@ fn volatile_rules(m: &Module, errs: &mut Vec<Diag>) {
 /// Verifier rules (spec/ir-v0.md section 8) that keep the interpreter and the backends in step.
 /// Run by `check`, `Machine::new` and the backends before anything executes.
 pub fn verify(m: &Module) -> Result<(), Vec<Diag>> {
+    m.with_index(|| verify_indexed(m))
+}
+
+/// [`verify`] inside [`Module::with_index`] (issue #218).
+fn verify_indexed(m: &Module) -> Result<(), Vec<Diag>> {
     let mut errs = Vec::new();
     unique_names(m, &mut errs);
     let st = m.structs();

@@ -787,10 +787,113 @@ impl Module {
         None
     }
 
+    /// The first function named `name`. O(1) inside [`Module::with_index`] of this module, a
+    /// linear search otherwise; the answer is the same.
     pub fn func(&self, name: &str) -> Option<&Func> {
-        self.fns.iter().find(|f| f.name == name)
+        let f = indexed(
+            self,
+            &self.fns,
+            |ix| ix.fns.get(name).copied(),
+            |f| f.name == name,
+        );
+        debug_assert!(same(f, self.fns.iter().find(|f| f.name == name)));
+        f
     }
+    /// The first extern named `name`; indexed like [`Module::func`].
     pub fn ext(&self, name: &str) -> Option<&Extern> {
-        self.externs.iter().find(|e| e.name == name)
+        let e = indexed(
+            self,
+            &self.externs,
+            |ix| ix.exts.get(name).copied(),
+            |e| e.name == name,
+        );
+        debug_assert!(same(e, self.externs.iter().find(|e| e.name == name)));
+        e
+    }
+
+    /// Runs `f` with [`Module::func`] and [`Module::ext`] of this module O(1) on this thread
+    /// (issue #218: the verifier looks a callee up at every call, which made it quadratic in
+    /// the number of functions). The index is built once, here, and dropped when `f` returns
+    /// or unwinds. It cannot go stale: `self` stays borrowed for the whole call, so nothing
+    /// changes the module while the index exists, and no handle to the index is given out,
+    /// so it cannot outlive the call (a guard that could be leaked would leave an index
+    /// behind for a module changed, or a new one put at the same address, later). Inside a
+    /// call for the same module, a nested call builds nothing.
+    pub fn with_index<R>(&self, f: impl FnOnce() -> R) -> R {
+        /// Closes the indexes opened above `depth` when the call ends, also on unwind.
+        struct Close(usize);
+        impl Drop for Close {
+            fn drop(&mut self) {
+                INDEXES.with(|s| s.borrow_mut().truncate(self.0));
+            }
+        }
+        let _close = INDEXES.with(|s| {
+            let mut s = s.borrow_mut();
+            let depth = s.len();
+            if !s.iter().any(|ix| ix.of(self)) {
+                // The first item of a name wins, as in the linear search.
+                fn first<'a>(names: impl Iterator<Item = &'a str>) -> HashMap<Box<str>, usize> {
+                    let mut m = HashMap::new();
+                    for (k, n) in names.enumerate() {
+                        m.entry(n.into()).or_insert(k);
+                    }
+                    m
+                }
+                s.push(FnIndex {
+                    module: self,
+                    fns_at: (self.fns.as_ptr(), self.fns.len()),
+                    exts_at: (self.externs.as_ptr(), self.externs.len()),
+                    fns: first(self.fns.iter().map(|f| f.name.as_str())),
+                    exts: first(self.externs.iter().map(|e| e.name.as_str())),
+                });
+            }
+            Close(depth)
+        });
+        f()
+    }
+}
+
+/// Whether two lookups found the same item (or both nothing).
+fn same<T>(a: Option<&T>, b: Option<&T>) -> bool {
+    a.map(std::ptr::from_ref) == b.map(std::ptr::from_ref)
+}
+
+/// The name index of one module, open during its [`Module::with_index`] call.
+struct FnIndex {
+    module: *const Module,
+    /// Where the module's lists were when the index was built: a second, cheap check that
+    /// the index matches `module` as it is now (the call's borrow already guarantees it).
+    fns_at: (*const Func, usize),
+    exts_at: (*const Extern, usize),
+    fns: HashMap<Box<str>, usize>,
+    exts: HashMap<Box<str>, usize>,
+}
+
+impl FnIndex {
+    fn of(&self, m: &Module) -> bool {
+        std::ptr::eq(self.module, m)
+            && self.fns_at == (m.fns.as_ptr(), m.fns.len())
+            && self.exts_at == (m.externs.as_ptr(), m.externs.len())
+    }
+}
+
+thread_local! {
+    static INDEXES: std::cell::RefCell<Vec<FnIndex>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The first item of `items` that `is` holds for: from the open index of `m` (`get`) when
+/// there is one, else by a linear search. A hit whose item does not hold `is` (an index that
+/// does not match the list, which [`Module::with_index`] rules out) falls back to the search.
+fn indexed<'a, T>(
+    m: &Module,
+    items: &'a [T],
+    get: impl FnOnce(&FnIndex) -> Option<usize>,
+    is: impl Fn(&T) -> bool,
+) -> Option<&'a T> {
+    match INDEXES.with(|s| s.borrow().iter().rev().find(|ix| ix.of(m)).map(get)) {
+        Some(None) => None,
+        Some(Some(k)) if items.get(k).is_some_and(&is) => items.get(k),
+        _ => items.iter().find(|x| is(x)),
     }
 }

@@ -1604,6 +1604,11 @@ fn lit_val(t: &Ty, l: Lit, line: usize) -> Result<Val, Fault> {
 
 impl<'m, H: Host> Machine<'m, H> {
     pub fn new(module: &'m Module, host: H) -> Result<Self, Diag> {
+        // One name index for the checks and the pass below (issue #218).
+        module.with_index(|| Self::new_indexed(module, host))
+    }
+
+    fn new_indexed(module: &'m Module, host: H) -> Result<Self, Diag> {
         crate::check::verify(module).map_err(|mut e| e.remove(0))?;
         // `ir::prune` runs after checking and before every consumer. The interpreter keeps
         // the module it was given and runs only what the pass keeps; unreached globals are
