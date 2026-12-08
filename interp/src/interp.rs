@@ -1385,21 +1385,23 @@ pub const STD_HEAP_OP_COST: u64 = 20;
 /// - `Vec::push`: 3 + `grow` 4 + 2/8 (the element, the length) = **7.25**. A `v.push(x)`
 ///   statement measured 10.25 steps with the caller's instructions.
 /// - `Vec::insert(i, x)` into `len` elements: 4 + `grow` 4 + (`len` - `i`)/4 = **8 + shifted/4**.
-///   Each element shifted is two stored words, the element and the loop counter that the
-///   generated `range` keeps in a stack slot (a std frame charges a `store` 1/8 step whatever
-///   it holds). So 200 inserts at index 0 into 100,000 elements cost 25,045 each. A
+///   Each element shifted stores its `w` words and the loop counter that the generated
+///   `range` keeps in a stack slot (a std frame charges a `store` 1/8 step whatever it holds):
+///   (`w` + 1)/8, so 1/4 for a `Vec<u32>`. 200 inserts at index 0 into 100,000 elements cost 25,045 each. A
 ///   `FixedVec`'s `insert` has no `grow`: 4 + shifted/4.
-/// - `Vec::remove(i)` (no `grow`): 4 + shifted/4 (the same two stores per element as `insert`),
+/// - `Vec::remove(i)` (no `grow`): 4 + shifted * (`w` + 1)/8 (the same stores per element as `insert`),
 ///   plus the 1/8-step stores of the element moved out. `swap_remove` and `swap` are 4 plus a
 ///   few such stores.
 /// - `Map::insert` of a new key calls `hash` twice, once in `find` and once in `place`:
-///   6 + (8 + 90) + (6 + 90) + `reserve_total` 4 = about 204 without growth, and about 375
-///   amortised, because each growth rehashes every entry (`rebuild`, `place` per entry).
+///   6 + (8 + 90) + (6 + 90) + `reserve_total` 4 = about 204 without growth, and about 310 to
+///   375 amortised (it depends on where the number of inserts falls between growths), because each growth rehashes every entry (`rebuild`, `place` per entry).
 ///   Compiled code would hash once. Replacing an existing key's value skips `place`: about 105.
 /// - `Map::get` of a `u32` key costs 6 + 8 + 90 = 104 steps (the interpreter: about 300
 ///   instructions). `Map::remove` probes inline, then hashes each key its backward shift
-///   looks at and the entry that moves into the hole (#212): about 190 to 220 steps with a
-///   `u32` key (measured, with the caller's instructions), independent of the map's size.
+///   looks at and the entry that moves into the hole (#212): on average about 180 to 240 steps
+///   with a `u32` key (measured, with the caller's instructions), depending on the table's
+///   load (it hashes each key of the cluster after the hole), so it does not grow with the
+///   map's size but a single remove can cost more (368 measured, over a long cluster).
 pub fn std_call_cost(name: &str) -> Option<u64> {
     let (ty, m) = match name.strip_prefix("@drop.") {
         Some(t) => (t, "drop"),

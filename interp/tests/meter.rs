@@ -767,3 +767,83 @@ fn the_records_of_freed_objects_count_toward_the_memory_limit() {
     // Every turn left one record: about 100,000 turns of 2 steps.
     assert!((190_000..=200_010).contains(&vm.steps()), "{}", vm.steps());
 }
+
+/// Steps of a program from source (candidate A, so the std collections are charged by their
+/// table): the body of `main`, run unbounded.
+fn source_steps(body: &str) -> u64 {
+    let m = compile_with(
+        &format!("#[entry]\nfn main() {{\n{body}\n}}\n"),
+        Candidate::A,
+    )
+    .unwrap_or_else(|d| panic!("{}", d.to_json()));
+    assert!(m.std_colls);
+    let (r, steps) = run_steps(&m, u64::MAX);
+    r.unwrap();
+    steps
+}
+
+/// Steps `with` costs over `without`, each preceded by `pre` (the caller's own instructions
+/// are in the difference, a few per call site).
+fn extra_steps(pre: &str, without: &str, with: &str) -> u64 {
+    source_steps(&format!("{pre}\n{with}")) - source_steps(&format!("{pre}\n{without}"))
+}
+
+/// Pins what the meter charges for the std collection calls of `interp::std_call_cost`
+/// (#213): exact step counts of straight-line programs, so that a change of a table entry, of
+/// `STD_HEAP_OP_COST` or of which std stores are charged shows here. Each figure is the call's
+/// charge plus the caller's few instructions (3 for a `push` statement, whose charge is
+/// 3 + `grow` 4 + 2/8 = 7.25). Changing a number below is a decision (ADR-0020), not a
+/// documentation fix.
+#[test]
+fn the_std_call_charges_are_pinned() {
+    let vec = |n: u32| {
+        format!(
+            "var v: Vec<u32> = Vec::with_capacity(2048);\n var i: u32 = 0;\n while i < {n} {{ v.push(i); i += 1; }}"
+        )
+    };
+    let got = [
+        ("push x1", extra_steps(&vec(0), "", "v.push(1);")),
+        (
+            "push x8",
+            extra_steps(&vec(0), "", &"v.push(1);\n".repeat(8)),
+        ),
+        ("insert(0) n=8", extra_steps(&vec(8), "", "v.insert(0, 7);")),
+        (
+            "insert(0) n=1000",
+            extra_steps(&vec(1000), "", "v.insert(0, 7);"),
+        ),
+        (
+            "remove(0) n=8",
+            extra_steps(&vec(8), "", "let r = v.remove(0);"),
+        ),
+        (
+            "remove(0) n=1000",
+            extra_steps(&vec(1000), "", "let r = v.remove(0);"),
+        ),
+    ];
+    let map =
+        "var m: Map<u32, u32> = Map::new();\n m.insert(1, 1);\n m.insert(2, 2);\n m.insert(3, 3);";
+    let got2 = [
+        ("Map::insert new", extra_steps(map, "", "m.insert(4, 4);")),
+        (
+            "Map::insert existing",
+            extra_steps(map, "", "m.insert(2, 5);"),
+        ),
+        ("Map::get", extra_steps(map, "", "let g = m.get(&2);")),
+        ("Map::remove", extra_steps(map, "", "let r = m.remove(&2);")),
+    ];
+    let want = [
+        ("push x1", 11),
+        ("push x8", 90),
+        ("insert(0) n=8", 15),
+        ("insert(0) n=1000", 263),
+        ("remove(0) n=8", 10),
+        ("remove(0) n=1000", 258),
+        ("Map::insert new", 218),
+        ("Map::insert existing", 113),
+        ("Map::get", 110),
+        ("Map::remove", 193),
+    ];
+    let got: Vec<_> = got.into_iter().chain(got2).collect();
+    assert_eq!(got, want);
+}
