@@ -1,0 +1,10 @@
+# #251 items 1 and 2: `peek` loses its bounds check and reads index 2 of
+# `&g.m[0][0..2]`, which is `g.m[1][0]`: the parameter inherits the bound of the inner
+# array `g.m[0]` (its index was checked), not of all of `g.m`.
+# expect access outside the array
+fn @peek
+del 0 0
+fn @main
+del 0 89
+ins 0 89
+  %t74 = const u32 2

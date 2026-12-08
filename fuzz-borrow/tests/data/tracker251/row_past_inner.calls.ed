@@ -1,0 +1,12 @@
+# #251 item 1, the tighter bound: `row(r: &[u32; 2], ..)` loses its bounds check and reads
+# index 2 of `&g.m[0]`, which is `g.m[1][0]`. `main` loses its check of the outer index too,
+# so the address it passes is bounded by all of `g.m` only; the parameter keeps no more of
+# that than its own array (inheriting the caller's bound alone would miss this).
+# expect access outside the array
+fn @row
+del 0 1
+fn @main
+del 0 97
+ins 0 97
+  %t80 = const u32 2
+del 0 95

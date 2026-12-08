@@ -1822,8 +1822,31 @@ fn the_mutation_mode_makes_wrong_generators_and_the_oracle_sees_them() {
 /// with a field after it; a `Vec` with spare capacity grown), run clean.
 #[test]
 fn the_debug_checks_see_the_blind_spots_of_201() {
+    tracker_scripts("tracker201", &["fixedvec", "vec", "controls"], 5);
+}
+
+/// Issue #251 (follow-ups of #245's review): the array bound of an address crosses a call to a
+/// source function, and an inner array indexed in the source is bounded by itself. Each script
+/// of `tests/data/tracker251` deletes a bounds check in a source function and makes `main`
+/// pass an index past the array the callee indexes, but inside the object that holds it: the
+/// field after the array (`p.y`), or the next inner array (`g.m[1][0]`), through a view
+/// parameter, a `&[u32; 2]` parameter and a struct parameter, reading and writing. Each ran
+/// clean before #251, except `row_past_inner`, which guards the tighter of the two bounds a
+/// parameter has (inheriting the caller's alone would give it all of `g.m`). `controls.onu`
+/// (nested arrays filled by repeat literals as a field, a local, a global and three deep;
+/// inner arrays passed as `&[T; N]`, `&mut [T; N]` and views, and empty views at their ends)
+/// runs clean.
+#[test]
+fn the_debug_checks_bound_arrays_across_calls_and_inner_arrays_251() {
+    tracker_scripts("tracker251", &["calls", "grid", "controls"], 6);
+}
+
+/// Run the programs `bases` of `tests/data/<dir>`, which must be clean, and each of its `n`
+/// edit scripts `<name>.<program>.ed` on its program, which must fault with the class its
+/// `# expect` line names (and the message its `# says` line quotes, if any).
+fn tracker_scripts(dir: &str, bases: &[&str], n: usize) {
     use fuzz::mutate;
-    let dir = repo().join("fuzz-borrow/tests/data/tracker201");
+    let dir = repo().join("fuzz-borrow/tests/data").join(dir);
     let run = |base: &str, script: Option<&str>| {
         let src = std::fs::read_to_string(dir.join(format!("{base}.onu"))).unwrap();
         let mut mk = borrowck::compile_marked(&src, Candidate::A)
@@ -1834,7 +1857,7 @@ fn the_debug_checks_see_the_blind_spots_of_201() {
         onuri_interp::check::check(&mk.module).unwrap_or_else(|e| panic!("{base}: {e:?}"));
         fuzz::run_marked(&mk, ref_params(&src).unwrap(), &src)
     };
-    for base in ["fixedvec", "vec", "controls"] {
+    for base in bases {
         let v = run(base, None);
         assert!(matches!(v, Verdict::Clean), "{base}: {v:?}");
     }
@@ -1844,7 +1867,7 @@ fn the_debug_checks_see_the_blind_spots_of_201() {
         .filter(|p| p.extension().is_some_and(|e| e == "ed"))
         .collect();
     scripts.sort();
-    assert_eq!(scripts.len(), 5);
+    assert_eq!(scripts.len(), n);
     let mut bad = Vec::new();
     for f in scripts {
         let name = f.file_name().unwrap().to_string_lossy().to_string();

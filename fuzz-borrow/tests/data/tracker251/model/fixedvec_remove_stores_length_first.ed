@@ -1,0 +1,11 @@
+# #251 (#245's review, minor): `remove` stores its new length before the shift instead of
+# after it. The shift then reads the last element from the slot the store uncovered. While
+# `remove` was exempt from the one-less store rule, that slot stayed readable and the mutant
+# survived; `remove` moves the element out before it stores the length, so it is not exempt.
+# on FixedVec<Res> cap 4
+# n 4
+fn @FixedVec<Conn, 4>.remove
+del 3 0 2
+ins 0 10
+  %v90 = field.addr %v, 1
+  store %v90, %v7

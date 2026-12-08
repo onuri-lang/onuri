@@ -1,0 +1,8 @@
+# #251: `Vec.remove` stores its new length before the shift (as for `FixedVec`).
+# on Vec<Res>
+# n 3
+fn @Vec<Conn>.remove
+del 3 0 2
+ins 0 11
+  %v90 = field.addr %v, 1
+  store %v90, %v8

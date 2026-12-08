@@ -1,0 +1,40 @@
+extern fn output(v: u32);
+// Sound programs the bounds of #251 must not fault: nested arrays filled by a repeat literal
+// (one flat loop over the inner array's pointer) as a field, a local and a global, three deep,
+// inner arrays passed as `&[T; N]`, `&mut [T; N]` and views,
+// and views of an outer array passed on.
+struct G { m: [[u32; 2]; 3], tail: u32 }
+struct H { m: [[u16; 5]; 4], tail: u32 }
+struct D { m: [[[u8; 2]; 3]; 2], tail: u32 }
+global var GL: [[u16; 5]; 4] = [[7u16; 5]; 4];
+fn row_sum(r: &[u32; 2]) -> u32 { return r[0] + r[1]; }
+fn fill_row(r: &mut [u16; 5], v: u16) { var k = 0u32; while k < 5 { r[k] = v; k = k + 1; } }
+fn sum(s: &[u32]) -> u32 { var t: u32 = 0; for i in 0..s.len() { t = t + s[i]; } return t; }
+fn sum16(s: &[u16]) -> u32 { var t: u32 = 0; for i in 0..s.len() { t = t + (s[i] as u32); } return t; }
+fn grid_sum(g: &[[u32; 2]; 3]) -> u32 {
+    var t: u32 = 0;
+    var i = 0u32;
+    while i < 3 { t = t + row_sum(&g[i]) + sum(&g[i][0..2]); i = i + 1; }
+    return t;
+}
+fn clear(g: &mut G) { var i = 0u32; while i < 3 { g.m[i][0] = 0; g.m[i][1] = 0; i = i + 1; } }
+#[entry] fn main() {
+    var g = G { m: [[1, 2], [3, 4], [5, 6]], tail: 9 };
+    output(grid_sum(&g.m));
+    output(row_sum(&g.m[2]));
+    output(sum(&g.m[1][0..2]) + sum(&g.m[2][1..2]) + sum(&g.m[2][2..2]));
+    clear(&mut g);
+    output(grid_sum(&g.m) + g.tail);
+    var h = H { m: [[3u16; 5]; 4], tail: 9 };
+    fill_row(&mut h.m[3], 4);
+    output(sum16(&h.m[3][0..5]) + sum16(&h.m[0][0..5]) + (h.m[3][4] as u32) + h.tail);
+    var l = [[0u16; 5]; 4];
+    fill_row(&mut l[1], 2);
+    fill_row(&mut l[2], 1);
+    output(sum16(&l[1][0..5]) + sum16(&l[2][2..5]) + (l[3][4] as u32));
+    output(sum16(&GL[3][0..5]) + (GL[0][0] as u32));
+    var d = D { m: [[[1u8; 2]; 3]; 2], tail: 9 };
+    d.m[1][2][1] = 4;
+    d.m[0][2][0] = 2;
+    output((d.m[1][2][1] as u32) + (d.m[0][2][0] as u32) + (d.m[1][0][0] as u32) + d.tail);
+}

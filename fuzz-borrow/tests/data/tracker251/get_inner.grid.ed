@@ -1,0 +1,9 @@
+# #251 item 2, the review's quantified example: `get(g, i, j) = g.m[i][j]` on
+# `[[u32; 2]; 3]` loses its inner bounds check, and `get(&g, 0, 2)` reads `g.m[1][0]`.
+# expect access outside the array
+fn @get
+del 0 5
+fn @main
+del 0 36
+ins 0 36
+  %t31 = const u32 2

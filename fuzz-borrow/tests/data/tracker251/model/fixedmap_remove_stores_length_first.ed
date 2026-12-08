@@ -1,0 +1,10 @@
+# #251: `FixedMap.remove` stores the entries' new length before it moves the last entry into
+# the hole, then copies that entry from the slot the store uncovered. A map's `remove` moves
+# the value out before it stores the length, so it is not exempt from the one-less store rule.
+# on FixedMap<Res> cap 4
+# n 4
+fn @FixedMap<u32, Conn, 4>.remove
+del 5 0 2
+ins 3 16
+  %v90 = field.addr %v9, 1
+  store %v90, %v21

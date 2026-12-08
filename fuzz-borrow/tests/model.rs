@@ -287,6 +287,41 @@ fn the_model_kills_the_blind_spot_mutants_of_201() {
     assert!(survivors.is_empty(), "{}", survivors.join("\n"));
 }
 
+/// Issue #251 (#245's review, minor): `remove` and `swap_remove` of every collection move the
+/// element out before they store the new length, so they are not exempt from the rule that a
+/// method's own store of a lower length kills the slots it uncovers at once (only `pop` and
+/// `truncate` are, `interp::dbg::moves_out`). Each script of `tests/data/tracker251/model`
+/// stores the length first and then reads the uncovered slot; the program's behaviour does not
+/// change, and each survived while the exemption covered `remove` and `swap_remove`.
+#[test]
+fn the_model_kills_length_stores_hoisted_in_remove_251() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tracker251/model");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "ed"))
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 4);
+    let survivors: Vec<String> = each(&files, |f| {
+        let name = f.file_name().unwrap().to_string_lossy().into_owned();
+        let script = std::fs::read_to_string(f).unwrap();
+        let n = script
+            .lines()
+            .find_map(|l| l.strip_prefix("# n ")?.trim().parse().ok())
+            .unwrap_or(3);
+        match model::kills_script_with(&script, n, false, false) {
+            Ok(Some(_)) => None,
+            Ok(None) => Some(format!("{name}: survives")),
+            Err(e) => Some(format!("{name}: {e}")),
+        }
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(survivors.is_empty(), "{}", survivors.join("\n"));
+}
+
 /// The `Map` seed (ADR-0030; issue #174 item 5). The cases with the most entries of the two
 /// `Map<Res>` drivers without limits run with two host seeds (`model::validate` runs a smaller
 /// probe of the same kind on every `Map` driver): the output is the model's with either (the seed changes nothing a program can
