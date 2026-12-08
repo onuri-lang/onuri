@@ -1,0 +1,9 @@
+# The scratch step meter's Cargo.toml (copy it with stepmeter.rs as src/main.rs into a directory
+# outside the workspace; point the path at the toolchain to measure: here origin/main 76229d0).
+[package]
+name = "stepmeter"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+onuri-interp = { path = "/path/to/onuri/interp" }

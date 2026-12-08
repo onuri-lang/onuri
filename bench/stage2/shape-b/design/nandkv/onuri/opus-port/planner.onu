@@ -1,0 +1,490 @@
+// pkg::planner: choosing what to do on the chip, a beam search over the whole command script
+// (planner.py, ported as written: the same options, beam, duplicate removal and score).
+use pkg::chip;
+use pkg::chip::{State, Acts, Recs, Ctx, Marks};
+use pkg::store::{Step, Sets};
+
+pub const OUT_LIMIT: u32 = 256;
+
+// One gc option: the state after some actions, and those actions.
+pub struct Opt {
+    st: State,
+    acts: Acts,
+}
+
+// A candidate node of the next beam.
+pub struct Cand {
+    st: State,
+    words: u32,
+    parent: u32,
+    acts: Acts,
+    target: u32,
+    score: f64,
+}
+
+// A node kept in the beam's history (for the path back): its parent, actions and write target.
+pub struct Hist {
+    parent: u32,
+    acts: Acts,
+    target: u32,
+}
+
+pub struct Node {
+    st: State,
+    words: u32,
+    hist: u32,
+}
+
+// A layout up to the order of pages: (count, page) pairs, sorted.
+pub struct CKey {
+    w: [u32; 96],
+}
+
+pub struct Params {
+    beam: u32,
+    wfree: f64,
+    wdead: f64,
+    wdebt: f64,
+}
+
+// The best page to copy into, by policy, other than v and not full; NONE if none.
+fn dest(cx: &Ctx, st: &State, v: u32, pol: u32) -> u32 {
+    var best = chip::NONE;
+    for p in 0..cx.p {
+        if p == v || st.len[p] >= cx.s {
+            continue;
+        }
+        if best == chip::NONE {
+            best = p;
+            continue;
+        }
+        let l = st.len[p];
+        let c = st.cnt[p];
+        let bl = st.len[best];
+        let bc = st.cnt[best];
+        var better = false;
+        if pol == 0 {
+            better = l > bl || (l == bl && c > bc);
+        } else if pol == 1 {
+            better = l > bl || (l == bl && c < bc);
+        } else {
+            better = c > bc || (c == bc && l > bl);
+        }
+        if better {
+            best = p;
+        }
+    }
+    return best;
+}
+
+// Copies the first k records of L off page v, one at a time to the policy's page.
+fn do_moves(cx: &Ctx, st: &State, v: u32, l: &Recs, k: u32, pol: u32, out: &mut State, mv: &mut Acts) -> bool {
+    *out = *st;
+    mv.n = 0;
+    for i in 0..k {
+        let n = l.r[i];
+        let d = dest(cx, out, v, pol);
+        if d == chip::NONE {
+            return false;
+        }
+        var j = 0u32;
+        while out.pg[v * 6 + j] != n {
+            j += 1;
+        }
+        let a = v * cx.s + j;
+        let dl = out.len[d];
+        let b = d * cx.s + dl;
+        out.pg[d * 6 + dl] = n;
+        out.len[d] = dl + 1;
+        chip::push_act(mv, 1, a, b);
+    }
+    return true;
+}
+
+fn add(st: &State, acts: &Acts, out: &mut Vec<Opt>, seen: &mut Map<State, u32>) -> bool {
+    let k = *st;
+    if seen.contains_key(&k) {
+        return false;
+    }
+    seen.insert(k, 1);
+    out.push(Opt { st: *st, acts: *acts });
+    return true;
+}
+
+fn explore(cx: &Ctx, mk: &mut Marks, st: &State, acts: &Acts, depth: u32, sets: &Sets, out: &mut Vec<Opt>, seen: &mut Map<State, u32>) {
+    if acts.n >= cx.m {
+        return;
+    }
+    let rem = cx.m - acts.n;
+    var info: Vec<Recs> = Vec::new();
+    var iv: Vec<u32> = Vec::new();
+    for v in 0..cx.p {
+        if st.len[v] == 0 {
+            continue;
+        }
+        var l = Recs { n: 0, r: [0u32; 6] };
+        if !chip::must_move(cx, mk, st, v, sets, &mut l) {
+            continue;
+        }
+        info.push(l);
+        iv.push(v);
+    }
+    if info.len() == 0 {
+        return;
+    }
+    var least = 99u32;
+    if depth > 0 {
+        for i in 0..info.len() {
+            if info[i].n < least {
+                least = info[i].n;
+            }
+        }
+    }
+    for i in 0..info.len() {
+        let l = info[i];
+        let v = iv[i];
+        let ln = l.n;
+        if depth > 0 && ln != least {
+            continue;
+        }
+        let can_erase = chip::wear_ok_erase(cx, st, v);
+        var npol = 3u32;
+        if ln == 0 || depth > 0 {
+            npol = 1;
+        }
+        for pol in 0..npol {
+            if can_erase && ln + 1 <= rem {
+                var pl = chip::empty_state();
+                var mv = chip::no_acts();
+                if !do_moves(cx, st, v, &l, ln, pol, &mut pl, &mut mv) {
+                    continue;
+                }
+                for j in 0..6u32 {
+                    pl.pg[v * 6 + j] = 0;
+                }
+                pl.len[v] = 0;
+                pl.cnt[v] += 1;
+                if !chip::valid(cx, mk, &pl, sets) {
+                    continue;
+                }
+                var acts2 = *acts;
+                chip::append(&mut acts2, &mv);
+                chip::push_act(&mut acts2, 2, v, 0);
+                if add(&pl, &acts2, out, seen) && depth < 2 {
+                    explore(cx, mk, &pl, &acts2, depth + 1, sets, out, seen);
+                }
+            } else if ln > 0 && depth == 0 {
+                var k = ln;
+                if rem < k {
+                    k = rem;
+                }
+                var pl = chip::empty_state();
+                var mv = chip::no_acts();
+                if !do_moves(cx, st, v, &l, k, pol, &mut pl, &mut mv) {
+                    continue;
+                }
+                var acts2 = *acts;
+                chip::append(&mut acts2, &mv);
+                let _ = add(&pl, &acts2, out, seen);
+            }
+        }
+    }
+}
+
+// The options for cleaning before a command: doing nothing, and cleaning plans of up to M actions.
+fn gc_options(cx: &Ctx, mk: &mut Marks, st: &State, sets: &Sets, out: &mut Vec<Opt>) {
+    var seen: Map<State, u32> = Map::new();
+    out.clear();
+    let none = chip::no_acts();
+    let _ = add(st, &none, out, &mut seen);
+    explore(cx, mk, st, &none, 0, sets, out, &mut seen);
+}
+
+fn score(cx: &Ctx, mk: &mut Marks, c: &Cand, sets: &Sets, pr: &Params) -> f64 {
+    let s = cx.s;
+    var free = 0u32;
+    var filled = 0u32;
+    mk.gen += 1;
+    let g = mk.gen;
+    var live = 0u32;
+    for p in 0..cx.p {
+        let l = c.st.len[p];
+        free += s - l;
+        filled += l;
+        for j in 0..l {
+            let n = c.st.pg[p * 6 + j];
+            if mk.stamp[n] != g {
+                mk.stamp[n] = g;
+                if sets.isneed[n] {
+                    live += 1;
+                }
+            }
+        }
+    }
+    let dead = filled - live;
+    var lo = 4294967295u32;
+    var hi = 0u32;
+    for p in 0..cx.p {
+        let x = c.st.cnt[p];
+        if x < lo {
+            lo = x;
+        }
+        if x > hi {
+            hi = x;
+        }
+    }
+    let gap = hi - lo;
+    var debt = 0.0;
+    let slack = cx.w as i64 - gap as i64;
+    if slack <= 1 {
+        for p in 0..cx.p {
+            if c.st.cnt[p] == lo {
+                var notneed = 0u32;
+                for j in 0..c.st.len[p] {
+                    if !sets.isneed[c.st.pg[p * 6 + j]] {
+                        notneed += 1;
+                    }
+                }
+                debt += c.st.len[p] as f64 - notneed as f64 * 0.5;
+            }
+        }
+        if slack == 1 {
+            debt *= 0.4;
+        }
+    }
+    return c.words as f64 - pr.wfree * free as f64 - pr.wdead * dead as f64 + pr.wdebt * debt;
+}
+
+fn page_less(k: &CKey, a: u32, b: u32) -> bool {
+    // entry e: w[e*8] = count, w[e*8+1] = len, w[e*8+2..] = records; (count, records) order
+    let ca = k.w[a * 8];
+    let cb = k.w[b * 8];
+    if ca != cb {
+        return ca < cb;
+    }
+    let la = k.w[a * 8 + 1];
+    let lb = k.w[b * 8 + 1];
+    var i = 0u32;
+    while i < la && i < lb {
+        let x = k.w[a * 8 + 2 + i];
+        let y = k.w[b * 8 + 2 + i];
+        if x != y {
+            return x < y;
+        }
+        i += 1;
+    }
+    return la < lb;
+}
+
+// tuple(sorted(zip(cnt, pages))): the layout up to the order of the pages.
+fn canon(cx: &Ctx, st: &State) -> CKey {
+    var k = CKey { w: [0u32; 96] };
+    for p in 0..cx.p {
+        k.w[p * 8] = st.cnt[p];
+        k.w[p * 8 + 1] = st.len[p];
+        for j in 0..st.len[p] {
+            k.w[p * 8 + 2 + j] = st.pg[p * 6 + j];
+        }
+    }
+    // insertion sort of the P entries
+    var tmp = [0u32; 8];
+    for i in 1..cx.p {
+        var j = i;
+        while j > 0 && page_less(&k, j, j - 1) {
+            for x in 0..8u32 {
+                tmp[x] = k.w[j * 8 + x];
+                k.w[j * 8 + x] = k.w[(j - 1) * 8 + x];
+                k.w[(j - 1) * 8 + x] = tmp[x];
+            }
+            j -= 1;
+        }
+    }
+    return k;
+}
+
+// A stable merge sort of `idx` by `key`.
+fn sort_by_score(idx: &mut Vec<u32>, key: &Vec<f64>) {
+    let n = idx.len();
+    var tmp: Vec<u32> = Vec::new();
+    for i in 0..n {
+        tmp.push(0);
+    }
+    var width = 1u32;
+    while width < n {
+        var lo = 0u32;
+        while lo < n {
+            var mid = lo + width;
+            if mid > n {
+                mid = n;
+            }
+            var hi = lo + 2 * width;
+            if hi > n {
+                hi = n;
+            }
+            var i = lo;
+            var j = mid;
+            var k = lo;
+            while i < mid && j < hi {
+                if key[idx[j]] < key[idx[i]] {
+                    tmp[k] = idx[j];
+                    j += 1;
+                } else {
+                    tmp[k] = idx[i];
+                    i += 1;
+                }
+                k += 1;
+            }
+            while i < mid {
+                tmp[k] = idx[i];
+                i += 1;
+                k += 1;
+            }
+            while j < hi {
+                tmp[k] = idx[j];
+                j += 1;
+                k += 1;
+            }
+            lo = hi;
+        }
+        for x in 0..n {
+            idx[x] = tmp[x];
+        }
+        width = width * 2;
+    }
+}
+
+fn act_words(a: &Acts) -> u32 {
+    var w = 0u32;
+    for i in 0..a.n {
+        if a.a[i * 3] == 1 {
+            w += 3;
+        } else {
+            w += 2;
+        }
+    }
+    return w;
+}
+
+// Offers one candidate to the step's table: kept if its layout is new or it is shorter.
+fn offer(cx: &Ctx, best: &mut Map<CKey, u32>, cands: &mut Vec<Cand>, c: Cand) {
+    let key = canon(cx, &c.st);
+    match best.get(&key) {
+        Some(ix) => {
+            if cands[ix].words > c.words {
+                cands[ix] = c;
+            }
+        }
+        None => {
+            best.insert(key, cands.len());
+            cands.push(c);
+        }
+    }
+}
+
+// Runs the beam search; on success `seq` holds, for each command, the history entry of its node.
+pub fn run(cx: &Ctx, mk: &mut Marks, steps: &Vec<Step>, sets: &Vec<Sets>, pr: &Params, hist: &mut Vec<Hist>, seq: &mut Vec<u32>) -> bool {
+    let n = steps.len();
+    var suf: Vec<u32> = Vec::new();
+    for i in 0..n + 1 {
+        suf.push(0);
+    }
+    var i = n;
+    while i > 0 {
+        i -= 1;
+        suf[i] = suf[i + 1] + steps[i].min_words;
+    }
+    hist.clear();
+    hist.push(Hist { parent: chip::NONE, acts: chip::no_acts(), target: chip::NONE });
+    var beam: Vec<Node> = Vec::new();
+    beam.push(Node { st: chip::empty_state(), words: 0, hist: 0 });
+    var opts: Vec<Opt> = Vec::new();
+    for si in 0..n {
+        let st = steps[si];
+        let pre = sets[st.pre];
+        let post = sets[st.post];
+        var best: Map<CKey, u32> = Map::new();
+        var cands: Vec<Cand> = Vec::new();
+        if suf[si + 1] > OUT_LIMIT {
+            return false;
+        }
+        let limit = OUT_LIMIT - suf[si + 1];
+        for b in 0..beam.len() {
+            let node = beam[b];
+            gc_options(cx, mk, &node.st, &pre, &mut opts);
+            for o in 0..opts.len() {
+                let op = opts[o];
+                let w = node.words + st.min_words + act_words(&op.acts);
+                if w > limit {
+                    continue;
+                }
+                if st.writes {
+                    var gl = [0u32; 12];
+                    var gc = [0u32; 12];
+                    var ng = 0u32;
+                    for t in 0..cx.p {
+                        let l = op.st.len[t];
+                        if l >= cx.s {
+                            continue;
+                        }
+                        let c = op.st.cnt[t];
+                        var dup = false;
+                        for x in 0..ng {
+                            if gl[x] == l && gc[x] == c {
+                                dup = true;
+                            }
+                        }
+                        if dup {
+                            continue;
+                        }
+                        gl[ng] = l;
+                        gc[ng] = c;
+                        ng += 1;
+                        var pl = op.st;
+                        pl.pg[t * 6 + l] = st.num;
+                        pl.len[t] = l + 1;
+                        offer(cx, &mut best, &mut cands, Cand { st: pl, words: w, parent: node.hist, acts: op.acts, target: t, score: 0.0 });
+                    }
+                } else {
+                    offer(cx, &mut best, &mut cands, Cand { st: op.st, words: w, parent: node.hist, acts: op.acts, target: chip::NONE, score: 0.0 });
+                }
+            }
+        }
+        if cands.len() == 0 {
+            return false;
+        }
+        var keys: Vec<f64> = Vec::new();
+        var idx: Vec<u32> = Vec::new();
+        for c in 0..cands.len() {
+            let cd = cands[c];
+            keys.push(score(cx, mk, &cd, &post, pr));
+            idx.push(c);
+        }
+        sort_by_score(&mut idx, &keys);
+        var keep = cands.len();
+        if pr.beam < keep {
+            keep = pr.beam;
+        }
+        beam.clear();
+        for r in 0..keep {
+            let cd = cands[idx[r]];
+            let h = hist.len();
+            hist.push(Hist { parent: cd.parent, acts: cd.acts, target: cd.target });
+            beam.push(Node { st: cd.st, words: cd.words, hist: h });
+        }
+    }
+    // the path back from the best final node
+    seq.clear();
+    var h = beam[0].hist;
+    while hist[h].parent != chip::NONE {
+        seq.push(h);
+        h = hist[h].parent;
+    }
+    // reverse
+    let m = seq.len();
+    var a = 0u32;
+    while a < m / 2 {
+        seq.swap(a, m - 1 - a);
+        a += 1;
+    }
+    return true;
+}
