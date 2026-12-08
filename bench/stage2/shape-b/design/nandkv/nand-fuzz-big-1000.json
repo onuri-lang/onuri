@@ -1,0 +1,76 @@
+{
+ "by_kind": {
+  "at-bound": {
+   "accepted": 0,
+   "pairs": 1000
+  },
+  "edit": {
+   "accepted": 284,
+   "pairs": 8000
+  },
+  "empty": {
+   "accepted": 0,
+   "pairs": 1000
+  },
+  "extend": {
+   "accepted": 0,
+   "pairs": 1000
+  },
+  "insert-action-raw": {
+   "accepted": 1,
+   "pairs": 2000
+  },
+  "mistake-budget": {
+   "accepted": 899,
+   "pairs": 1000
+  },
+  "mistake-nosnap": {
+   "accepted": 402,
+   "pairs": 799
+  },
+  "mistake-notomb": {
+   "accepted": 43,
+   "pairs": 1000
+  },
+  "mistake-nowear": {
+   "accepted": 918,
+   "pairs": 1000
+  },
+  "mistake-oldver": {
+   "accepted": 113,
+   "pairs": 1000
+  },
+  "over-bound": {
+   "accepted": 0,
+   "pairs": 1000
+  },
+  "random": {
+   "accepted": 0,
+   "pairs": 1000
+  },
+  "random-small": {
+   "accepted": 0,
+   "pairs": 1000
+  },
+  "reference": {
+   "accepted": 1000,
+   "pairs": 1000
+  },
+  "swap-parts": {
+   "accepted": 8,
+   "pairs": 1000
+  },
+  "swap-words": {
+   "accepted": 733,
+   "pairs": 3000
+  },
+  "truncate": {
+   "accepted": 0,
+   "pairs": 1000
+  }
+ },
+ "divergences": 0,
+ "examples": [],
+ "inputs": 1000,
+ "pairs": 26799
+}

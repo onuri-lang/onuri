@@ -632,10 +632,15 @@ Next step: shape B, per ADR-0053 decision 3 and ADR-0055 (pending the decision a
 
 ### Shape B (ADR-0056)
 
-**Pending the ADR-0056 gate.** The design agent's drafts: the public candidate `lower` (a text
-draft, a prototype checker in Python, a brute-force decider, a prototype reference, the
-differential fuzz, the plausible middle forms and mistakes, and the gate directory's builder) are
-in [`shape-b/DESIGN.md`](shape-b/DESIGN.md). The hidden candidate's design is in the harness.
+**Round 2, pending the ADR-0056 gate.** The design agent's drafts are in
+[`shape-b/DESIGN.md`](shape-b/DESIGN.md):
+- **Round 1, `lower`:** rejected at the gate because the smaller model passed (40/40 on its first
+  grade; Opus 40/40 in 2 runs).
+- **Round 2, `nandkv`:** a redesign in amendment 1's direction. It has a text draft, a prototype
+  checker, a brute-force decider, a prototype reference, the fuzz, the plausible mistakes, and
+  the gate directory's builder.
+
+The hidden slot's drafts and the gate's round-1 record are in the harness.
 
 ### Authoring a task (from the `minidb` template)
 

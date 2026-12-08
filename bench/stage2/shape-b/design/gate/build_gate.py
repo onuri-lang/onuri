@@ -29,26 +29,33 @@ comments = [f"- Example {i + 1}: {c}" for i, (_, _, c) in enumerate(ex) if c]
 body = open(text).read()
 i = body.index("## Examples")
 body = body[:i] + "## Examples\n\nEach row gives one valid output; others may be valid too.\n\n" + "\n".join(table) + "\n\n" + "\n".join(comments) + "\n"
-body = body.replace("**Limits per grade:** (the shared ADR-0054 paragraph, with this task's measured native limits.)",
-                    "**Limits:** each case has 10 seconds.")
+limits = open(os.path.join(here, "limits-para.md")).read().strip()
+body = body.replace("**Limits per grade:** (the shared ADR-0054 paragraph, with this task's measured native limits.)", limits)
 
+# The benchmark's agentic prompt for Python, as interp/src/pilot.rs (prompt_agentic, prompt_with)
+# builds it: the language notes, the task text between rules, and the ending.
 nt = open(notes).read()
 a = nt.index("## Notes given to the agent")
-b = nt.index("\n## ", a + 5)
-notes_txt = nt[a:b].strip()
-
-ending = ("Write the program as files in the directory `solution/`; the entry file is `solution/main.py`. "
-          "Where the notes above say \"in one file\", this task asks for several: split the program into the "
-          "files the task names, or into modules of your own choosing if it names none. `main.py` imports the "
-          "other modules of `solution/` by name (`import store`, `from store import Table`). In a module other "
-          "than `main.py`, write `import host` to reach the host functions.\n\n"
-          "The command `./grade` (in this directory) grades `solution/` as it is on the task's visible cases "
-          "(the examples) and shows only their results. You may run it at most 5 times. After you finish, the "
-          "program is graded once on every case, hidden ones included. When you are done, reply with one line: done.\n")
+e = nt.find("\n## ", a)
+material = nt[a:e if e >= 0 else len(nt)].replace("## Notes given to the agent", "# Language notes", 1).strip()
+modules = ("`main.py` imports the other modules of `solution/` by name (`import store`, "
+           "`from store import Table`). In a module other than `main.py`, write `import host` "
+           "to reach the host functions.")
+start = ("Write the program as files in the directory `solution/`; the entry file is "
+         "`solution/main.py`. Where the notes above say \"in one file\", this task asks for "
+         "several: split the program into the files the task names, or into modules of your own "
+         "choosing if it names none. " + modules)
+ending = (start + "\n\n"
+          "The command `grade` grades `solution/` as it is on the task's visible cases and shows "
+          "only their results. You may run it at most 5 times. After you finish, the program is "
+          "graded once on every case, hidden ones included. When you are done, reply with one "
+          "line: done.\n")
+prompt = ("You are writing one program for a programming task.\n\n" + material + "\n\n---\n\n"
+          + body + "\n---\n\n" + ending)
 
 os.makedirs(os.path.join(gatedir, name), exist_ok=True)
 with open(os.path.join(gatedir, name, "TASK.md"), "w") as f:
-    f.write(notes_txt + "\n\n# The task\n\n" + body + "\n" + ending)
+    f.write(prompt)
 os.makedirs(os.path.join(gatedir, name, "solution"), exist_ok=True)
 
 os.makedirs(privdir, exist_ok=True)

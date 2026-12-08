@@ -1,13 +1,160 @@
-# Shape B: the design agent's drafts (ADR-0056 decisions 1, 2 and 6)
+# Shape B: the design agent's drafts (ADR-0056 decisions 1, 2 and 6; amendment 1)
 
-**Status: pending the ADR-0056 gate.** Nothing here is authored: no reference in four languages,
-no Rust checker, no grader mode. This is the design agent's record (ADR-0056 decision 2 item 1):
-the ideas considered, the public candidate `lower`, its text draft, a prototype checker in
-Python, a brute-force decider, a prototype reference, the differential fuzz, the plausible
-middle forms and mistakes, and the gate directory for the cold solves.
+**Status: round 2, pending the ADR-0056 gate.** The round-1 public draft `lower` was **rejected
+at the gate because Haiku passed** (40/40 on its first grade; Opus 40/40 in 2 runs). Its record is
+kept below (sections 1-8) as it was. Round 2 (section 0) is a redesign in amendment 1's
+direction: `nandkv`. Nothing is authored: no references in four languages, no Rust checker.
 
-**The hidden slot.** One hidden candidate exists. Its design, text, checker, cases and fuzz are
-only in the harness (`bench-hidden/stage2/shape-b/`), per ADR-0008 decision 2.
+**The hidden slot.** Its round-1 draft was rejected the same way. Its round-2 draft is a new
+problem, not a variant. Both are recorded only in the harness (`bench-hidden/stage2/shape-b/`),
+per ADR-0008 decision 2. So is the gate's round-1 record (`gate-1/RECORD.md`).
+
+## 0. Round 2: `nandkv`
+
+### What amendment 1 asks, and how the draft answers it
+
+- **A long contract with many interacting obligations,** with no single known method or
+  reduction behind it. The hard part is meeting all the obligations at once: state, invariants
+  that span commands, and properties that constrain one another.
+- **Not:** an insight that names a textbook algorithm, a scale that hints at a method, or a
+  certificate that hints at a dual. `nandkv` has no optimum and no certificate. Its scale is the
+  chip's size, which is the input format.
+
+### The task in one paragraph
+
+The text draft is [`nandkv-text.md`](nandkv-text.md). A key-value store (PUT, DEL, GET, SNAP,
+FREE, READ) lives on a simulated flash chip of `P` pages of `S` slots. Pages are written in
+order and erased whole, and an erase adds to the page's count. For every command the program
+chooses up to `M` chip actions (MOVE a record into the next free slot of some page, ERASE a
+page), and where the command's record goes. **After every single action**, and at the end of
+every command, three rules must hold:
+1. for every key, the newest record on the chip is its current version, or a delete record if
+   the key is gone;
+2. every live snapshot's versions are on the chip;
+3. the largest erase count minus the smallest is at most `W`.
+
+GET and READ name a slot that holds the right record. Every input has a valid output; the
+generator keeps only inputs the prototype reference solves.
+
+### Why no single known solution exists
+
+There is no textbook algorithm whose output is a valid action script. Flash translation layers
+are a field of practice with many designs, not one method, and none of them is stated in terms of
+this contract. A program has to get **all of these right at the same time**, and each one
+constrains the others:
+- **Delete records are needed only sometimes.** A DEL must write one exactly when an older record
+  of the key is still somewhere on the chip, and that includes a copy pinned by a snapshot. A
+  delete record may disappear only after every older record of its key has gone.
+- **Order inside a command.** The rules hold after every action, so a page can be erased only
+  after the records still needed from it have been copied, and a copy must not make a stale
+  record the newest one.
+- **Snapshots pin old versions,** so a page full of superseded records may still be uncleanable.
+- **Wear.** Rule 3 eventually forces the program to clean a cold page full of live data (the
+  lowest count), not the page that is cheapest to clean. Erasing an empty page is legal and
+  raises its count, which can also be used.
+- **The action budget `M`** stops a program from cleaning a whole page in one command. Cleaning
+  must be spread over commands and planned before the chip is full; otherwise the program runs
+  out of writable slots, with no legal way out.
+- **Writes in page order:** MOVE targets and the command's own slot must be the next free slot
+  of their page.
+- **GET/READ** must name a slot holding the exact version (not an older copy of the key).
+
+No one idea covers these; a design is a set of policies (when to clean, what to clean, where to
+write, what is still needed) that must stay mutually consistent. The whole script is in the
+input, so a program may also plan ahead.
+
+**What the gate's solvers might name.** "A log-structured store with garbage collection and wear
+levelling" is the likeliest description. That is an engineering pattern, not one algorithm or
+reduction, and the contract's per-action rules, delete-record rule and action budget are not part
+of any standard formulation. This is a judgement, not a measurement: the gate's approach reports
+will show it.
+
+### Which obligations a smaller model is likely to get wrong
+
+These are estimates, ordered by how often each mistake fails a hidden case
+(`design/nandkv/nand_cases.py`, 3 visible and 37 hidden cases):
+
+| Mistake (switch in `design/nandkv/nand_ref.py`) | Fails on (visible / hidden) | Likelihood for a first try |
+|---|---|---|
+| `notomb`: DEL never writes a delete record | 1 / 34 | high: the rule hides it in rule 1's "newest record" |
+| `oldver`: GET names some value record of the key, not its current version | 1 / 31 | medium |
+| `nosnap`: records kept only for current versions | 0 / 25 | medium: snapshots are the obvious second rule, but pinned records also change which delete records are needed |
+| `budget`: a page cleaned in one go, past `M` | 0 / 9 | high: the natural cleaner is a loop |
+| `nowear`: cleaning without regard to the wear gap | 0 / 7 | high: rule 3 binds late, and only on cold data |
+
+Also not implemented as switches, but plausible: erasing before copying (the rules are checked
+after each action); keeping a delete record whose older records are gone (legal, but it fills the
+chip); a program that can no longer write anything, because it cleans too late.
+
+### Two designs (ADR-0056 decision 6)
+
+- **Design G (the prototype):** one page open for writing. Cleaning starts when fewer than
+  `S` + 2 slots are writable, and one victim page is cleaned at a time, within the budget, across
+  commands. The victim is the page with the fewest needed records whose erase keeps the wear gap.
+  When none qualifies, an empty low-count page is erased, or the lowest-count page becomes the
+  victim. A delete record is written when any record of the key is on the chip.
+- **Design O (offline):** the whole script is read first. For each record, the command after
+  which it is no longer needed is known in advance (later PUTs, DELs and FREEs). Pages are then
+  allocated by that expiry time (records expiring together share a page), and erases are scheduled
+  ahead to keep the wear gap. Materially different: it plans, where G reacts.
+
+### Scale, middle forms, size
+
+- **Scale:** `P` ≤ 12, `S` ≤ 6, `M` ≤ 8, inputs ≤ 256 words. The gate's cases have `P` 3–8 and
+  `S` 2–4, so chips fill and cleaning and wear bind.
+- **The reference's work:** 25 ms in Python for all 40 cases. A naive form that re-checks every
+  rule by scanning the whole chip and history after every action (the brute force does that) takes
+  47 ms for all 40.
+- **One middle form is flagged:** a search that tries candidate actions and keeps one that passes
+  a full self-check (round 1's Haiku used randomized retries). At about 50 candidates per action
+  it costs about 50 times the naive re-check: about 2·10^6 basic operations per case. At 10 Onuri
+  steps each, 40 cases come to about 8·10^8 steps, **under the pool but not 10× under**. If a
+  measurement in authoring confirms it, `M` or the script length shrinks.
+- **Size:** design G in Rust or Onuri comes to about 500–520 code lines: commands (≈60), the chip
+  (≈60), the store and snapshots (≈60), needed records (≈70), the victim and wear policy (≈90),
+  incremental cleaning within the budget (≈60), results and output (≈90), main (≈20). It may bind
+  at 500. No command would be added for size (ADR-0055 amendment 1).
+
+### Checker, brute force, fuzz (amendment 1's cheaper mini guard)
+
+- **The checker** (`design/nandkv/nand_check.py`):
+  - Length first: at most 256 words, and at most `(N − 4)·(3M + 2)`.
+  - It replays every action and checks the three rules after each one, then each command's
+    write, and each GET or READ against the chip after the command's actions.
+  - Only small integers are involved. It is deterministic and never panics: any unexpected
+    exception becomes a rejection with a reason.
+- **The brute force** (`design/nandkv/nand_brute.py`) is written apart from the checker:
+  - per-page lists, and the store as the full history of every key, with versions recomputed
+    at every query;
+  - every rule re-derived by scanning everything.
+
+  There is no certificate to trust.
+- **The fuzz** fed the reference, the 5 mistakes, random words, single-word edits (±1, NONE,
+  random addresses), swapped words and parts, inserted actions, truncation, extension, and
+  outputs at and over the bound:
+  - **small cases** (`nandkv/nand_fuzz.py 0 3000 3`): 3,000 inputs, 80,911 pairs, **0 divergences**;
+  - **gate-sized cases**, where cleaning and wear bind (`nandkv/nand_fuzz_big.py 100000 1000 1`):
+    1,000 inputs, 26,799 pairs, **0 divergences**.
+- **Amendment 1's checks:**
+
+  | Check | Result |
+  |---|---|
+  | The checker accepts a Python reference | yes: all 40 gate cases, and 4,000 fuzz inputs |
+  | It rejects at least 3 plausible mistakes | 5 |
+  | It rejects the corrupted outputs | yes |
+  | Small-case fuzz against a brute force that never trusts a certificate | at least 1,000 inputs; 0 divergences |
+
+### Its gate directory
+
+`shapeB-gate/nandkv` is built as in section 8, with two changes:
+- `TASK.md` is now **exactly the benchmark's agentic Python prompt** (`interp/src/pilot.rs`,
+  `prompt_agentic` and `prompt_with`): "You are writing one program…", the language notes, the
+  task text between rules, and the ending with "The command `grade` …". The task text's limits
+  paragraph is the shared ADR-0054 paragraph as `fairshare` states it.
+- **The examples** are the 3 visible cases with the prototype reference's outputs, each explained
+  in one line.
+
+## Round 1 (rejected at gate, Haiku passed): `lower`
 
 ## 1. What a candidate had to meet
 
