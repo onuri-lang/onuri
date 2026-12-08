@@ -23,6 +23,7 @@ import concurrent.futures
 import importlib.util
 import json
 import os
+import shutil
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -112,8 +113,11 @@ def main():
     print(json.dumps({"cases": len(cases), "shapes": shapes}), flush=True)
     bad = design(cases) if variant == "reference" else 0
     m = load_measure()
-    for lang in [x for x in opt.get("--langs", "rust,python,ts").split(",") if x != "none"]:
-        bad += native(m, lang, cases, int(opt.get("--jobs", 3)), variant)
+    try:
+        for lang in [x for x in opt.get("--langs", "rust,python,ts").split(",") if x != "none"]:
+            bad += native(m, lang, cases, int(opt.get("--jobs", 3)), variant)
+    finally:
+        shutil.rmtree(m.WORK, ignore_errors=True)
     sys.exit(1 if bad else 0)
 
 
