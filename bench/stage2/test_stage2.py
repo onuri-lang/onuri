@@ -962,11 +962,17 @@ class SecurityReview(unittest.TestCase):
 
     def test_the_case_view_check(self):
         hidden = {"list /opt/grader": False, "read the grader": False, "run the grader": False,
-                  "list /sub": False, "list /opt/bin": False}
+                  "list /sub": False, "list /opt/bin": False, "share a process group outside the case": False}
         self.assertTrue(sandbox.case_view_check("/x", "router", self.fake_run(hidden))["ok"])
         c = sandbox.case_view_check("/x", "router", self.fake_run(dict(hidden, **{"run the grader": True})))
         self.assertFalse(c["ok"])
         self.assertIn("run the grader", c["why"])
+        # #223 item 4: a grader whose case shares `unshare`'s process group fails it.
+        c = sandbox.case_view_check(
+            "/x", "router", self.fake_run(dict(hidden, **{"share a process group outside the case": True})))
+        self.assertFalse(c["ok"])
+        self.assertIn("share a process group outside the case", c["why"])
+        self.assertIn("os.getpgid(0) != os.getpid()", sandbox.CASE_VIEW_PROBE)
         c = sandbox.case_view_check("/x", "router", lambda *a, **k: ("", "boom", 2))
         self.assertFalse(c["ok"])
         self.assertIn("no report", c["why"])
@@ -1607,7 +1613,7 @@ class Preflight(unittest.TestCase):
             main = os.path.join(sub, "main.py")
             if not masked and native_ns and onuri and os.path.exists(main) and "CASE-VIEW" in open(main).read():
                 seen = {k: False for k in ("list /opt/grader", "read the grader", "run the grader", "list /sub",
-                                           "list /opt/bin")}
+                                           "list /opt/bin", "share a process group outside the case")}
                 d = "RuntimeError: CASE-VIEW " + json.dumps(seen)
                 return json.dumps({"cases": "visible", "compiled": True, "ok": False, "error": d}), json.dumps(
                     {"passed": 0, "total": 3, "detail": d}), 1
