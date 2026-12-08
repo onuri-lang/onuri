@@ -52,97 +52,37 @@ At least five, before choosing. "Bars" are the two ADR-0055 bars for the naive f
 
 ### The text draft
 
-The text below is a draft for the reference authors; they may sharpen wording and add the
-examples (from `print_visible`) and the shared limits paragraph (ADR-0054 decision 1). It
-**must not** gain any hint of the efficient idea: no "round", "cycle", "jump", "skip",
-"closed form", "simulate efficiently", and no worked example that spans a long stretch of
-ticks in a few lines.
+**The exact draft is a separate file: [`fairshare-text.md`](fairshare-text.md).** It is the
+whole text a model would get (less the examples and the shared limits paragraph, which the
+reference authors add), with no solution notes, so that it can be handed to a cold solver as
+it stands. Everything below this heading is for the authors and never goes into the text.
 
-> # Task: fairshare
->
-> Write a program with `#[entry] fn main()` that runs one outgoing link shared by flows of
-> data. Time is counted in **ticks**, numbered from 0. In each tick the link sends at most one
-> **unit** of one flow. The program reads a script of commands and outputs their results, then
-> a final report.
->
-> **The program is a package of at least 4 files.** One possible split: reading commands,
-> flows and classes, the link, the commands and the report.
->
-> **Limits per grade:** (the ADR-0054 paragraph, with the measured native limits.)
->
-> **Scale.** Ticks are `u32` values (0 to 4,294,967,295). A flow's size is given in two words
-> (high, low) and is at most 2^40 − 1 units. Every tick a program outputs is given in two words
-> (high, low). The largest hidden cases open 32 flows of up to 2^40 − 1 units each, with weights
-> as small as 1, and their arrival ticks spread over the whole `u32` range.
->
-> ## Input and output
->
-> The input is a list of words (`u32`), at most 256 of them: commands, each an opcode, the
-> command's tick, then its operands. Ticks never decrease from one command to the next. Every
-> command outputs first its status (`0`, or an error code below), then its results if it
-> succeeded.
->
-> ## Flows, classes and turns
->
-> A flow has an id (any `u32` except 0), a **class** (0 to 3), a **weight** (1 to 65,535) and a
-> **size** (1 to 2^40 − 1 units). Each class keeps its waiting flows in a **line**, in order.
->
-> In each tick `t`, in this order:
-> 1. The commands stamped `t` take effect, in input order. A flow opened in tick `t` joins the
->    back of its class's line.
-> 2. If the link is held (`HOLD`), nothing is sent in tick `t`.
-> 3. Otherwise the **serving class** is the lowest-numbered class that has a flow holding its
->    turn or a waiting flow. If none, nothing is sent. If no flow of the serving class holds the
->    turn, the flow at the front of its line leaves the line and takes the turn, with a budget
->    equal to its weight.
-> 4. The flow holding the turn sends one unit: its remaining size and its budget each go down
->    by 1. If its remaining size is now 0, the flow **finishes at tick `t` + 1** and leaves. Else,
->    if its budget is now 0, its turn ends and it joins the back of its class's line.
->
-> A flow of a higher-numbered class that holds its turn when a lower class has data keeps its
-> turn and its budget, and goes on from there when its class serves again.
->
-> ## Commands
->
-> | Opcode | Command | Operands | Results |
-> |---|---|---|---|
-> | 1 | OPEN | `id class weight size_hi size_lo` | none |
-> | 2 | CANCEL | `id` | units sent (hi, lo) |
-> | 3 | WEIGHT | `id weight` | none; the new weight sets the budget of the flow's later turns, not the current one |
-> | 4 | HOLD | none | none |
-> | 5 | RELEASE | none | none |
-> | 6 | QUERY | `id` | state (0 waiting or holding a turn, 1 finished, 2 cancelled), units sent before tick `t` (hi, lo), finish tick (hi, lo; 0 0 if not finished) |
->
-> Errors, checked in this order per command: 1 a tick below the previous command's;
-> 2 an unknown opcode or a truncated command (the script stops: nothing after it runs);
-> 3 OPEN with id 0 or an id opened before; 4 class above 3; 5 weight 0 or above 65,535;
-> 6 size 0 or `size_hi` above 255; 7 more than 36 OPENs that succeeded; 8 an id never opened
-> (CANCEL, WEIGHT, QUERY); 9 a flow already finished or cancelled (CANCEL, WEIGHT);
-> 10 HOLD while held, RELEASE while not held. A command that fails changes nothing.
->
-> ## The final report
->
-> After the last command, the link runs on with no further commands until every flow has
-> finished; a link still held at the end stays held. The report gives, for every flow opened,
-> in opening order, its finish tick (hi, lo), or `4294967295 4294967295` if it was cancelled or
-> never finishes.
->
-> (Examples: at least 3, from `print_visible`, all small.)
+The draft states the behaviour per tick and the scale, and never the method. It **must not**
+gain, in any later edit or added command: "round", "rotation", "pass", "cycle", "period",
+"jump", "skip", "batch", "closed form", "simulate efficiently", a statistic about passes or
+rotations, or a worked example that spans a long stretch of ticks in a few lines.
 
-The reference authors check the draft's open points with a fresh reader, as earlier task
-reviews did. Two are already known: whether QUERY reads "before tick `t`" or after step 1 of tick `t`
-(the draft: before any unit of tick `t`, after the commands); and how many output words a
-case may produce (the cases keep below 256).
+The draft's rules are the ones `design/fairshare_full.py` implements and cross-checks (below).
+Points a fresh reader should still check: whether QUERY's "before tick `t` sends anything" is
+clear enough; and the output size of a case (the cases keep below 256 words: about 160 at the
+heavy shape).
 
 ### Scale, and why it is the scale
 
 - **Heavy hidden cases:** 32 OPENs (7 words each, 224 words) and up to 10 QUERY, CANCEL or
-  WEIGHT commands in the remaining 32 words; sizes 2^39 to 2^40 − 1, weights 1 to 3, arrival
-  ticks spread over `u32`. The prototype's heavy cases at this scale (`heavy32-1..3`: 32 flows)
+  WEIGHT commands in the remaining 32 words; sizes 2^39 to 2^40 − 1, weights 1 to 3, command
+  ticks spread over the whole `u32` range. The prototype's heavy cases at this scale (`heavy32-1..3`: 32 flows)
   send **2.6·10^13 to 2.7·10^13 units** each, in at least 1.5·10^13 to 1.8·10^13 turns.
 - **Visible and ordinary cases:** small sizes, so every rule is checkable by hand and a
   naive program passes them. That is the point of shape A: the fix rounds run only the
   visible cases, which the naive program passes, and the heavy hidden cases fail it.
+- **The case generator's span rule** (from the review of #246; see the `drain` form below).
+  Every case is one of two shapes: **small** (every size ≤ 10^6 units and every command tick
+  ≤ 10^6) or **heavy** (sizes 2^39 to 2^40 − 1 and command ticks spread over the whole `u32`
+  range, a span above 2^31). No case has large sizes with a command span between about 10^6 and
+  2^31 ticks: there the `drain` form's cost, which is linear in the command span, would land in
+  the band where it passes natively and fails only in Onuri. The grader's model asserts the
+  rule on every case (`within`, or a test over `cases`).
 
 ### The efficient idea (for the authors; never in the text)
 
@@ -156,8 +96,8 @@ lowered by `w_i`, as long as no flow finishes in it. So `m = min(min_i ⌊(r_i �
 reached. Each finish or command costs O(k), so a case costs O(flows² + commands × flows):
 about 10^4–10^5 operations. Class changes, a held link and a turn kept across a class
 switch are handled at the same event boundaries. Correctness of the jump: by induction over
-the passes; the prototype checks it against the tick-by-tick form on 23,000 random cases
-(0 divergences; below).
+the passes; the prototypes check it against the tick-by-tick form on 23,000 core cases and
+20,000 cases with every rule of the draft (0 divergences; below).
 
 ### The naive and half-measure forms
 
@@ -165,12 +105,30 @@ the passes; the prototype checks it against the tick-by-tick form on 23,000 rand
 |---|---|---|
 | **naive** (the text transcribed) | one tick at a time, every tick from 0 | ≥ the units sent: 2.6–2.7·10^13 loop turns |
 | **half** (the natural improvement) | one turn at a time (a turn's units at once), idle stretches skipped | ≥ the turns: 1.5–1.8·10^13 loop turns |
+| **drain** (middle form; found by the review of #246) | turn by turn up to the last command, whole passes only in the final run-on | about 2.1–2.3·10^9 turns: linear in the command span, not in the sizes |
 | **efficient** | whole passes at once | about 10^4 operations |
 
-Other half-measures a model may write, all as slow as one of the two above: one pass at a
-time (O(k) per pass, as many passes as units ÷ `W`); ticks skipped only while the link is idle.
-A form that jumps to the next finish assuming equal weights gives wrong output when weights
-differ, which the cases contain.
+Further forms, each as slow as naive or half, or wrong: one pass at a time (O(k) per pass, as
+many passes as units ÷ `W`); ticks skipped only while the link is idle; a shortcut only while a
+single flow is left; a fluid or proportional finish-time formula (wrong output); a jump to the
+next finish assuming equal weights (wrong output: the cases mix weights). The `drain` form is
+the exception: it is about 10^4 times cheaper than naive and half, because it pays only for
+the span of the command ticks.
+
+**`drain`, per language** (measured on `heavy32-1..3`, `design/results-fairshare-drain*.json`):
+
+| Language | `drain` CPU per heavy case | Its limit `L` (this prototype) | Outcome |
+|---|---|---|---|
+| Rust | 15.0–22.3 s | 1 s | fail |
+| Python | killed at 120 s (`RLIMIT_CPU`) on `heavy32-1` and `-2` | 50 s | fail |
+| TypeScript | 80–141 s | 500 s | **pass** |
+| Onuri | ≥ 2.1·10^9 loop turns ≥ 2.1·10^9 steps on one heavy case (from the review's count; at least one step per turn) | pool 1.6·10^9 | fail |
+
+On the heavy shape `drain` fails in Onuri, Rust and Python and passes in TypeScript: not an
+Onuri-only failure, but it passes in a native language and fails in Onuri, so it goes on
+ADR-0054's bias list. **The reference authors write `drain` in all four languages and grade it
+as a recorded half-measure** (ADR-0055 decision 2). The span rule above keeps it out of the
+band where it would fail only in Onuri.
 
 ### Prototype numbers
 
@@ -178,12 +136,18 @@ Measured on the agents' machine (8 cores; Rust 1.100.1, Python 3.10.12, Node.js 
 2026-12-08, one process per run, single-threaded, CPU = user + system from `wait4`. The load
 average was 8–14 throughout (other agents' fuzzers), so the times are if anything high.
 
-**Correctness of the efficient form.** `ref`, `half` and `naive` agree on 20,000 small seeded
-cases and on 3,000 random cases of up to 60 flows (`ref` against `half`; 300 of them against
-`naive` too): 0 divergences. Python, Rust and TypeScript give identical output on every
-measured case (output digests in the record). **Teeth:** three one-edit mutants of the jump
-(`⌊r/w⌋` for `⌊(r−1)/w⌋`; a rounded-up pass count; a turn that ends early treated as a full
-turn) diverge on 2,625, 3,465 and 3,142 of 5,000 small cases.
+**Correctness** (reproducible: `python3 design/xcheck_fairshare.py`, output in
+`design/xcheck-fairshare.out`).
+- **Core** (`fairshare.py`): `ref`, `drain`, `half` and `naive` agree on 20,000 small seeded
+  cases; `ref` and `half` on 3,000 random cases of up to 60 flows (300 also against `naive`):
+  0 divergences. Python, Rust and TypeScript give identical output on every measured case.
+- **Every rule of the draft** (`fairshare_full.py`: classes, OPEN, CANCEL, WEIGHT, HOLD,
+  RELEASE, QUERY, the ten errors, a stop on error 1, the report): `ref`, `drain`, turn-by-turn
+  and tick-by-tick agree on 20,000 small seeded cases in the text's format, 0 divergences. The
+  driver prints coverage: every status 0–10, every opcode, cases with a jump taken, with a turn
+  kept across a class switch, with the link held at the end, and ending in error 1.
+- **Teeth:** three one-edit mutants of the core's jump and three of the full form's jump each
+  diverge (counts in the output).
 
 **The bars** (`summarize.py work-fairshare.json results-fairshare.json
 results-fairshare-heavy32.json`, all in `design/summary-fairshare.md`). Heavy cases
@@ -232,13 +196,27 @@ a few dozen steps), far below `G`. The reference authors measure it.
   average of 8–14 on 8 cores (other agents' fuzzers); an idle machine is faster by a small
   factor, against margins of 60× and more.
 
+### Requirements for the next step
+
+- **Prerequisite: #212** (an O(1) expected `Map::remove`), still open, before any shape-A task
+  (ADR-0055 decision 2).
+- **TypeScript first:** the authors' first measurement is the TypeScript reference's `C − S`.
+  It must stay below about 145 ms (3.44 × 145.3 = 500 s, the top of the grid); above that there
+  is no limit to write and the case goes back to the decision agent (risk 2).
+- **The uncapped Onuri count** of the naive variant runs without the pool `G` and **is stopped
+  once the cumulative count passes 8·10^9 steps**; the record says it was stopped there and
+  gives the count at the stop (the run cannot end: about 10^13 steps per heavy case).
+- **Recorded half-measures to write and grade in all four languages:** `half` and `drain`.
+- **The case generator's span rule** (above), asserted by the grader's model.
+
 ### Risks and open points for the next step
 
 1. **The 600-code-line rule** (`README.md`, "Task design") applies to build tasks. The draft's
    commands (classes, HOLD, WEIGHT, CANCEL, QUERY, ten errors in order, the report) are meant
    to reach it without padding; if the authors' Onuri or Rust reference stays below 600 lines,
-   they add commands that carry no scale (per-class statistics, a report of the order of
-   finishes) rather than pad, or the case goes to the decision agent.
+   they add commands that carry no scale (per-class counts of units sent, a report of the order
+   of finishes) and keep to the forbidden list (no pass, rotation or cycle statistics), or the
+   case goes to the decision agent.
 2. **TypeScript's `L` near the cap.** The prototype's TypeScript `C − S` is 76 ms, mostly the
    start-up and type-stripping cost of a non-empty file (a one-flow case costs about the same);
    × 1000 × 3.44 that is 262 s, so `L` = 500 s.
@@ -248,12 +226,19 @@ a few dozen steps), far below `G`. The reference authors measure it.
 3. **64-bit values in every language.** Finish ticks reach about 2^46; Onuri has `u64`,
    TypeScript's numbers are exact below 2^53 (the prototype relies on that), Python is exact.
    The text gives every tick as two words, so the I/O stays `u32`.
-4. **Floor side.** The efficient idea must be found by the primary model. Evidence so far: this
-   design agent (an Opus run) wrote the jump form in one pass, and it matched the tick-by-tick
-   form on 23,000 random cases first time. Whether the smaller model falls into the naive or the
-   half form is what the mini guard measures (ADR-0055 decision 2 item 3).
+4. **Floor and ceiling sides.** The design agent's one-pass jump form is **not independent
+   evidence** (it chose the task for that method); the coordinator runs a cold primary-model
+   solve from `fairshare-text.md` alone before authoring. On the other side, the Scale
+   paragraph tells any model that stepping cannot work, and batching whole passes until the next
+   event is a standard simulation pattern. So the smaller model may well attempt the jump, and
+   the separation may rest on getting the class, turn and WEIGHT rules right under the jump —
+   the kind of correctness load that gave three ceilings. A "too easy" mini guard would not be a
+   surprise.
 5. **Wrong output as well as time.** A model that does try to skip whole passes may get the
-   order of the line after a jump, or a turn kept across a class switch, wrong. That is a
+   order of the line after a jump, a turn kept across a class switch, a WEIGHT that changes
+   only later turns, or a CANCEL of the flow holding a turn, wrong (all covered by
+   `fairshare_full.py`'s cross-check; the authors' own fuzz of at least 10,000 cases must reach
+   them too). That is a
    correctness failure on hidden cases, which separates the models just as well; the cases must
    include short heavy-shaped cases (few flows, large sizes, mixed weights and classes) so that a
    wrong jump is caught by output, not only by time.
@@ -263,9 +248,13 @@ a few dozen steps), far below `G`. The reference authors measure it.
 
 ## Files
 
+- `fairshare-text.md`: the exact text draft, separable from these notes.
+- `design/fairshare_full.py`: every rule of the draft, in four forms (`ref`, `drain`, `turn`,
+  `naive`); `gen SEED small|heavy` writes cases in the text's format.
+- `design/xcheck_fairshare.py`: the cross-checks and mutants (output `xcheck-fairshare.out`).
 - `design/fairshare.py`, `design/fairshare-rs/` (Rust, `cargo build --release -j4`),
   `design/fairshare.ts`: the core (flows with arrival, weight and size; one class; no
-  commands) in three forms each: `ref`, `half`, `naive`. Input: `n`, then `n` times
+  commands) in four forms each: `ref`, `drain`, `half`, `naive`. Input: `n`, then `n` times
   `(arrival, weight, size_hi, size_lo)`; output: each flow's finish tick (hi, lo).
   `fairshare.py gen SEED heavy|medium|small` writes a case.
 - `design/cases/`: the measured cases (seeds 1–3 heavy, seed 1 medium).

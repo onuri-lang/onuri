@@ -11,7 +11,7 @@ struct Flow {
     s: u64,
 }
 
-fn solve_ref(fl: &[Flow]) -> Vec<u64> {
+fn solve_ref(fl: &[Flow], drain: bool) -> Vec<u64> {
     let n = fl.len();
     let mut rem: Vec<u64> = fl.iter().map(|f| f.s).collect();
     let w: Vec<u64> = fl.iter().map(|f| f.w).collect();
@@ -44,13 +44,18 @@ fn solve_ref(fl: &[Flow]) -> Vec<u64> {
                 *now = t;
                 return;
             }
+            // `drain`: the middle form of the onuri#246 review: turn by turn until the last
+            // arrival, whole passes only in the final run-on (t == INF).
+            let mut k = 0u64;
             let mut tw = 0u64;
-            let mut k = INF;
-            for &f in q.iter() {
-                tw += w[f];
-                k = k.min((rem[f] - 1) / w[f]);
+            if !drain || t == INF {
+                k = INF;
+                for &f in q.iter() {
+                    tw += w[f];
+                    k = k.min((rem[f] - 1) / w[f]);
+                }
+                k = k.min((t - *now) / tw);
             }
-            k = k.min((t - *now) / tw);
             if k > 0 {
                 for &f in q.iter() {
                     rem[f] -= k * w[f];
@@ -165,7 +170,7 @@ fn solve_naive(fl: &[Flow]) -> Vec<u64> {
 }
 
 fn main() {
-    let mode = std::env::args().nth(1).expect("ref|half|naive");
+    let mode = std::env::args().nth(1).expect("ref|drain|half|naive");
     let mut s = String::new();
     std::io::stdin().read_to_string(&mut s).unwrap();
     let w: Vec<u64> = s.split_whitespace().map(|x| x.parse().unwrap()).collect();
@@ -175,7 +180,8 @@ fn main() {
         .map(|i| Flow { a: w[1 + 4 * i], w: w[2 + 4 * i], s: (w[3 + 4 * i] << 32) | w[4 + 4 * i] })
         .collect();
     let done = match mode.as_str() {
-        "ref" => solve_ref(&fl),
+        "ref" => solve_ref(&fl, false),
+        "drain" => solve_ref(&fl, true),
         "half" => solve_half(&fl),
         "naive" => solve_naive(&fl),
         _ => panic!("mode"),

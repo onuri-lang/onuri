@@ -16,7 +16,7 @@ Three forms:
 - `half`:  one turn at a time (cost ~ total units / weight): the natural "smarter" form;
 - `naive`: one tick at a time (cost ~ total units, plus idle ticks).
 
-Usage: fairshare.py ref|half|naive  < words   (words on stdin, whitespace separated)
+Usage: fairshare.py ref|drain|half|naive  < words   (words on stdin, whitespace separated)
        fairshare.py gen SEED heavy32|heavy|medium|small       (prints a case)
 """
 import sys
@@ -34,7 +34,7 @@ def parse(words):
     return flows
 
 
-def solve_ref(flows):
+def solve_ref(flows, drain=False):
     n = len(flows)
     rem = [s for (_, _, s) in flows]
     w = [f[1] for f in flows]
@@ -63,14 +63,18 @@ def solve_ref(flows):
                 now = T
                 return
             # At a turn boundary: skip whole rotations in which no flow completes.
+            # drain (the middle form of the onuri#246 review): turn by turn until the last
+            # arrival, whole passes only in the final run-on (T == INF).
             tw = 0
-            k = INF
-            for f in q:
-                tw += w[f]
-                c = (rem[f] - 1) // w[f]
-                if c < k:
-                    k = c
-            k = min(k, (T - now) // tw)
+            k = 0
+            if not drain or T == INF:
+                k = INF
+                for f in q:
+                    tw += w[f]
+                    c = (rem[f] - 1) // w[f]
+                    if c < k:
+                        k = c
+                k = min(k, (T - now) // tw)
             if k > 0:
                 for f in q:
                     rem[f] -= k * w[f]
@@ -216,7 +220,8 @@ def main():
     words = [int(v) for v in sys.stdin.read().split()]
     assert len(words) <= 256
     flows = parse(words)
-    done = {"ref": solve_ref, "half": solve_half, "naive": solve_naive}[mode](flows)
+    done = {"ref": solve_ref, "drain": lambda f: solve_ref(f, True), "half": solve_half,
+            "naive": solve_naive}[mode](flows)
     out = []
     for d in done:
         out += [d >> 32, d & 0xFFFFFFFF]

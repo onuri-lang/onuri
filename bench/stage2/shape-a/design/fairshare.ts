@@ -1,12 +1,12 @@
 // Shape-A design prototype for `fairshare`: the same three forms as fairshare.py, in
 // TypeScript (Node.js strips the types). Times stay below 2^53, so plain numbers are exact.
-// Usage: node fairshare.ts ref|half|naive < words
+// Usage: node fairshare.ts ref|drain|half|naive < words
 import { readFileSync } from "node:fs";
 
 const INF = 2 ** 52;
 type Flow = { a: number; w: number; s: number };
 
-function solveRef(fl: Flow[]): number[] {
+function solveRef(fl: Flow[], drain = false): number[] {
   const n = fl.length;
   const rem = fl.map((f) => f.s);
   const w = fl.map((f) => f.w);
@@ -23,9 +23,13 @@ function solveRef(fl: Flow[]): number[] {
         continue;
       }
       if (q.length === 0) { now = t; return; }
-      let tw = 0, k = INF;
-      for (const f of q) { tw += w[f]; k = Math.min(k, Math.floor((rem[f] - 1) / w[f])); }
-      k = Math.min(k, Math.floor((t - now) / tw));
+      // drain: turn by turn until the last arrival, whole passes only in the final run-on.
+      let tw = 0, k = 0;
+      if (!drain || t === INF) {
+        k = INF;
+        for (const f of q) { tw += w[f]; k = Math.min(k, Math.floor((rem[f] - 1) / w[f])); }
+        k = Math.min(k, Math.floor((t - now) / tw));
+      }
       if (k > 0) { for (const f of q) rem[f] -= k * w[f]; now += k * tw; }
       const len = q.length;
       for (let j = 0; j < len && now < t && q.length > 0; j++) {
@@ -95,7 +99,8 @@ for (let i = 0; i < n; i++) {
   const [a, w, hi, lo] = words.slice(1 + 4 * i, 5 + 4 * i);
   fl.push({ a, w, s: hi * 2 ** 32 + lo });
 }
-const f = mode === "ref" ? solveRef : mode === "half" ? solveHalf : solveNaive;
+const f = mode === "ref" ? solveRef : mode === "drain" ? (x: Flow[]) => solveRef(x, true)
+  : mode === "half" ? solveHalf : solveNaive;
 const out: number[] = [];
 for (const d of f(fl)) out.push(Math.floor(d / 2 ** 32), d % 2 ** 32);
 console.log(out.join(" "));
