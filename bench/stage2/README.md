@@ -630,6 +630,13 @@ the benchmark phase ends. Cost: USD 0.1349 in total, against about USD 0.4 expec
 
 Next step: shape B, per ADR-0053 decision 3 and ADR-0055 (pending the decision agent's decision).
 
+### Shape B (ADR-0056)
+
+**Pending the ADR-0056 gate.** The design agent's drafts: the public candidate `lower` (a text
+draft, a prototype checker in Python, a brute-force decider, a prototype reference, the
+differential fuzz, the plausible middle forms and mistakes, and the gate directory's builder) are
+in [`shape-b/DESIGN.md`](shape-b/DESIGN.md). The hidden candidate's design is in the harness.
+
 ### Authoring a task (from the `minidb` template)
 
 1. The text: `pilot/tasks/<task>.md`. It requires the package (at least 4 files; 6 for the
