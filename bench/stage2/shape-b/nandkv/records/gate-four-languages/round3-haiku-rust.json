@@ -1,0 +1,30 @@
+{
+ "task": "nandkv",
+ "variant": "gate/round3-haiku",
+ "lang": "rust",
+ "limit_s": 2.0,
+ "load_start": 4.43,
+ "start": "2026-12-09T06:51:06+0900",
+ "passed": 10,
+ "total": 26,
+ "failure": [
+  10,
+  "crashed (status 101, signal 0)"
+ ],
+ "max_case_cpu_us": 960,
+ "per_case_cpu_us": {
+  "0": 771,
+  "1": 761,
+  "2": 716,
+  "3": 834,
+  "4": 778,
+  "5": 790,
+  "6": 804,
+  "7": 805,
+  "8": 843,
+  "9": 828,
+  "10": 960
+ },
+ "grade_wall_s": 0.1,
+ "load_end": 4.43
+}

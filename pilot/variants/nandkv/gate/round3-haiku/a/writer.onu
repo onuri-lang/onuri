@@ -1,0 +1,37 @@
+// pkg::writer: collects output words and sends them with output() at the end (writer.py).
+use pkg::chip::Act;
+
+extern fn output(v: u32);
+
+pub struct Writer {
+    words: Vec<u32>,
+}
+
+pub fn new_writer() -> Writer {
+    return Writer { words: Vec::new() };
+}
+
+// emit(actions, result=None): `has_result` false is result None.
+pub fn emit(wr: &mut Writer, actions: &Vec<Act>, has_result: bool, result: u32) {
+    wr.words.push(actions.len());
+    for i in 0..actions.len() {
+        let act = actions[i];
+        if act.k == 1 {
+            wr.words.push(1);
+            wr.words.push(act.a);
+            wr.words.push(act.b);
+        } else {
+            wr.words.push(2);
+            wr.words.push(act.a);
+        }
+    }
+    if has_result {
+        wr.words.push(result);
+    }
+}
+
+pub fn flush(wr: &Writer) {
+    for i in 0..wr.words.len() {
+        output(wr.words[i]);
+    }
+}

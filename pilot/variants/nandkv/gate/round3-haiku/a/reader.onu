@@ -1,0 +1,60 @@
+// pkg::reader: the input words and the commands they spell (reader.py).
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+
+pub const PUT: u32 = 1;
+pub const DEL: u32 = 2;
+pub const GET: u32 = 3;
+pub const SNAP: u32 = 4;
+pub const FREE: u32 = 5;
+pub const READ: u32 = 6;
+
+// A command tuple (number, opcode, operand_a, operand_b); an unused operand (None) is 0 here
+// and never read.
+pub struct Cmd {
+    num: u32,
+    op: u32,
+    a: u32,
+    b: u32,
+}
+
+pub struct Header {
+    p: u32,
+    s: u32,
+    w: u32,
+    m: u32,
+}
+
+pub fn read_words(words: &mut Vec<u32>) {
+    let n = input_len();
+    for i in 0..n {
+        words.push(input(i));
+    }
+}
+
+pub fn read_header(words: &Vec<u32>) -> Header {
+    return Header { p: words[0], s: words[1], w: words[2], m: words[3] };
+}
+
+// Fills `commands`; Err for an unknown opcode (Python raises ValueError).
+pub fn parse_commands(words: &Vec<u32>, commands: &mut Vec<Cmd>) -> Result<(), u32> {
+    var i = 4u32;
+    var num = 0u32;
+    while i < words.len() {
+        num += 1;
+        let op = words[i];
+        if op == PUT || op == READ {
+            commands.push(Cmd { num: num, op: op, a: words[i + 1], b: words[i + 2] });
+            i += 3;
+        } else if op == DEL || op == GET || op == FREE {
+            commands.push(Cmd { num: num, op: op, a: words[i + 1], b: 0 });
+            i += 2;
+        } else if op == SNAP {
+            commands.push(Cmd { num: num, op: op, a: 0, b: 0 });
+            i += 1;
+        } else {
+            return Err(1);
+        }
+    }
+    return Ok(());
+}

@@ -118,10 +118,13 @@ fn the_cases_are_within_the_text() {
 #[test]
 fn a_violation_reads_property_then_detail() {
     assert_eq!(
-        Violation::new("rule 3", "the wear gap is 2").to_string(),
+        Violation::new("rule 3", "the wear gap is 2".to_string()).to_string(),
         "rule 3: the wear gap is 2"
     );
-    assert_eq!(Violation::new("length", "").to_string(), "length");
+    assert_eq!(
+        Violation::new("length", String::new()).to_string(),
+        "length"
+    );
     let c = cases(false)[0].clone();
     let v = check(&c, &[0, 1]).unwrap_err();
     assert_eq!(v.to_string(), format!("{}: {}", v.property, v.detail));
@@ -679,23 +682,27 @@ fn code_lines(files: &[(String, String)], comment: &str) -> usize {
 }
 
 fn have(cmd: &str) -> bool {
-    let ok = std::process::Command::new(cmd)
+    std::process::Command::new(cmd)
         .arg("--version")
         .output()
-        .is_ok_and(|o| o.status.success());
-    if !ok {
-        eprintln!("note: `{cmd}` not found; skipping its nandkv tests");
-    }
-    ok
+        .is_ok_and(|o| o.status.success())
 }
 
+/// The languages whose references run. A missing `python3` or `node` fails the test: in CI a
+/// missing tool must not turn into a pass. Only `NANDKV_SKIP_MISSING=1` (local runs) skips them.
 fn langs() -> Vec<&'static str> {
+    let skip = std::env::var("NANDKV_SKIP_MISSING").is_ok_and(|v| v == "1");
     let mut v = vec!["A", "rust"];
-    if have("python3") {
-        v.push("python");
-    }
-    if have("node") {
-        v.push("ts");
+    for (key, cmd) in [("python", "python3"), ("ts", "node")] {
+        if have(cmd) {
+            v.push(key);
+        } else if skip {
+            eprintln!("note: `{cmd}` not found; NANDKV_SKIP_MISSING=1 skips its nandkv tests");
+        } else {
+            panic!(
+                "`{cmd}` not found: the nandkv {key} reference cannot run (set NANDKV_SKIP_MISSING=1 to skip it locally)"
+            );
+        }
     }
     v
 }

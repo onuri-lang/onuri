@@ -16,6 +16,8 @@ whole program, not files put over the reference: `measure.py grade nandkv gate/<
 | `round3-opus/a/` | its faithful Onuri port (amendment 2, "a later breach"): same modules, functions and order of operations; Python's `random.Random` ported exactly (MT19937); the 80 s cap left out (the interpreter has no clock) |
 | `round3-haiku/python/` | the re-gate, Haiku |
 
-The Onuri ports give the Python programs' outputs word for word on the 26 graded cases and on 300
+Since the review of #268 (ADR-0056 decision 5), every program is in all four languages:
+`<program>/{python,rust,ts,a}/`. The Rust, TypeScript and the Haiku programs' Onuri versions are
+faithful ports, made the same way. All ports give the Python programs' outputs word for word on the 26 graded cases and on 300
 more seeded inputs. Their steps and the programs' times are in
 `bench/stage2/shape-b/nandkv/RECORD.md`.

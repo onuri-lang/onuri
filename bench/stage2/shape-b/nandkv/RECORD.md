@@ -27,8 +27,14 @@ under the grade's pool, Rust with the grader's `rustc` command and prelude, Pyth
 through their preludes), and grades every output with the checker. When #267 lands: `TASK =
 Task { cases, expected: example, contract: Some(&Contract { version: check::VERSION, max_output:
 check::max_output, check: check::check }), .. }`, `nandkv` joins `NAMES`, `TASKS` and
-`CANDIDATES`, and `check.rs` moves into the checker crate unchanged (it uses only `std`; its
-`Violation` has the grader's two fields).
+`CANDIDATES`, and `check.rs` moves into the checker crate (#267's `bench-check`) with its own
+`Violation` dropped for the grader's (same two fields; `new` takes a `String`). It already keeps
+that crate's rules: checked under #267's `clippy.toml` and full `#![forbid(unsafe_code,
+clippy::arithmetic_side_effects, clippy::indexing_slicing, clippy::as_conversions,
+clippy::float_arithmetic, clippy::disallowed_methods, clippy::disallowed_types)]` in a scratch
+crate (`cargo clippy --all-targets -- -D warnings`: clean), and CI's source grep (`#[inline`,
+`allow(`, generic `pub fn`, `impl<`, `: impl `, `unsafe`, `wrapping_`, `overflowing_`,
+`saturating_`, `unchecked_`, `Wrapping`, `Saturating`) finds nothing.
 
 ## The text
 
@@ -45,8 +51,13 @@ changed:
 No method hint was added; the notes describe the shown outputs only, and say other outputs may be
 valid.
 
-## The checker (`check.rs`, version `nandkv-1`)
+## The checker (`check.rs`, version `nandkv-2`)
 
+- **Version `nandkv-2`** (review of #268): `max_output` now uses `checked_*` only (no
+  `saturating_*`, which #267's rules forbid), and the two `impl Into<String>` parameters take a
+  `String`. The results are the same for every input (`max_output_follows_the_text` pins them,
+  `usize::MAX` included), but the code of `max_output` changed, so the version moves (decision 6
+  rule 1).
 - `max_output(n) = min(256, 26·(n − 4))`: the text's bound with `M` at most 8 (the grader's
   length check, before `check`). `check` applies the bound with the input's own `M` first, before
   it reads any word.
@@ -58,8 +69,7 @@ valid.
   `READ`, `rule 1`, `rule 2`, `rule 3`, and `checker` (a broken arithmetic bound, unreachable
   under the input's limits, never a pass).
 - `#![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing, clippy::unwrap_used,
-  clippy::expect_used, clippy::panic, clippy::unreachable, …)]`: no indexing, only checked or
-  saturating arithmetic. `cargo clippy` passes. The largest check (128-word input, 256-word
+  clippy::expect_used, clippy::panic, clippy::unreachable, …)]`: no indexing, `checked_*` arithmetic only. `cargo clippy` passes. The largest check (128-word input, 256-word
   output) replays at most 128 actions over at most 20 slots: microseconds.
 
 ## References and sizes
@@ -81,6 +91,28 @@ valid.
   the coordinator's brief fixed the two designs. It buys a strong check: every reference gives its
   prototype's output **word for word** on the 26 cases and 300 more seeded inputs (and on the
   fuzz's 10,000, below).
+- **The independent reader** (the remedy for that deviation; review of #268,
+  `issuecomment-7532112665`). The references, the prototype checker and `nand_brute.py` share one
+  design author's reading, so a misread text common to them would pass the fuzz unseen. The
+  reviewer therefore wrote, **from the text alone** and before opening `check.rs` or any
+  prototype:
+  - **a checker** (Python, about 120 lines), compared with the Rust `check` and `max_output` on
+    5,290 inputs: half from the reviewer's own generator (keys 0 and 4294967295, any `u32` value,
+    every `M` from 1 to 8), half from `gen3`'s two profiles. The outputs were the reviewer's
+    solver, G and O, G's 6 mistake switches, and 6 sloppy solvers of the reviewer's own, each with
+    3 corruptions: **293,580 pairs, 65,005 accepted, 0 disagreements**. Every rule fired in both
+    checkers;
+  - **a solver**: a randomized greedy of about 150 lines, with "the rules hold" as its oracle and
+    whole-script restarts. It solves **all 26 graded cases on its first attempt**, and the Rust
+    checker accepts every output (12–108 words).
+- **A finding for the mini guard:** that naive, about 150-line greedy written from the text passes
+  every graded case, and a single-pass greedy with no lookahead does too. So the task's difficulty
+  lies in getting the rules right, not in the search: a program that implements every rule
+  correctly passes without planning.
+- **Where "every reference output is accepted" holds:** on `corpus.py`'s distribution. On 44 of
+  about 2,645 in-text inputs of the reviewer's generator, both prototype designs (and so the
+  word-for-word references) exceed the 256-word cap, and both checkers reject them as too long.
+  The 26 graded cases were admitted at most 192 words, so this does not touch a grade.
 - **Onuri steps:** the reference takes 1,250,299 steps for the whole grade, 0.08 % of the pool.
 - **The mistakes** (`MUTATIONS`, 3 per language): `notomb` (DEL writes no delete record),
   `oldver` (GET names the first value record of the key found), `nosnap` (the needed-record test
@@ -130,8 +162,8 @@ above ran with cargo-mutants' own directories.
 |---|---|---|
 | Round 2, Opus (beam search) | **146,406,341** (13,723,663, case 9) | 26 / 26 |
 | Round 3 (re-gate), Opus (DFS with a dead-end memo, restarts, 80 s cap) | **11,533,820** (770,185, case 10) | 26 / 26 |
-| Round 2, Haiku | (not ported) | 26 / 26 |
-| Round 3, Haiku | (not ported) | 25 / 26: case 10 (a family case), "no plan within the action limit" |
+| Round 2, Haiku | 1,080,735 (ported since the review) | 26 / 26 |
+| Round 3, Haiku | 711,609 on its 25 passing cases; traps on case 10 | 25 / 26: case 10 (a family case), "no plan within the action limit" |
 
 - **No breach.** Both plausible search designs are under 1.6·10^8 steps for the whole grade: the
   round-2 port at 91.5 % of the bar (the same count as `nandkv-rescale.md`; deterministic), the
@@ -158,12 +190,12 @@ limits run is the largest per-case median; of a grade, the largest case. Raw rec
 |---|---|---|---|---|
 | limits 1, 04:09–04:19 | 1.87–1.98 kept (5 rounds redone) | 720 / 17,314 / 110,354 | 1,077 / 29,379 / 144,939 (cases 10, 10, 15) | 0.357 / 12.082 / 34.696 |
 | limits 2, 04:19–04:20 | 1.81–1.94 | 721 / 17,325 / 109,700 | 1,036 / 29,358 / 146,718 (10, 10, 14) | 0.316 / 12.050 / 37.128 |
-| reference grades, 04:20, gate 2 | 1.81–1.82 | the day's smallest: 720 / 17,314 / 109,700 | 1,029 / 38,450 / 156,600 (10, 24, 2) | 0.310 / 21.156 / 47.010 |
+| reference grades, 04:20, gate 2 | 1.81–1.82 | the day's smallest: 720 / 17,314 / 109,700 | 1,029 / 38,450 / 156,600 (10, 24, 2) | 0.310 / 21.153 / 47.010 |
 
 **Held-out test.** Limits 2 lies under limits 1's 2 / 50 / 200 s, and the gated grades under them
 too (0.31 < 2, 21.2 < 50, 47.0 < 200): no breach, so the multiplier stays 3.44. **The limits**
 (3.44 × the largest admitted draw, then the grid): **Rust** 0.357 → 1.23 → **2 s**; **Python**
-21.156 → 72.8 → **100 s**; **TypeScript** 47.010 → 161.7 → **200 s**. Python's cell rises one
+21.153 → 72.8 → **100 s**; **TypeScript** 47.010 → 161.7 → **200 s**. Python's cell rises one
 grid step through its grade draw (a small case, 38 ms, as in `fairshare`). TypeScript's `C − S`
 is 35–47 ms, under the 145 ms line of `DESIGN.md`. Peak RSS: 2.0 MiB (Rust), 11.9 MiB (Python),
 72 MiB (TypeScript, start-up included). The re-gate's text stated `fairshare`'s limits (Rust 5 s);
@@ -185,8 +217,28 @@ Python's 100 s.
 | Round 2, Haiku | 26 / 26 | 21.2 ms (case 8) | 0.54 s |
 | Round 3, Haiku | fails case 10 (raises "no plan within the action limit") | 21.9 ms (case 1) | 0.23 s (cases 0–9) |
 
-**Bias list:** no entry so far. The two Opus searches pass in Onuri with over 10× margin on the
-pool and in Python far under its limit. **Open:** decision 5 asks for every plausible middle
-form in all four languages; the gate's searches exist in Python and Onuri only (no Rust or
-TypeScript ports were written here). At 34–48 ms of Python CPU per case, a native port would sit
-far under 2 s and 200 s, so no verdict could differ, but that is an estimate, not a measurement.
+**All four gate programs in all four languages** (ADR-0056 decision 5; review of #268). Each
+was ported faithfully by a fresh agent to the languages it lacked: Rust and TypeScript for both
+Opus programs, and Rust, TypeScript and Onuri for both Haiku programs. A port keeps the Python
+program's modules, option orders, tie-breaks and mistakes, and gives the Python program's output
+word for word on the 26 cases and 300 more inputs, failing on exactly the same inputs. The round-3
+Opus ports carry Python's `random.Random` (MT19937); their restart path was checked with the node
+limit lowered to 5 (86 inputs, identical outputs, 77 of them changed by the jitter). Python's
+clocks become the language's own (wall time in Rust and TypeScript); no deadline binds.
+
+Graded at the task's limits: native with `measure.py grade nandkv gate/<program> <lang> --limit
+2|100|200` (one run per case, stopping at the first failure; not load-gated, load 3.6–7.4, which
+can only slow a run), Onuri on the 26 cases under the pool (`runref`/`onuri_steps`). Records:
+`records/gate-four-languages/`.
+
+| Program | Onuri (pool 1.6·10^9) | Rust (2 s) | Python (100 s) | TypeScript (200 s) |
+|---|---|---|---|---|
+| Round 2, Opus (beam search) | pass, 146,406,341 steps | pass, largest case 51.7 ms | pass, 80.8 ms | pass, 250.6 ms |
+| Round 3, Opus (DFS, memo, restarts) | pass, 11,533,820 | pass, 3.0 ms | pass, 28.9 ms | pass, 223.1 ms |
+| Round 2, Haiku (greedy cleaner) | pass, 1,080,735 | pass, 0.9 ms | pass, 21.9 ms | pass, 153.3 ms |
+| Round 3, Haiku | **fail** on case 10 (trap; 711,609 steps on the rest) | **fail** on case 10 (panic) | **fail** on case 10 (raises) | **fail** on case 10 (throws) |
+
+**Bias list: no entry.** Every program has the same verdict in every language: three pass
+everywhere, and round 3 Haiku fails everywhere, on the same case and for the same reason (no plan
+within the action limit). None passes natively and fails in Onuri; every pass in Onuri keeps the
+10× margin on the pool (the largest, round 2 Opus, at 9.2 % of it).

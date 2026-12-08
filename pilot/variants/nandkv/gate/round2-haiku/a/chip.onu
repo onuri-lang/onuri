@@ -1,0 +1,161 @@
+// pkg::chip: the simulated flash chip: pages, slots, erase counts and chip actions (chip.py).
+// records[page][j] is held flat at records[page * slots + j]; an empty slot (Python None) is a
+// record of kind NOREC.
+
+pub const VALUE: u32 = 0;
+pub const DELETE: u32 = 1;
+pub const NOREC: u32 = 2;
+pub const NO_SLOT: u32 = 4294967295;
+
+// A record (kind, key, num).
+pub struct Rec {
+    kind: u32,
+    key: u32,
+    num: u32,
+}
+
+// A chip action: (1, a, b) MOVE or (2, a) ERASE (b unused).
+pub struct Act {
+    kind: u32,
+    a: u32,
+    b: u32,
+}
+
+pub struct Chip {
+    pages: u32,
+    slots: u32,
+    wear_gap: u32,
+    max_actions: u32,
+    records: Vec<Rec>,
+    fill: Vec<u32>,
+    erases: Vec<u32>,
+    actions: Vec<Act>,
+}
+
+pub fn no_rec() -> Rec {
+    return Rec { kind: NOREC, key: 0, num: 0 };
+}
+
+pub fn rec_eq(a: Rec, b: Rec) -> bool {
+    return a.kind == b.kind && a.key == b.key && a.num == b.num;
+}
+
+// Python raises here (an error raised out of main): an out-of-bounds index.
+pub fn fail() {
+    let none: Vec<u32> = Vec::new();
+    let x = none[0];
+    if x == 0 {
+        return;
+    }
+}
+
+pub fn new_chip(pages: u32, slots: u32, wear_gap: u32, max_actions: u32) -> Chip {
+    var c = Chip { pages: pages, slots: slots, wear_gap: wear_gap, max_actions: max_actions, records: Vec::new(), fill: Vec::new(), erases: Vec::new(), actions: Vec::new() };
+    for p in 0..pages {
+        for j in 0..slots {
+            c.records.push(no_rec());
+        }
+        c.fill.push(0);
+        c.erases.push(0);
+    }
+    return c;
+}
+
+pub fn begin_command(c: &mut Chip) {
+    c.actions.clear();
+}
+
+// A page whose next slot may be written; the fullest such page is preferred. `has_ex`: an
+// `exclude` page is given.
+pub fn writable_page(c: &Chip, has_ex: bool, exclude: u32) -> Option<u32> {
+    var found = false;
+    var best = 0u32;
+    for p in 0..c.pages {
+        if (has_ex && p == exclude) || c.fill[p] >= c.slots {
+            continue;
+        }
+        if !found || c.fill[p] > c.fill[best] {
+            found = true;
+            best = p;
+        }
+    }
+    if !found {
+        return None;
+    }
+    return Some(best);
+}
+
+pub fn free_total(c: &Chip, has_ex: bool, exclude: u32) -> u32 {
+    var s = 0u32;
+    for p in 0..c.pages {
+        if !(has_ex && p == exclude) {
+            s += c.slots - c.fill[p];
+        }
+    }
+    return s;
+}
+
+// Write a record into the next slot of a page (a write, not a chip action).
+pub fn place(c: &mut Chip, page: u32, record: Rec) -> u32 {
+    let j = c.fill[page];
+    c.records[page * c.slots + j] = record;
+    c.fill[page] += 1;
+    return page * c.slots + j;
+}
+
+pub fn move_rec(c: &mut Chip, src_addr: u32, dst_page: u32) -> u32 {
+    let src_page = src_addr / c.slots;
+    let src_j = src_addr % c.slots;
+    let r = c.records[src_page * c.slots + src_j];
+    let dst = place(c, dst_page, r);
+    c.actions.push(Act { kind: 1, a: src_addr, b: dst });
+    return dst;
+}
+
+pub fn erase(c: &mut Chip, page: u32) {
+    for j in 0..c.slots {
+        c.records[page * c.slots + j] = no_rec();
+    }
+    c.fill[page] = 0;
+    c.erases[page] += 1;
+    c.actions.push(Act { kind: 2, a: page, b: 0 });
+}
+
+// max(xs) - min(xs); fails on an empty list, as Python's max() does.
+fn spread(xs: &Vec<u32>) -> u32 {
+    var hi = xs[0];
+    var lo = xs[0];
+    for i in 0..xs.len() {
+        if xs[i] > hi {
+            hi = xs[i];
+        }
+        if xs[i] < lo {
+            lo = xs[i];
+        }
+    }
+    return hi - lo;
+}
+
+pub fn wear_gap_now(c: &Chip) -> u32 {
+    return spread(&c.erases);
+}
+
+pub fn wear_ok_after_erase(c: &Chip, page: u32) -> bool {
+    var counts: Vec<u32> = Vec::new();
+    for i in 0..c.erases.len() {
+        counts.push(c.erases[i]);
+    }
+    counts[page] += 1;
+    return spread(&counts) <= c.wear_gap;
+}
+
+pub fn find(c: &Chip, record: Rec) -> Option<u32> {
+    for p in 0..c.pages {
+        for j in 0..c.fill[p] {
+            if rec_eq(c.records[p * c.slots + j], record) {
+                return Some(p * c.slots + j);
+            }
+        }
+    }
+    return None;
+}

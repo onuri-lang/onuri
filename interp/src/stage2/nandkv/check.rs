@@ -10,7 +10,9 @@
 //! - deterministic and stateless: no clock, no randomness, nothing kept between calls;
 //! - the length first: an output longer than the bound is rejected before any word is read;
 //! - no panics and no wrapped arithmetic: no indexing (only `get`), no plain arithmetic (only
-//!   `checked_*` and `saturating_*`), no `unwrap`; the lints below hold it to that. A bound that
+//!   `checked_*`, never wrapping or saturating), no `unwrap`; the lints below hold it to that,
+//!   and it keeps the checker crate's rules (#267: its `clippy.toml`, `forbid` list and source
+//!   grep). A bound that
 //!   checked arithmetic reports as broken cannot happen under the input's limits; it rejects the
 //!   output with the property `checker` (never a pass);
 //! - bounded: the input has at most 128 words and the output at most 256, so a check replays at
@@ -34,7 +36,7 @@ use std::fmt;
 
 /// The version of this checker (ADR-0056 decision 6 rule 1): change it with every change to
 /// [`check`] or [`max_output`].
-pub const VERSION: &str = "nandkv-1";
+pub const VERSION: &str = "nandkv-2";
 
 /// The word for "no slot" (`4294967295`).
 pub const NONE: u32 = u32::MAX;
@@ -61,11 +63,8 @@ pub struct Violation {
 }
 
 impl Violation {
-    pub fn new(property: &'static str, detail: impl Into<String>) -> Violation {
-        Violation {
-            property,
-            detail: detail.into(),
-        }
+    pub fn new(property: &'static str, detail: String) -> Violation {
+        Violation { property, detail }
     }
 }
 
@@ -90,10 +89,14 @@ fn bound(what: &str) -> Violation {
 /// at most 256 words, and at most `(N − 4)·(3·M + 2)` with `M` at most 8. [`check`] also applies
 /// the bound with the input's own `M`.
 pub fn max_output(input_len: usize) -> usize {
-    input_len
-        .saturating_sub(4)
-        .saturating_mul(26)
-        .min(MAX_OUTPUT)
+    // Under 4 words there is no command, so no output. A product past `usize` is over the cap.
+    match input_len.checked_sub(4) {
+        None => 0,
+        Some(n) => match n.checked_mul(26) {
+            None => MAX_OUTPUT,
+            Some(x) => x.min(MAX_OUTPUT),
+        },
+    }
 }
 
 /// One command of the input.
@@ -116,7 +119,7 @@ struct Header {
     budget: u32,
 }
 
-fn input_error(detail: impl Into<String>) -> Violation {
+fn input_error(detail: String) -> Violation {
     Violation::new("input", detail)
 }
 
@@ -138,7 +141,7 @@ fn parse(input: &[u32]) -> Checked<(Header, Vec<Command>)> {
     for h in head.iter_mut() {
         *h = words
             .next()
-            .ok_or_else(|| input_error("shorter than its header"))?;
+            .ok_or_else(|| input_error("shorter than its header".to_string()))?;
     }
     let [p, s, w, m] = head;
     if !(within(p, PAGES) && within(s, SLOTS) && within(w, WEAR) && within(m, BUDGET)) {
@@ -158,7 +161,7 @@ fn parse(input: &[u32]) -> Checked<(Header, Vec<Command>)> {
         let mut operand = || {
             words
                 .next()
-                .ok_or_else(|| input_error("ends inside a command"))
+                .ok_or_else(|| input_error("ends inside a command".to_string()))
         };
         let c = match op {
             1 => {
@@ -172,7 +175,7 @@ fn parse(input: &[u32]) -> Checked<(Header, Vec<Command>)> {
                 taken = taken.checked_add(1).ok_or_else(|| bound("snapshots"))?;
                 live.push(taken);
                 if live.len() > MAX_LIVE {
-                    return Err(input_error("more than 4 live snapshots"));
+                    return Err(input_error("more than 4 live snapshots".to_string()));
                 }
                 Command::Snap
             }

@@ -142,8 +142,9 @@ gives 4294967295.
 
 In the second, the snapshot keeps the first PUT's record (slot 0). The DEL must write a delete
 record (slot 1), because that value record stays on the chip. The READ names slot 0 and the GET
-gives 4294967295. The second DEL writes another delete record (slot 2): the key's older record
-is still on the chip.
+gives 4294967295. The second DEL, of a key no longer in the store, may write another delete
+record (slot 2, as here) or answer 4294967295: delete record 3 already hides the older value
+record.
 
 In the third, page 0 holds only old versions by the fourth PUT, so the program erases it first
 (`1 2 0`, one ERASE of page 0); likewise page 1 before the sixth PUT. Erase counts end 1 1 0: a
