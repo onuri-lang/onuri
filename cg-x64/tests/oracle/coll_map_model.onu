@@ -1,0 +1,99 @@
+// cases: 1 600 16 | 2 900 400 | 3 800 64 | 4 300 2000 | 5 0 8 | 6 300 1
+// random: 3 0 800 500
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+// #212: `Map::remove` deletes from the index table in place (backward shift). A random
+// sequence of inserts, removes (present and absent keys, removes until empty, reinserts), gets
+// and `contains_key`, in phases that grow and shrink the map. Every result is printed, and the
+// entries in insertion order every 128 operations and at the end, so the output is the
+// documented semantics (`interp/tests/collections.rs` checks it against a model): a removed
+// entry's place is taken by the last entry. Natively the map is seeded at random, so the index
+// table's layout differs from run to run while the output must not. A second map with a struct
+// key gets the same operations and must agree.
+// Input: seed, operations, key space.
+struct Pt { x: u16, y: u16 }
+
+fn pt(k: u32) -> Pt { return Pt { x: (k & 65535) as u16, y: (k >> 16) as u16 }; }
+
+fn dump(m: &Map<u32, u32>) {
+    output(m.len());
+    for i in 0..m.len() {
+        match m.entry_at(i) { Some(e) => { output(e.key); output(e.value); } None => { output(0xffffffff); } }
+    }
+    match m.entry_at(m.len()) { Some(_) => { output(0xfffffffe); } None => { } }
+}
+
+fn opt(o: Option<u32>) -> u32 {
+    match o { Some(v) => { return v + 1; } None => { return 0; } }
+}
+
+#[entry]
+fn main() {
+    var x = input(0) | 1;
+    let n = input(1);
+    let space = input(2) + 1;
+    var m: Map<u32, u32> = Map::new();
+    var p: Map<Pt, u32> = Map::new_unseeded();
+    var bad = 0u32;
+    for i in 0..n {
+        x = x ^ (x << 13); x = x ^ (x >> 17); x = x ^ (x << 5);
+        let k = (x >> 8) % space *% 2654435761;
+        let r = x & 15;
+        // Phases of 256 operations: grow, shrink, mixed.
+        let phase = (i >> 8) % 3;
+        var kind = 2u32;
+        if phase == 0 { if r < 10 { kind = 0; } else if r < 13 { kind = 1; } }
+        else if phase == 1 { if r < 3 { kind = 0; } else if r < 13 { kind = 1; } }
+        else { if r < 6 { kind = 0; } else if r < 12 { kind = 1; } }
+        if kind == 0 {
+            let a = opt(m.insert(k, i));
+            let b = opt(p.insert(pt(k), i));
+            if a != b { bad += 1; }
+            output(a);
+        } else if kind == 1 {
+            let a = opt(m.remove(&k));
+            let b = opt(p.remove(&pt(k)));
+            if a != b { bad += 1; }
+            output(a);
+        } else if r == 15 {
+            var c = 0u32; if m.contains_key(&k) { c = 1; }
+            var d = 0u32; if p.contains_key(&pt(k)) { d = 1; }
+            if c != d { bad += 1; }
+            output(c);
+        } else {
+            let a = opt(m.get(&k));
+            let b = opt(p.get(&pt(k)));
+            if a != b { bad += 1; }
+            output(a);
+        }
+        if m.len() != p.len() { bad += 1; }
+        if (i & 127) == 127 { dump(&m); }
+    }
+    // Every key the run could have used is looked up after all the removes.
+    var hits = 0u32;
+    for j in 0..space {
+        let k = j *% 2654435761;
+        match m.get(&k) { Some(_) => { hits += 1; } None => { } }
+        match p.get(&pt(k)) { Some(_) => { } None => { if m.contains_key(&k) { bad += 1; } } }
+    }
+    output(hits);
+    dump(&m);
+    // Empty both by removing in insertion order, then reinsert. A wrong remove ends the
+    // loop (so a regression fails as a mismatch, not a hang).
+    while m.len() > 0 {
+        match m.entry_at(0) {
+            Some(e) => {
+                let a = opt(m.remove(&e.key));
+                let b = opt(p.remove(&pt(e.key)));
+                if a != b || a == 0 { bad += 1; break; }
+            }
+            None => { bad += 1; break; }
+        }
+    }
+    if p.len() != 0 { bad += 1; }
+    for j in 0..space { let _ = m.insert(j, j); }
+    output(opt(m.get(&(space - 1))));
+    dump(&m);
+    output(bad);
+}
