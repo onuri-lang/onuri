@@ -1,0 +1,57 @@
+// nandkv, the Opus gate program ported to Onuri (main.py): tries the beam widths and weights of
+// the schedule in order until a plan renders.
+use pkg::reader;
+use pkg::reader::Cmd;
+use pkg::store;
+use pkg::store::{Step, Sets};
+use pkg::chip;
+use pkg::chip::Ctx;
+use pkg::planner;
+use pkg::planner::{Hist, Params};
+use pkg::writer;
+
+const BEAMS: [u32; 5] = [8, 25, 70, 200, 600];
+const WF: [f64; 8] = [2.0, 1.0, 1.5, 3.0, 1.5, 1.0, 2.5, 1.2];
+const WD: [f64; 8] = [0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 0.0, 0.0];
+const WB: [f64; 8] = [1.0, 0.0, 1.0, 2.0, 0.5, 0.0, 0.0, 2.0];
+
+#[entry]
+fn main() {
+    var words: Vec<u32> = Vec::new();
+    reader::read_words(&mut words);
+    var cmds: Vec<Cmd> = Vec::new();
+    let h = reader::parse(&words, &mut cmds);
+    var steps: Vec<Step> = Vec::new();
+    var sets: Vec<Sets> = Vec::new();
+    var rk: Vec<u32> = Vec::new();
+    var rv: Vec<bool> = Vec::new();
+    store::build_timeline(&cmds, &mut steps, &mut sets, &mut rk, &mut rv);
+    let cx = Ctx { p: h.p, s: h.s, w: h.w, m: h.m, rk: rk, rv: rv };
+    var mk = chip::new_marks();
+    var hist: Vec<Hist> = Vec::new();
+    var seq: Vec<u32> = Vec::new();
+    var out: Vec<u32> = Vec::new();
+    var done = false;
+    'sched: for bi in 0..5u32 {
+        for wi in 0..8u32 {
+            let pr = Params { beam: BEAMS[bi], wfree: WF[wi], wdead: WD[wi], wdebt: WB[wi] };
+            if !planner::run(&cx, &mut mk, &steps, &sets, &pr, &mut hist, &mut seq) {
+                continue;
+            }
+            if writer::render(&cx, &mut mk, &steps, &sets, &hist, &seq, &mut out) {
+                done = true;
+                break 'sched;
+            }
+        }
+    }
+    if !done {
+        out.clear();
+        for i in 0..steps.len() {
+            out.push(0);
+            if steps[i].has_result {
+                out.push(chip::NONE);
+            }
+        }
+    }
+    writer::emit(&out);
+}

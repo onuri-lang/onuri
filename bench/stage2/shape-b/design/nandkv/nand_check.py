@@ -2,10 +2,11 @@
 
 check(inp, out) -> None if `out` is valid for `inp`, else the first violated rule. Deterministic,
 stateless across cases, never raises (unexpected exceptions become a rejection reason). Only
-small integers (addresses < 72, counts < 2^31); the Rust port needs no wide arithmetic.
+small integers (addresses < 20, counts < 2^31); the Rust port needs no wide arithmetic.
 """
 
 NONE = 4294967295
+MAX_IN = 128      # input words (amendment 2's scale; gate 2: 256, P <= 12, S <= 6, W <= 4)
 ARITY = {1: 2, 2: 1, 3: 1, 4: 0, 5: 1, 6: 2}
 
 
@@ -16,8 +17,10 @@ class Bad(Exception):
 def parse_input(w):
     if len(w) < 4:
         raise Bad("input header missing")
+    if len(w) > MAX_IN:
+        raise Bad("input longer than the bound")
     P, S, W, M = w[:4]
-    if not (3 <= P <= 12 and 2 <= S <= 6 and 1 <= W <= 4 and 1 <= M <= 8):
+    if not (3 <= P <= 5 and 2 <= S <= 4 and 1 <= W <= 3 and 1 <= M <= 8):
         raise Bad("input header out of range")
     cmds, i = [], 4
     while i < len(w):

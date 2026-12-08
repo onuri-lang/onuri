@@ -1,15 +1,16 @@
-"""Differential fuzz of nand_check.check against nand_brute.valid on small cases: the reference,
-six mistakes, and corrupted outputs (random words, single-word edits, swapped words and parts,
+"""Differential fuzz of nand_check.check against nand_brute.valid on cases at the set's scale (amendment 2:
+the case set's family and general profiles, alternating): the reference, the mistakes, and corrupted outputs (random words, single-word edits, swapped words and parts,
 results off by one, NONE <-> address, an action dropped or inserted with or without its count,
 truncation, extension, at and over the length bound).
 
-usage: nand_fuzz.py START COUNT [WORKERS]"""
+usage: nand_fuzz_big.py START COUNT [WORKERS]"""
 import json, random, sys
 from multiprocessing import Pool
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
 from nand_brute import valid
 from nand_check import check, out_bound
-from nand_gen import gen
+from nand_gen import gen3
+from nand_cases import FAM, GEN
 from nand_ref import run, Stuck
 
 MISTAKES = ['notomb', 'nowear', 'nosnap', 'budget', 'oldver']
@@ -48,7 +49,9 @@ def corrupt(rng, w, o):
 
 def one(seed):
     rng = random.Random(seed * 31 + 7)
-    w = gen(seed, rng.choice([30, 45, 60]), small=False)
+    # amendment 2's scale: the case set's two profiles, alternating (no cap on G's words here,
+    # beyond the runtime's 256)
+    w = gen3(seed, FAM if seed % 2 else GEN, 256)
     if w is None: return None
     o = run(w)
     cands = [("reference", o)]

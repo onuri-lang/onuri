@@ -5,6 +5,13 @@ at the gate because Haiku passed** (40/40 on its first grade; Opus 40/40 in 2 ru
 kept below (sections 1-8) as it was. Round 2 (section 0) is a redesign in amendment 1's
 direction: `nandkv`. Nothing is authored: no references in four languages, no Rust checker.
 
+**Amendment 2 (2026-12-09): `nandkv` is rescaled and goes through the gate again.** The Onuri port
+of the Opus gate program took 2.5·10^9 steps on the gate-2 cases; at the new scale (`P` ≤ 5,
+`S` ≤ 4, `W` ≤ 3, input ≤ 128 words; 26 cases, 10 in the separating family) it takes 1.46·10^8,
+under the 1.6·10^8 bar. Design O is prototyped. The record is
+[`nandkv-rescale.md`](nandkv-rescale.md); where it differs from section 0 below (scale, case set,
+fuzz figures), it supersedes it.
+
 **The hidden slot.** Its round-1 draft was rejected the same way. Its round-2 draft is a new
 problem, not a variant. Both are recorded only in the harness (`bench-hidden/stage2/shape-b/`),
 per ADR-0008 decision 2. So is the gate's round-1 record (`gate-1/RECORD.md`).

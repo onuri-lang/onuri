@@ -14,8 +14,8 @@ chip, writing the output.
 
 ## Input and output
 
-The input is a list of words (`u32`), at most 256 of them, and so is the output. Read the input
-with `input_len()` and `input(i)`, and write every output word with `output(v)`:
+The input is a list of at most 128 words (`u32`), and the output a list of at most 256 words.
+Read the input with `input_len()` and `input(i)`, and write every output word with `output(v)`:
 
 ```
 extern fn input_len() -> u32;
@@ -27,10 +27,10 @@ extern fn output(v: u32);
 
 The input starts with four words:
 
-- `P`: the chip has **pages** 0 to `P` − 1, 3 ≤ `P` ≤ 12;
-- `S`: each page has **slots** 0 to `S` − 1, 2 ≤ `S` ≤ 6. Slot `j` of page `p` has the
+- `P`: the chip has **pages** 0 to `P` − 1, 3 ≤ `P` ≤ 5;
+- `S`: each page has **slots** 0 to `S` − 1, 2 ≤ `S` ≤ 4. Slot `j` of page `p` has the
   **address** `p·S + j`;
-- `W`: the largest allowed **wear gap**, 1 ≤ `W` ≤ 4;
+- `W`: the largest allowed **wear gap**, 1 ≤ `W` ≤ 3;
 - `M`: the most **chip actions** one command may use, 1 ≤ `M` ≤ 8.
 
 A slot is **empty** or holds one **record**. At the start every slot is empty and every page's
@@ -80,7 +80,8 @@ For every command, in order, the program outputs:
 2. the command's result:
    - PUT: the address of the slot where its value record is written;
    - DEL: the address of the slot where its delete record is written, or `4294967295` if it
-     writes none;
+     writes none. For a DEL of a key that is not in the store, either is accepted: `4294967295`,
+     or a delete record written like any other;
    - GET: the address of a slot holding the key's current version, or `4294967295` if the key is
      not in the store;
    - SNAP, FREE: nothing;
@@ -97,8 +98,9 @@ After **every chip action**, and again at the end of every command (after its wr
 all of these hold, where "the store" and "the snapshots" refer to their state before the command
 during its actions, and after it at its end:
 
-1. **The chip shows the store.** For every key that any PUT or DEL so far has named, look at the
-   records of that key on the chip, and take the one with the largest number:
+1. **The chip shows the store.** For every key that a PUT or DEL before this command has named
+   (at the end of the command, this command's PUT or DEL too), look at the records of that key on
+   the chip, and take the one with the largest number:
    - if the key is in the store, that record exists and is the value record of its version;
    - if the key is not in the store, there is no record of the key on the chip, or that record is
      a delete record.

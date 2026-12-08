@@ -5,7 +5,7 @@
    "pairs": 1000
   },
   "edit": {
-   "accepted": 284,
+   "accepted": 428,
    "pairs": 8000
   },
   "empty": {
@@ -17,27 +17,27 @@
    "pairs": 1000
   },
   "insert-action-raw": {
-   "accepted": 1,
+   "accepted": 2,
    "pairs": 2000
   },
   "mistake-budget": {
-   "accepted": 899,
+   "accepted": 793,
    "pairs": 1000
   },
   "mistake-nosnap": {
-   "accepted": 402,
-   "pairs": 799
+   "accepted": 494,
+   "pairs": 846
   },
   "mistake-notomb": {
-   "accepted": 43,
-   "pairs": 1000
+   "accepted": 254,
+   "pairs": 999
   },
   "mistake-nowear": {
-   "accepted": 918,
+   "accepted": 980,
    "pairs": 1000
   },
   "mistake-oldver": {
-   "accepted": 113,
+   "accepted": 323,
    "pairs": 1000
   },
   "over-bound": {
@@ -57,11 +57,11 @@
    "pairs": 1000
   },
   "swap-parts": {
-   "accepted": 8,
+   "accepted": 9,
    "pairs": 1000
   },
   "swap-words": {
-   "accepted": 733,
+   "accepted": 822,
    "pairs": 3000
   },
   "truncate": {
@@ -72,5 +72,5 @@
  "divergences": 0,
  "examples": [],
  "inputs": 1000,
- "pairs": 26799
+ "pairs": 26845
 }
