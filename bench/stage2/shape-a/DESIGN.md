@@ -235,9 +235,17 @@ a few dozen steps), far below `G`. The reference authors measure it.
 3. **64-bit values in every language.** Finish ticks reach about 2^46; Onuri has `u64`,
    TypeScript's numbers are exact below 2^53 (the prototype relies on that), Python is exact.
    The text gives every tick as two words, so the I/O stays `u32`.
-4. **Floor and ceiling sides.** The design agent's one-pass jump form is **not independent
-   evidence** (it chose the task for that method); the coordinator runs a cold primary-model
-   solve from `fairshare-text.md` alone before authoring. On the other side, the Scale
+4. **Floor and ceiling sides.** **Cold solve (2026-12-08):** a fresh Opus run given only
+   `fairshare-text.md` saw the method in about a minute and solved the task in a few minutes
+   (single file, Python). Against `design/fairshare_full.py`'s `ref` it agrees on all 20,000
+   cross-check cases and the 3 heavy cases (0 divergences; I/O framing adapted only). **Floor risk:
+   low.** Its list of open readings (13 items) is closed in the text without hints: error number =
+   status; error 2's reference tick (commands failing with 3–10 count, the first is never below);
+   an error-1 command has no tick; finished from tick `t` + 1; CANCEL's units are those before `t`;
+   the 32-flow count includes every successful OPEN; id 0 gives error 8; finish ticks past 2^32;
+   WEIGHT on a waiting flow; QUERY's finish tick 0 0 unless finished; an empty report; one word per
+   operand. All of them matched the prototype's reading already.
+   **Ceiling:** the same solver called the method "the obvious fix" given the scale. On the other side, the Scale
    paragraph tells any model that stepping cannot work, and batching whole passes until the next
    event is a standard simulation pattern. So the smaller model may well attempt the jump, and
    the separation may rest on getting the class, turn and WEIGHT rules right under the jump —
