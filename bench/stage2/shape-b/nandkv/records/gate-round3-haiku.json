@@ -1,0 +1,30 @@
+{
+ "task": "nandkv",
+ "variant": "gate/round3-haiku",
+ "lang": "python",
+ "limit_s": null,
+ "load_start": 1.82,
+ "start": "2026-12-09T04:20:50+0900",
+ "passed": 10,
+ "total": 26,
+ "failure": [
+  10,
+  "crashed (status 3, signal 0)"
+ ],
+ "max_case_cpu_us": 21941,
+ "per_case_cpu_us": {
+  "0": 20477,
+  "1": 21941,
+  "2": 20408,
+  "3": 20928,
+  "4": 20554,
+  "5": 21139,
+  "6": 21071,
+  "7": 20536,
+  "8": 20830,
+  "9": 20923,
+  "10": 20745
+ },
+ "grade_wall_s": 0.4,
+ "load_end": 1.82
+}

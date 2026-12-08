@@ -1,0 +1,104 @@
+// pkg::writer: turning a plan into output words, checking every rule on the way (writer.py).
+use pkg::chip;
+use pkg::chip::{State, Ctx, Marks};
+use pkg::store::{Step, Sets};
+use pkg::planner::Hist;
+
+extern fn output(v: u32);
+
+// Replays the plan from an empty chip into `out`; false if any rule breaks.
+pub fn render(cx: &Ctx, mk: &mut Marks, steps: &Vec<Step>, sets: &Vec<Sets>, hist: &Vec<Hist>, seq: &Vec<u32>, out: &mut Vec<u32>) -> bool {
+    out.clear();
+    var st = chip::empty_state();
+    let s = cx.s;
+    for i in 0..steps.len() {
+        let step = steps[i];
+        let node = hist[seq[i]];
+        let acts = node.acts;
+        if acts.n > cx.m {
+            return false;
+        }
+        out.push(acts.n);
+        let pre = sets[step.pre];
+        for x in 0..acts.n {
+            let kind = acts.a[x * 3];
+            if kind == 1 {
+                let src = acts.a[x * 3 + 1];
+                let dst = acts.a[x * 3 + 2];
+                let sp = src / s;
+                let sj = src % s;
+                let dp = dst / s;
+                let dj = dst % s;
+                if sj >= st.len[sp] || dj != st.len[dp] || dj >= s {
+                    return false;
+                }
+                st.pg[dp * 6 + dj] = st.pg[sp * 6 + sj];
+                st.len[dp] = dj + 1;
+                out.push(1);
+                out.push(src);
+                out.push(dst);
+            } else {
+                let v = acts.a[x * 3 + 1];
+                for j in 0..6u32 {
+                    st.pg[v * 6 + j] = 0;
+                }
+                st.len[v] = 0;
+                st.cnt[v] += 1;
+                var hi = 0u32;
+                var lo = 4294967295u32;
+                for p in 0..cx.p {
+                    if st.cnt[p] > hi {
+                        hi = st.cnt[p];
+                    }
+                    if st.cnt[p] < lo {
+                        lo = st.cnt[p];
+                    }
+                }
+                if hi - lo > cx.w {
+                    return false;
+                }
+                out.push(2);
+                out.push(v);
+            }
+            if !chip::valid(cx, mk, &st, &pre) {
+                return false;
+            }
+        }
+        if step.writes {
+            let t = node.target;
+            if t == chip::NONE || st.len[t] >= s {
+                return false;
+            }
+            let l = st.len[t];
+            st.pg[t * 6 + l] = step.num;
+            st.len[t] = l + 1;
+            out.push(t * s + l);
+        } else if step.op == 2 {
+            out.push(chip::NONE);
+        } else if step.op == 3 || step.op == 6 {
+            if step.query == chip::NONE {
+                out.push(chip::NONE);
+            } else {
+                let a = chip::find_slot(cx, &st, step.query);
+                if a == chip::NONE {
+                    return false;
+                }
+                out.push(a);
+            }
+        }
+        let post = sets[step.post];
+        if !chip::valid(cx, mk, &st, &post) {
+            return false;
+        }
+    }
+    if out.len() > 256 {
+        return false;
+    }
+    return true;
+}
+
+pub fn emit(words: &Vec<u32>) {
+    for i in 0..words.len() {
+        output(words[i]);
+    }
+}

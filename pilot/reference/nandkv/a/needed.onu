@@ -1,0 +1,62 @@
+// pkg::needed: which records must survive the erase of a page (the contract's rules 1 and 2).
+use pkg::chip;
+use pkg::chip::Chip;
+use pkg::records;
+use pkg::records::{Records, INF};
+use pkg::store;
+use pkg::store::Store;
+
+// Must record n survive the erase of page v? Not if a copy lives outside v. A value record must
+// if it is the store's version or a live snapshot's. A delete record must if its key is absent,
+// it is the key's newest record, and an older record of the key lives outside v (it would
+// otherwise show again).
+pub fn needed(c: &Chip, st: &Store, r: &Records, n: u32, v: u32) -> bool {
+    if chip::held_outside(c, n, v) {
+        return false;
+    }
+    let k = records::key(r, n);
+    if records::is_value(r, n) {
+        return store::pins(st, k, n);
+    }
+    if store::has(st, k) {
+        return false;
+    }
+    var newest = 0u32;
+    var older_outside = false;
+    for a in 0..c.p * c.s {
+        let x = c.slot[a];
+        if x != 0 && records::key(r, x) == k {
+            if x > newest {
+                newest = x;
+            }
+            if x < n && a / c.s != v {
+                older_outside = true;
+            }
+        }
+    }
+    return newest == n && older_outside;
+}
+
+// The records of each page that its erase must keep: how many, and the earliest death among
+// them (INF if none).
+pub struct PageNeeds {
+    count: [u32; 5],
+    first_death: [u32; 5],
+}
+
+pub fn page_needs(c: &Chip, st: &Store, r: &Records) -> PageNeeds {
+    var pn = PageNeeds { count: [0u32; 5], first_death: [INF; 5] };
+    for p in 0..c.p {
+        for j in 0..chip::fill(c, p) {
+            let x = c.slot[p * c.s + j];
+            if needed(c, st, r, x, p) {
+                pn.count[p] += 1;
+                let d = records::death(r, x);
+                if d < pn.first_death[p] {
+                    pn.first_death[p] = d;
+                }
+            }
+        }
+    }
+    return pn;
+}

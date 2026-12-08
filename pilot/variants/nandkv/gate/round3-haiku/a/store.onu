@@ -1,0 +1,119 @@
+// pkg::store: the key-value store and its snapshots (store.py).
+//
+// current maps key -> (value, version) where version is the number of the PUT that set the
+// value. snaps maps snapshot id -> a copy of current at its SNAP. named holds every key a PUT or
+// DEL has touched so far (a set: a Map to `true`). A snapshot's dict copy is a run of entries in
+// the pools sk/sv/sn (key, value, version), copied in current's insertion order; snaps maps the
+// id to that run.
+
+pub struct Entry {
+    value: u32,
+    num: u32,
+}
+
+// A (key, version) tuple.
+pub struct Pair {
+    key: u32,
+    ver: u32,
+}
+
+pub struct Span {
+    at: u32,
+    n: u32,
+}
+
+pub struct Store {
+    current: Map<u32, Entry>,
+    named: Map<u32, bool>,
+    snaps: Map<u32, Span>,
+    sk: Vec<u32>,
+    sv: Vec<u32>,
+    sn: Vec<u32>,
+    snap_count: u32,
+}
+
+pub fn new_store() -> Store {
+    return Store {
+        current: Map::new(),
+        named: Map::new(),
+        snaps: Map::new(),
+        sk: Vec::new(),
+        sv: Vec::new(),
+        sn: Vec::new(),
+        snap_count: 0,
+    };
+}
+
+pub fn put(st: &mut Store, key: u32, value: u32, num: u32) {
+    let _ = st.named.insert(key, true);
+    let _ = st.current.insert(key, Entry { value: value, num: num });
+}
+
+pub fn delete(st: &mut Store, key: u32) {
+    let _ = st.named.insert(key, true);
+    let _ = st.current.remove(&key);
+}
+
+pub fn snapshot(st: &mut Store) {
+    st.snap_count += 1;
+    let at = st.sk.len();
+    let n = st.current.len();
+    for i in 0..n {
+        match st.current.entry_at(i) {
+            Some(e) => {
+                st.sk.push(e.key);
+                st.sv.push(e.value.value);
+                st.sn.push(e.value.num);
+            }
+            None => {}
+        }
+    }
+    let _ = st.snaps.insert(st.snap_count, Span { at: at, n: n });
+}
+
+// del self.snaps[s]: Err (KeyError) if absent.
+pub fn free(st: &mut Store, s: u32) -> Result<(), u32> {
+    match st.snaps.remove(&s) {
+        Some(_) => {
+            return Ok(());
+        }
+        None => {
+            return Err(1);
+        }
+    }
+}
+
+// self.snaps[s].get(key): Err (KeyError) if the snapshot is absent; Ok(None) if the key is not in
+// it.
+pub fn snap_get(st: &Store, s: u32, key: u32) -> Result<Option<Entry>, u32> {
+    match st.snaps.get(&s) {
+        Some(sp) => {
+            for i in 0..sp.n {
+                let x = sp.at + i;
+                if st.sk[x] == key {
+                    return Ok(Some(Entry { value: st.sv[x], num: st.sn[x] }));
+                }
+            }
+            return Ok(None);
+        }
+        None => {
+            return Err(1);
+        }
+    }
+}
+
+// (key, version) pairs that must stay on the chip for live snapshots (a set: a Map to `true`).
+pub fn required_pairs(st: &Store, pairs: &mut Map<Pair, bool>) {
+    for i in 0..st.snaps.len() {
+        match st.snaps.entry_at(i) {
+            Some(e) => {
+                let sp = e.value;
+                for j in 0..sp.n {
+                    let x = sp.at + j;
+                    let _ = pairs.insert(Pair { key: st.sk[x], ver: st.sn[x] }, true);
+                }
+            }
+            None => {}
+        }
+    }
+}

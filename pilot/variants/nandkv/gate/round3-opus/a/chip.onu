@@ -1,0 +1,338 @@
+// pkg::chip: the simulated chip (chip.py): pages as tuples of record numbers (filled from slot 0).
+//
+// A `pages` tuple is a `Pages` value (page p's records at r[p * 4 + j], its length at len[p]) and
+// a `counts` tuple a `Counts` value; like Python's tuples they are copied whole into each new
+// state. Python's per-call sets and dicts become scratch arrays stamped with a generation number
+// (an entry equal to `gen` is "in the set"); dicts keyed by store key use the key's id (`rkid`).
+use pkg::model::{Phase, DELETE};
+
+pub const NONE: u32 = 4294967295;
+
+pub struct Pages {
+    len: [u32; 5],
+    r: [u32; 20],
+}
+
+pub struct Counts {
+    c: [u32; 5],
+}
+
+// (c, canon(...)) as words: w[0] = c, then each page of the sorted canon as (count - min, number
+// of tokens, the tokens as 4 words each), the rest 0.
+pub struct Key {
+    w: [u32; 96],
+}
+
+pub struct Chip {
+    p: u32,
+    s: u32,
+    w: u32,
+    rkey: Vec<u32>,
+    rkid: Vec<u32>,
+    rkind: Vec<u32>,
+    lu: Vec<i32>,
+    // scratch
+    gen: u32,
+    rs: Vec<u32>,
+    ks: Vec<u32>,
+    kmax: Vec<u32>,
+    bn: Vec<u32>,
+    keys: Vec<u32>,
+    bucket: Vec<u32>,
+    tok: Vec<u32>,
+}
+
+pub fn empty_pages() -> Pages {
+    return Pages { len: [0u32; 5], r: [0u32; 20] };
+}
+
+pub fn zero_counts() -> Counts {
+    return Counts { c: [0u32; 5] };
+}
+
+pub fn new_chip(p: u32, s: u32, w: u32, rkey: &Vec<u32>, rkid: &Vec<u32>, rkind: &Vec<u32>, nkeys: u32) -> Chip {
+    var ch = Chip {
+        p: p,
+        s: s,
+        w: w,
+        rkey: Vec::new(),
+        rkid: Vec::new(),
+        rkind: Vec::new(),
+        lu: Vec::new(),
+        gen: 0,
+        rs: Vec::new(),
+        ks: Vec::new(),
+        kmax: Vec::new(),
+        bn: Vec::new(),
+        keys: Vec::new(),
+        bucket: Vec::new(),
+        tok: Vec::new(),
+    };
+    for i in 0..rkey.len() {
+        ch.rkey.push(rkey[i]);
+        ch.rkid.push(rkid[i]);
+        ch.rkind.push(rkind[i]);
+        ch.rs.push(0);
+        for x in 0..4u32 {
+            ch.tok.push(0);
+        }
+    }
+    for k in 0..nkeys + 1 {
+        ch.ks.push(0);
+        ch.kmax.push(0);
+        ch.bn.push(0);
+        for x in 0..20u32 {
+            ch.bucket.push(0);
+        }
+    }
+    return ch;
+}
+
+pub fn valid(ch: &mut Chip, pages: &Pages, ph: &Vec<Phase>, i: u32) -> bool {
+    ch.gen += 1;
+    let g = ch.gen;
+    ch.keys.clear();
+    // maxrec (by key) and present (by record)
+    for p in 0..ch.p {
+        for j in 0..pages.len[p] {
+            let r = pages.r[p * 4 + j];
+            ch.rs[r] = g;
+            let k = ch.rkid[r];
+            if ch.ks[k] != g {
+                ch.ks[k] = g;
+                ch.kmax[k] = r;
+                ch.keys.push(k);
+            } else if r > ch.kmax[k] {
+                ch.kmax[k] = r;
+            }
+        }
+    }
+    let nreq = ph[i].nreq;
+    for x in 0..nreq {
+        let r = ph[i].req[x];
+        if ch.rs[r] != g {
+            return false;
+        }
+    }
+    for t in 0..ch.keys.len() {
+        let k = ch.keys[t];
+        let m = ch.kmax[k];
+        let v = ph[i].inst[k];
+        if v != 0 {
+            if m != v {
+                return false;
+            }
+        } else if ch.rkind[m] != DELETE {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn wear_ok(ch: &Chip, counts: &Counts) -> bool {
+    var hi = 0u32;
+    var lo = 4294967295u32;
+    for p in 0..ch.p {
+        if counts.c[p] > hi {
+            hi = counts.c[p];
+        }
+        if counts.c[p] < lo {
+            lo = counts.c[p];
+        }
+    }
+    return hi - lo <= ch.w;
+}
+
+pub fn erase(ch: &Chip, pages: &Pages, counts: &Counts, p: u32, np_: &mut Pages, nc: &mut Counts) {
+    *np_ = *pages;
+    for j in 0..4u32 {
+        np_.r[p * 4 + j] = 0;
+    }
+    np_.len[p] = 0;
+    *nc = *counts;
+    nc.c[p] += 1;
+}
+
+pub fn write(ch: &Chip, pages: &Pages, p: u32, r: u32) -> Pages {
+    var np_ = *pages;
+    np_.r[p * 4 + pages.len[p]] = r;
+    np_.len[p] = pages.len[p] + 1;
+    return np_;
+}
+
+pub fn find(ch: &Chip, pages: &Pages, r: u32) -> u32 {
+    let s = ch.s;
+    for p in 0..ch.p {
+        for j in 0..pages.len[p] {
+            if pages.r[p * 4 + j] == r {
+                return p * s + j;
+            }
+        }
+    }
+    return NONE;
+}
+
+// record -> last command index needing it (-1: none)
+pub fn set_life(ch: &mut Chip, live_until: &Vec<i32>) {
+    ch.lu.clear();
+    for i in 0..live_until.len() {
+        ch.lu.push(live_until[i]);
+    }
+}
+
+fn tok_less(t: &[u32; 16], a: u32, b: u32) -> bool {
+    for x in 0..4u32 {
+        let u = t[a * 4 + x];
+        let v = t[b * 4 + x];
+        if u != v {
+            return u < v;
+        }
+    }
+    return false;
+}
+
+// (ct, toks) of page entry a < that of b, as Python compares the tuples.
+fn page_less(e: &[u32; 90], a: u32, b: u32) -> bool {
+    let ca = e[a * 18];
+    let cb = e[b * 18];
+    if ca != cb {
+        return ca < cb;
+    }
+    let la = e[a * 18 + 1];
+    let lb = e[b * 18 + 1];
+    var n = la;
+    if lb < n {
+        n = lb;
+    }
+    for i in 0..n * 4 {
+        let x = e[a * 18 + 2 + i];
+        let y = e[b * 18 + 2 + i];
+        if x != y {
+            return x < y;
+        }
+    }
+    return la < lb;
+}
+
+// canon(pages, counts, c) written into key.w[1..]: per key, its distinct records in increasing
+// order; a live one (live_until >= c) is (0, r, 0, 0), a dead one (1, key, kind, run) where run
+// counts the runs of equal kind among the key's dead records (a live record ends a run). Then the
+// tuple of (count - min, sorted tokens) per page, sorted.
+pub fn canon(ch: &mut Chip, pages: &Pages, counts: &Counts, c: u32, key: &mut Key) {
+    ch.gen += 1;
+    let g = ch.gen;
+    ch.keys.clear();
+    for p in 0..ch.p {
+        for j in 0..pages.len[p] {
+            let r = pages.r[p * 4 + j];
+            let k = ch.rkid[r];
+            if ch.ks[k] != g {
+                ch.ks[k] = g;
+                ch.bn[k] = 0;
+                ch.keys.push(k);
+            }
+            if ch.rs[r] != g {
+                ch.rs[r] = g;
+                let b = ch.bn[k];
+                ch.bucket[k * 20 + b] = r;
+                ch.bn[k] = b + 1;
+            }
+        }
+    }
+    let ci = c as i32;
+    for t in 0..ch.keys.len() {
+        let k = ch.keys[t];
+        let base = k * 20;
+        let nb = ch.bn[k];
+        // sorted(s)
+        for i in 1..nb {
+            let x = ch.bucket[base + i];
+            var j = i;
+            while j > 0 && ch.bucket[base + j - 1] > x {
+                ch.bucket[base + j] = ch.bucket[base + j - 1];
+                j -= 1;
+            }
+            ch.bucket[base + j] = x;
+        }
+        var run = 0u32;
+        var prev = NONE;
+        for i in 0..nb {
+            let r = ch.bucket[base + i];
+            if ch.lu[r] >= ci {
+                ch.tok[r * 4] = 0;
+                ch.tok[r * 4 + 1] = r;
+                ch.tok[r * 4 + 2] = 0;
+                ch.tok[r * 4 + 3] = 0;
+                prev = NONE;
+            } else {
+                let kd = ch.rkind[r];
+                if kd != prev {
+                    run += 1;
+                    prev = kd;
+                }
+                ch.tok[r * 4] = 1;
+                ch.tok[r * 4 + 1] = ch.rkey[r];
+                ch.tok[r * 4 + 2] = kd;
+                ch.tok[r * 4 + 3] = run;
+            }
+        }
+    }
+    var mn = counts.c[0];
+    for p in 1..ch.p {
+        if counts.c[p] < mn {
+            mn = counts.c[p];
+        }
+    }
+    // the entries (ct - mn, tuple(sorted(tok[r] for r in pg))), 18 words each
+    var e = [0u32; 90];
+    var tt = [0u32; 16];
+    for p in 0..ch.p {
+        let l = pages.len[p];
+        for j in 0..l {
+            let r = pages.r[p * 4 + j];
+            for x in 0..4u32 {
+                tt[j * 4 + x] = ch.tok[r * 4 + x];
+            }
+        }
+        for i in 1..l {
+            var j = i;
+            while j > 0 && tok_less(&tt, j, j - 1) {
+                for x in 0..4u32 {
+                    let y = tt[j * 4 + x];
+                    tt[j * 4 + x] = tt[(j - 1) * 4 + x];
+                    tt[(j - 1) * 4 + x] = y;
+                }
+                j -= 1;
+            }
+        }
+        e[p * 18] = counts.c[p] - mn;
+        e[p * 18 + 1] = l;
+        for x in 0..l * 4 {
+            e[p * 18 + 2 + x] = tt[x];
+        }
+    }
+    // sorted(...) of the entries
+    var ord = [0u32, 1, 2, 3, 4];
+    for i in 1..ch.p {
+        let x = ord[i];
+        var j = i;
+        while j > 0 && page_less(&e, x, ord[j - 1]) {
+            ord[j] = ord[j - 1];
+            j -= 1;
+        }
+        ord[j] = x;
+    }
+    var at = 1u32;
+    for i in 0..ch.p {
+        let a = ord[i];
+        let l = e[a * 18 + 1];
+        for x in 0..2 + l * 4 {
+            key.w[at] = e[a * 18 + x];
+            at += 1;
+        }
+    }
+    while at < 96 {
+        key.w[at] = 0;
+        at += 1;
+    }
+}

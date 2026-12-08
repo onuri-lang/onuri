@@ -1,0 +1,110 @@
+// pkg::chip: the flash chip: P pages of S slots, each slot empty (0) or holding a record number,
+// and each page's erase count.
+use pkg::reader::Header;
+use pkg::records;
+use pkg::records::Records;
+
+pub const NONE: u32 = 4294967295;
+
+pub struct Chip {
+    p: u32,
+    s: u32,
+    w: u32,
+    slot: [u32; 20],
+    ec: [u32; 5],
+}
+
+pub fn new_chip(h: &Header) -> Chip {
+    return Chip { p: h.p, s: h.s, w: h.w, slot: [0u32; 20], ec: [0u32; 5] };
+}
+
+// The slots of page p in use (a page fills from slot 0 up).
+pub fn fill(c: &Chip, p: u32) -> u32 {
+    var n = 0u32;
+    while n < c.s && c.slot[p * c.s + n] != 0 {
+        n += 1;
+    }
+    return n;
+}
+
+// Writes record n into page p's next slot; returns its address.
+pub fn write(c: &mut Chip, p: u32, n: u32) -> u32 {
+    let a = p * c.s + fill(c, p);
+    c.slot[a] = n;
+    return a;
+}
+
+pub fn erase(c: &mut Chip, p: u32) {
+    for j in 0..c.s {
+        c.slot[p * c.s + j] = 0;
+    }
+    c.ec[p] += 1;
+}
+
+pub fn min_ec(c: &Chip) -> u32 {
+    var lo = NONE;
+    for p in 0..c.p {
+        if c.ec[p] < lo {
+            lo = c.ec[p];
+        }
+    }
+    return lo;
+}
+
+// The wear gap if page `extra` were erased once more (NONE: as it is).
+fn gap_with(c: &Chip, extra: u32) -> u32 {
+    var hi = 0u32;
+    var lo = NONE;
+    for p in 0..c.p {
+        var e = c.ec[p];
+        if p == extra {
+            e += 1;
+        }
+        if e > hi {
+            hi = e;
+        }
+        if e < lo {
+            lo = e;
+        }
+    }
+    return hi - lo;
+}
+
+pub fn gap(c: &Chip) -> u32 {
+    return gap_with(c, NONE);
+}
+
+pub fn can_erase(c: &Chip, p: u32) -> bool {
+    return gap_with(c, p) <= c.w;
+}
+
+// The first address holding record n, or NONE.
+pub fn find(c: &Chip, n: u32) -> u32 {
+    for a in 0..c.p * c.s {
+        if c.slot[a] == n {
+            return a;
+        }
+    }
+    return NONE;
+}
+
+// Does a slot outside page v hold record n?
+pub fn held_outside(c: &Chip, n: u32, v: u32) -> bool {
+    for a in 0..c.p * c.s {
+        if c.slot[a] == n && a / c.s != v {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Does any slot hold a record of key k?
+pub fn has_key(c: &Chip, r: &Records, k: u32) -> bool {
+    for a in 0..c.p * c.s {
+        let x = c.slot[a];
+        if x != 0 && records::key(r, x) == k {
+            return true;
+        }
+    }
+    return false;
+}

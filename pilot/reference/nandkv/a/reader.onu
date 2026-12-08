@@ -1,0 +1,78 @@
+// pkg::reader: the input words: the chip's header and the commands, with every key named by a
+// small id (0, 1, ... in order of first appearance) so the other modules can index arrays by it.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+
+pub const PUT: u32 = 1;
+pub const DEL: u32 = 2;
+pub const GET: u32 = 3;
+pub const SNAP: u32 = 4;
+pub const FREE: u32 = 5;
+pub const READ: u32 = 6;
+
+pub struct Header {
+    // Pages, slots per page, the largest wear gap, the most actions per command.
+    p: u32,
+    s: u32,
+    w: u32,
+    m: u32,
+}
+
+// One command. `key` is a key id (PUT, DEL, GET, READ); `snap` a snapshot number (FREE,
+// READ). A PUT's value never matters to the chip, so it is not kept.
+pub struct Cmd {
+    op: u32,
+    key: u32,
+    snap: u32,
+}
+
+pub struct Script {
+    head: Header,
+    cmds: Vec<Cmd>,
+    nkeys: u32,
+}
+
+fn key_id(ids: &mut Map<u32, u32>, k: u32) -> u32 {
+    match ids.get(&k) {
+        Some(x) => {
+            return x;
+        }
+        None => {}
+    }
+    let n = ids.len();
+    ids.insert(k, n);
+    return n;
+}
+
+fn operands(op: u32) -> u32 {
+    if op == PUT || op == READ {
+        return 2;
+    }
+    if op == SNAP {
+        return 0;
+    }
+    return 1;
+}
+
+pub fn read_script() -> Script {
+    let n = input_len();
+    let head = Header { p: input(0), s: input(1), w: input(2), m: input(3) };
+    var ids: Map<u32, u32> = Map::new();
+    var cmds: Vec<Cmd> = Vec::new();
+    var i = 4u32;
+    while i < n {
+        let op = input(i);
+        var c = Cmd { op: op, key: 0, snap: 0 };
+        if op == PUT || op == DEL || op == GET {
+            c.key = key_id(&mut ids, input(i + 1));
+        } else if op == FREE {
+            c.snap = input(i + 1);
+        } else if op == READ {
+            c.snap = input(i + 1);
+            c.key = key_id(&mut ids, input(i + 2));
+        }
+        cmds.push(c);
+        i += 1 + operands(op);
+    }
+    return Script { head: head, cmds: cmds, nkeys: ids.len() };
+}

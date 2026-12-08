@@ -1,0 +1,37 @@
+// pkg::commands: reading the command script from the input words (commands.py).
+use pkg::chip;
+
+// (number, opcode, operands); numbers count from 1. Unused operands are 0.
+pub struct Cmd {
+    num: u32,
+    op: u32,
+    a0: u32,
+    a1: u32,
+}
+
+// Fills `commands` from words[start..].
+pub fn parse_commands(words: &Vec<u32>, start: u32, commands: &mut Vec<Cmd>) {
+    var i = start;
+    var num = 0u32;
+    while i < words.len() {
+        let op = words[i];
+        num += 1;
+        var c = Cmd { num: num, op: op, a0: 0, a1: 0 };
+        var size = 0u32;
+        if op == 1 || op == 6 {
+            c.a0 = words[i + 1];
+            c.a1 = words[i + 2];
+            size = 3;
+        } else if op == 2 || op == 3 || op == 5 {
+            c.a0 = words[i + 1];
+            size = 2;
+        } else if op == 4 {
+            size = 1;
+        } else {
+            // unknown opcode
+            chip::fail();
+        }
+        commands.push(c);
+        i += size;
+    }
+}

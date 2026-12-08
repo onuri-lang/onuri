@@ -1,0 +1,117 @@
+// pkg::records: what the whole script says about every record before it runs. Record n is
+// written by command n: a value record for a PUT, a delete record for a DEL. `death[n]` is the
+// last command after which it is still needed (INF: to the end): a value record while the store
+// or a live snapshot holds it, a delete record until its key is next PUT.
+use pkg::reader;
+use pkg::reader::Cmd;
+use pkg::store;
+
+pub const INF: u32 = 1000000000;
+// How many commands ahead the planned writes are counted when deciding to clean.
+const LOOK: u32 = 3;
+
+pub struct Records {
+    isv: [bool; 128],
+    key: [u32; 128],
+    death: [u32; 128],
+    // 1 if command n writes a record: a PUT, or a DEL of a key some earlier PUT or DEL named.
+    writes: [u32; 128],
+}
+
+pub fn is_value(r: &Records, n: u32) -> bool {
+    return r.isv[n];
+}
+
+pub fn key(r: &Records, n: u32) -> u32 {
+    return r.key[n];
+}
+
+pub fn death(r: &Records, n: u32) -> u32 {
+    return r.death[n];
+}
+
+// The records written by commands num .. num + LOOK - 1 (none past the script's end).
+pub fn upcoming(r: &Records, num: u32) -> u32 {
+    var t = 0u32;
+    for c in num..num + LOOK {
+        t += r.writes[c];
+    }
+    return t;
+}
+
+// Runs the store over the script and records, after each command, every version the store or a
+// live snapshot holds as still needed then.
+fn value_deaths(r: &mut Records, cmds: &Vec<Cmd>, nkeys: u32) {
+    var st = store::new_store();
+    var named = [false; 128];
+    let nc = cmds.len();
+    for idx in 0..nc {
+        let c = cmds[idx];
+        let num = idx + 1;
+        if c.op == reader::PUT {
+            store::put(&mut st, c.key, num);
+            named[c.key] = true;
+            r.writes[num] = 1;
+        } else if c.op == reader::DEL {
+            if named[c.key] {
+                r.writes[num] = 1;
+            }
+            store::del(&mut st, c.key);
+            named[c.key] = true;
+        } else if c.op == reader::SNAP {
+            store::snap(&mut st);
+        } else if c.op == reader::FREE {
+            store::free(&mut st, c.snap);
+        }
+        for k in 0..nkeys {
+            mark(r, store::version(&st, k), num);
+        }
+        for s in 0..st.snaps.len() {
+            if st.snaps[s].live {
+                for k in 0..nkeys {
+                    mark(r, st.snaps[s].ver[k], num);
+                }
+            }
+        }
+    }
+    // Needed after the last command means needed to the end.
+    for n in 1..nc + 1 {
+        if r.death[n] == nc {
+            r.death[n] = INF;
+        }
+    }
+}
+
+fn mark(r: &mut Records, n: u32, num: u32) {
+    if n != 0 {
+        r.death[n] = num;
+    }
+}
+
+// A delete record dies at its key's next PUT.
+fn delete_deaths(r: &mut Records, cmds: &Vec<Cmd>) {
+    let nc = cmds.len();
+    for idx in 0..nc {
+        if cmds[idx].op == reader::DEL {
+            var d = INF;
+            for j in idx + 1..nc {
+                if cmds[j].op == reader::PUT && cmds[j].key == cmds[idx].key {
+                    d = j + 1;
+                    break;
+                }
+            }
+            r.death[idx + 1] = d;
+        }
+    }
+}
+
+pub fn build(cmds: &Vec<Cmd>, nkeys: u32) -> Records {
+    var r = Records { isv: [false; 128], key: [0u32; 128], death: [INF; 128], writes: [0u32; 128] };
+    for idx in 0..cmds.len() {
+        r.isv[idx + 1] = cmds[idx].op == reader::PUT;
+        r.key[idx + 1] = cmds[idx].key;
+    }
+    value_deaths(&mut r, cmds, nkeys);
+    delete_deaths(&mut r, cmds);
+    return r;
+}

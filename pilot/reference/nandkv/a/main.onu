@@ -1,0 +1,93 @@
+// nandkv, design O: a key-value store on a simulated flash chip. The whole script is read first,
+// so every record's lifetime is known; records are placed by expiry, pages are cleaned by
+// lookahead, and wear is kept ahead (see clean.onu and place.onu).
+use pkg::reader;
+use pkg::reader::Cmd;
+use pkg::records;
+use pkg::records::Records;
+use pkg::store;
+use pkg::store::Store;
+use pkg::chip;
+use pkg::chip::{Chip, NONE};
+use pkg::place;
+use pkg::clean;
+use pkg::clean::Cleaner;
+use pkg::report;
+
+// Runs command `num` itself, after its actions; returns its result (NONE also for "no record
+// written", "not there" and commands without a result), or None if the design is stuck.
+fn run_command(c: &mut Chip, st: &mut Store, r: &Records, cl: &Cleaner, cmd: Cmd, num: u32) -> Option<u32> {
+    if cmd.op == reader::PUT {
+        let a = place::write_record(c, r, cl.victim, num);
+        if a == NONE {
+            return None;
+        }
+        store::put(st, cmd.key, num);
+        return Some(a);
+    }
+    if cmd.op == reader::DEL {
+        store::del(st, cmd.key);
+        // a delete record only if some record of the key is still on the chip
+        if !chip::has_key(c, r, cmd.key) {
+            return Some(NONE);
+        }
+        let a = place::write_record(c, r, cl.victim, num);
+        if a == NONE {
+            return None;
+        }
+        return Some(a);
+    }
+    if cmd.op == reader::GET {
+        return Some(locate(c, store::version(st, cmd.key)));
+    }
+    if cmd.op == reader::READ {
+        return Some(locate(c, store::read(st, cmd.snap, cmd.key)));
+    }
+    if cmd.op == reader::SNAP {
+        store::snap(st);
+    } else {
+        store::free(st, cmd.snap);
+    }
+    return Some(NONE);
+}
+
+// The slot holding version n, or NONE for an absent key.
+fn locate(c: &Chip, n: u32) -> u32 {
+    if n == 0 {
+        return NONE;
+    }
+    return chip::find(c, n);
+}
+
+fn has_result(op: u32) -> bool {
+    return op != reader::SNAP && op != reader::FREE;
+}
+
+#[entry]
+fn main() {
+    let script = reader::read_script();
+    let r = records::build(&script.cmds, script.nkeys);
+    var c = chip::new_chip(&script.head);
+    var st = store::new_store();
+    var cl = clean::new_cleaner();
+    var acts = clean::new_acts();
+    for i in 0..script.cmds.len() {
+        let cmd = script.cmds[i];
+        let num = i + 1;
+        // where this design is stuck, the report just ends
+        if !clean::actions(&mut cl, &mut c, &st, &r, num, script.head.m, &mut acts) {
+            return;
+        }
+        report::actions(&acts);
+        match run_command(&mut c, &mut st, &r, &cl, cmd, num) {
+            Some(v) => {
+                if has_result(cmd.op) {
+                    report::result(v);
+                }
+            }
+            None => {
+                return;
+            }
+        }
+    }
+}
