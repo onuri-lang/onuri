@@ -70,6 +70,7 @@ fn task(name: &'static str, text: String) -> &'static Task {
         expected: echo_expected,
         trace: None,
         no_heap: false,
+        contract: None,
     }))
 }
 

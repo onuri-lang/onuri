@@ -640,6 +640,7 @@ static PROBE: onuri_interp::bench::Task = onuri_interp::bench::Task {
     expected: probe_expected,
     trace: None,
     no_heap: false,
+    contract: None,
 };
 
 #[test]
@@ -704,6 +705,7 @@ fn time_limits_come_from_the_text_and_apply_in_process() {
         expected: probe_expected,
         trace: None,
         no_heap: false,
+        contract: None,
     };
     assert!(limits(&ZERO).is_err());
 }

@@ -13,6 +13,7 @@ pub static TASK: Task = Task {
     expected,
     trace: Some(trace),
     no_heap: true,
+    contract: None,
 };
 
 fn cases(hidden: bool) -> Vec<Vec<u32>> {

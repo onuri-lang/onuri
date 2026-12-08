@@ -11,6 +11,7 @@ pub static TASK: Task = Task {
     expected,
     trace: None,
     no_heap: false,
+    contract: None,
 };
 
 /// Canonical codes for `lens` (DEFLATE order: by length, then by symbol); 0 = unused.

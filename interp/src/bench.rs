@@ -212,12 +212,29 @@ pub struct Task {
     /// The visible examples (the first two; they appear in `text`), then, if `hidden`, the
     /// hidden cases.
     pub cases: fn(hidden: bool) -> Vec<Vec<u32>>,
+    /// The output a case must give, byte for byte. For a contract-graded task (`contract`), the
+    /// example output the text shows for each visible case instead: one the contract accepts,
+    /// never compared against (the grader calls it on visible cases only, to check the text).
     pub expected: fn(&[u32]) -> Vec<u32>,
     /// The required order of outputs, opens, sends and closes, when the task checks it.
     pub trace: Option<fn(&[u32]) -> Trace>,
     /// Fail a run that uses the heap. Only for tasks whose text forbids it.
     pub no_heap: bool,
+    /// A contract-graded task (ADR-0056 decision 1, "shape B"): its outputs are checked by
+    /// this checker instead of compared with `expected`. `None` for every byte-match task.
+    pub contract: Option<&'static Contract>,
 }
+
+/// The checker of a contract-graded task (ADR-0056 decisions 1 and 6), and the first property
+/// an output violates. Both are defined with the checkers, in `bench-check`: only that crate
+/// can build a `Contract`, so every checker is compiled there, under its forbidden arithmetic
+/// lints and its overflow checks (decision 6 rule 4). Hidden tasks' checkers live in the
+/// harness, in a crate of the same pattern (ADR-0008 decision 2).
+pub use bench_check::{Contract, EXTERNAL_CHECKERS, Violation};
+
+/// The longest one check of a contract-graded case may take, in seconds (ADR-0056 decisions 1
+/// and 6): past it the case is a harness fault and the grade is held.
+pub const CHECK_LIMIT_SECS: u64 = 1;
 
 pub const BENCH: [&str; 10] = [
     "varint",
@@ -321,13 +338,36 @@ pub fn any_u32(rng: &mut Lcg) -> u32 {
 pub fn check_text(t: &Task) -> Result<(), String> {
     limits(t)?;
     let join = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
+    if t.contract.is_some() && (t.trace.is_some() || t.no_heap) {
+        // The grader checks only a contract task's outputs (ADR-0056 decision 1).
+        return Err(format!(
+            "{}: a contract-graded task cannot also check a trace or the heap",
+            t.name
+        ));
+    }
     for input in (t.cases)(false) {
-        let row = format!("| {} | {} |", join(&input), join(&(t.expected)(&input)));
+        let shown = (t.expected)(&input);
+        let row = format!("| {} | {} |", join(&input), join(&shown));
         if !t.text.contains(&row) {
             return Err(format!(
                 "{}: the text lacks the example row `{row}`",
                 t.name
             ));
+        }
+        // A contract task's example output must be one its checker accepts.
+        if let Some(c) = t.contract {
+            if shown.len() > c.max_output(input.len()) {
+                return Err(format!(
+                    "{}: the example output of `{row}` is longer than the contract allows",
+                    t.name
+                ));
+            }
+            if let Err(v) = c.check(&input, &shown) {
+                return Err(format!(
+                    "{}: the checker rejects the example row `{row}`: {v}",
+                    t.name
+                ));
+            }
         }
     }
     let words = t
@@ -377,6 +417,7 @@ const fn task(
         expected,
         trace: None,
         no_heap: false,
+        contract: None,
     }
 }
 

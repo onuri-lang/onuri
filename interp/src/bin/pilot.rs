@@ -2,6 +2,7 @@
 //!
 //!   pilot prompt <task> <lang> [--agentic]             the agent's first prompt
 //!   pilot grade <task> <lang> <file|dir> [--visible-only]   grade a submission
+//!   pilot regrade <task> <outputs> --checker-version <v>   check saved outputs again
 //!
 //! `<lang>` is one of `A`, `B`, `C`, `rust`, `python`, `ts`. `<task>.start` is a maintenance
 //! task's starting behaviour (for checking a starting program by hand). A directory is a program of
@@ -21,15 +22,29 @@
 //! 2 usage, an unreadable submission, or no isolation; 3 the grade passed its deadline
 //! (`pilot::GRADE_DEADLINE`, marked `"grade_timed_out": true` in both lines) or the grader met
 //! a fault of its own (`"harness_error": true`): a failure of the grader and not of the
-//! program (ADR-0042 decision 12).
+//! program (ADR-0042 decision 12); or, for a contract-graded task, the grade is held (`"held":
+//! true`: a checker faulted on a case, ADR-0056 decision 6).
+//!
+//! `regrade` (ADR-0056 decision 6) checks a contract-graded task's saved outputs (the file
+//! holding a grade's `"outputs"`) again under the checker built into this binary, which must be
+//! version `<v>`, without running any program. It prints the same two lines as `grade` (the
+//! stderr one with `"regraded": true` and `"checker_version"`), with the same exit statuses;
+//! 2 if the outputs cannot be checked again (another version, other cases, malformed).
 
 use std::process::ExitCode;
 
 use onuri_interp::bench::STAGE1;
 use onuri_interp::pilot::{
     BENCH, Lang, TASKS, TASKS2, grade_outcome, is_task, isolate_native_runs_checked,
-    isolate_onuri_runs_checked, prompt, prompt_agentic, run_case_if_child,
+    isolate_onuri_runs_checked, prompt, prompt_agentic, regrade_outcome, run_case_if_child,
 };
+
+// The public grader never has `bench-check`'s `external-checkers` (security re-review of #267):
+// with it, any crate of the build could build a contract outside `bench-check`'s rules.
+const _: () = assert!(
+    !onuri_interp::bench::EXTERNAL_CHECKERS,
+    "the public grader must not be built with bench-check's `external-checkers`"
+);
 
 /// Fix rounds of an agentic attempt (ADR-0010 decision 5).
 const ROUNDS: u32 = 5;
@@ -46,6 +61,9 @@ fn main() -> ExitCode {
         }
     }
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("regrade") {
+        return regrade(&args[2..]);
+    }
     let usage = || {
         eprintln!(
             "usage: pilot prompt <task> <A|B|C|rust|python|ts> [--agentic] | pilot grade <task> <A|B|C|rust|python|ts> <file|dir> [--visible-only]"
@@ -112,7 +130,7 @@ fn main() -> ExitCode {
                 Ok(r) => {
                     println!("{}", r.out);
                     eprintln!("{}", r.detail);
-                    if r.over_time || r.harness_error {
+                    if r.over_time || r.harness_error || r.held {
                         ExitCode::from(3)
                     } else if r.ok {
                         ExitCode::SUCCESS
@@ -127,5 +145,34 @@ fn main() -> ExitCode {
             }
         }
         _ => usage(),
+    }
+}
+
+/// `pilot regrade <task> <outputs> --checker-version <v>`.
+fn regrade(args: &[String]) -> ExitCode {
+    let [task, file, flag, version] = args else {
+        eprintln!("usage: pilot regrade <task> <outputs> --checker-version <v>");
+        return ExitCode::from(2);
+    };
+    if flag != "--checker-version" || !is_task(task) {
+        eprintln!("usage: pilot regrade <task> <outputs> --checker-version <v>");
+        return ExitCode::from(2);
+    }
+    match regrade_outcome(task, std::path::Path::new(file), version) {
+        Ok(r) => {
+            println!("{}", r.out);
+            eprintln!("{}", r.detail);
+            if r.held {
+                ExitCode::from(3)
+            } else if r.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(2)
+        }
     }
 }

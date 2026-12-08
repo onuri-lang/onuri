@@ -7,6 +7,10 @@ name = "a64-sim"
 version = "0.1.0"
 
 [[package]]
+name = "bench-check"
+version = "0.1.0"
+
+[[package]]
 name = "cg-a64"
 version = "0.1.0"
 dependencies = [
@@ -81,6 +85,7 @@ dependencies = [
 name = "onuri-interp"
 version = "0.1.0"
 dependencies = [
+ "bench-check",
  "cg-x64",
 ]
 

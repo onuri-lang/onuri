@@ -249,6 +249,231 @@ class Final(unittest.TestCase):
         self.assertEqual(fin["rounds_to_pass"], 2)
 
 
+HELD_LINE = ('{"compiled": true, "ok": false, "error": "a hidden test case could not be checked (a fault of '
+             'the harness, not a result of the program): the grade is held for a regrade", "held": true}')
+SAVED = "onuri-outputs 1\ntask t\nchecker v1\ncases hidden 3\ncase 0 0 ok 1 5\nend\n"
+
+
+def contract_detail(held=False, outputs=SAVED, **kw):
+    d = {"passed": 2, "total": 3, "detail": "checker fault: case 2: the checker panicked: x" if held else None,
+         "steps": [1, 2, 3], "flags": ["unsafe"], "checker_version": "v1", "outputs": outputs, **kw}
+    if held:
+        d["held_cases"] = [2]
+        d["held"] = True
+    return json.dumps(d)
+
+
+class ContractGrades(unittest.TestCase):
+    """ADR-0056 decision 6: a contract checker's fault holds the grade (neither a pass nor a
+    failure, never run again), every grade's outputs are saved next to the program it graded
+    (outside the agent's view), and `recheck` checks them again under the fixed checker."""
+
+    def setUp(self):
+        self.f = Final()
+        self.f.setUp()
+        self.attempt = self.f.attempt
+        self.real_recheck = sandbox.run_recheck_as
+
+    def tearDown(self):
+        sandbox.run_recheck_as = self.real_recheck
+        self.f.tearDown()
+
+    def test_a_held_grade_is_untallied_and_its_outputs_are_saved(self):
+        fin = self.f.final({"final": (HELD_LINE, contract_detail(held=True), 3)})
+        self.assertIsNone(fin["final_ok"])
+        self.assertTrue(fin["harness_failure"].startswith("final: held: a contract checker faulted"),
+                        fin["harness_failure"])
+        self.assertEqual(fin["held"], ["final", "first_try"])
+        self.assertIsNone(fin["final_failure_kind"])
+        # The outputs moved out of final.json into the grade's own directory.
+        self.assertNotIn("outputs", fin["final_detail"])
+        self.assertEqual(fin["final_detail"]["outputs_file"], "final/outputs.txt")
+        with open(os.path.join(self.attempt, "final", "outputs.txt")) as f:
+            self.assertEqual(f.read(), SAVED)
+
+    def test_a_note_before_the_stderr_line_does_not_lose_the_record(self):
+        # A candidate task's note comes first on the grader's stderr.
+        fin = self.f.final({"final": (HELD_LINE, "note: `t` is a candidate\n" + contract_detail(held=True), 3)})
+        self.assertEqual(fin["final_detail"]["outputs_file"], "final/outputs.txt")
+        self.assertEqual(fin["final_detail"]["held_cases"], [2])
+
+    def test_a_byte_match_grade_is_as_before(self):
+        fin = self.f.final({"final": (FAILED, '{"passed": 3, "total": 9, "detail": "x"}', 1)})
+        self.assertEqual(fin["held"], [])
+        self.assertNotIn("outputs_file", fin["final_detail"])
+        self.assertFalse(os.path.exists(os.path.join(self.attempt, "final", "outputs.txt")))
+
+    def test_a_forged_line_cannot_hold_the_grade(self):
+        # A held line before the grader's own: the program's failure, never no result.
+        fin = self.f.final({"final": (HELD_LINE + "\n" + FAILED, contract_detail(held=True), 1)})
+        self.assertIs(fin["final_ok"], False)
+        self.assertIsNone(fin["harness_failure"])
+        self.assertEqual(fin["held"], [])
+        fin = self.f.final({"final": (LATE + "\n" + FAILED, "", 1)})
+        self.assertIs(fin["final_ok"], False)
+
+    def test_held_only_with_exit_status_3(self):
+        # One line that claims a held grade with exit status 1 is no grade, never held.
+        fin = self.f.final({"final": (HELD_LINE, contract_detail(held=True), 1)})
+        self.assertIsNone(fin["final_ok"])
+        self.assertIn("claims a held grade with exit status 1", fin["harness_failure"])
+        self.assertEqual(fin["held"], [])
+
+    def test_a_rounds_stderr_keeps_no_outputs(self):
+        # Review of #267, V1: a fix round's outputs are kept once, in outputs.visible.txt.
+        d = os.path.join(self.attempt, "work", "solution")
+        self.assertTrue(os.path.isdir(d))
+        sandbox.run_grader = lambda attempt, sub, visible_only: (
+            '{"cases": "visible", "compiled": true, "ok": true, "passed": 3, "total": 3, "error": null}',
+            contract_detail(), 0)
+        sandbox.grade_round(self.attempt)
+        rd = os.path.join(self.attempt, "rounds", "1")
+        with open(os.path.join(rd, "stderr")) as f:
+            err = f.read()
+        self.assertNotIn("onuri-outputs", err)
+        self.assertEqual(json.loads(err)["outputs_file"], "rounds/1/outputs.visible.txt")
+        with open(os.path.join(rd, "outputs.visible.txt")) as f:
+            self.assertEqual(f.read(), SAVED)
+
+    def test_a_held_attempt_rechecked_to_wall_net_records_a_skipped_idle_regrade(self):
+        out = tempfile.mkdtemp(prefix="stage2-recheck-")
+        self.addCleanup(shutil.rmtree, out)
+        os.makedirs(os.path.join(out, "t.python"))
+        with open(os.path.join(out, "t.python", "final.json"), "w") as f:
+            json.dump({"final_ok": False, "first_try_ok": False, "held": [], "checker_version": "v2",
+                       "harness_failure": None, "final_failure_kind": "wall_net"}, f)
+        r = {"task": "t", "lang": "python", "dir": "t.python", "isolated": True, "final_ok": None,
+             "held": ["final"]}
+        summary = {"mode": "guard", "model": "m", "task_names": ["t"], "attempts": [r]}
+        with contextlib.redirect_stdout(io.StringIO()):
+            guard.recheck(summary, out, "t", "v2", os.path.join(out, "t.python", "final.json"), run=lambda d: None)
+        self.assertIs(r["final_ok"], False)
+        self.assertTrue(r["wall_net_regrade_skipped"])
+        self.assertIn("older checker version", r["wall_net_regrade_skipped_why"])
+
+    def test_mixed_checker_versions_are_not_tallied(self):
+        out = tempfile.mkdtemp(prefix="stage2-mixed-")
+        self.addCleanup(shutil.rmtree, out)
+        rs = [{"task": "t", "lang": "python", "attempt": n, "isolated": True, "final_ok": ok,
+               "checker_version": v, "kind": "public"}
+              for n, ok, v in ((1, True, "v1"), (2, False, "v2"), (3, True, "v2"))]
+        rs.append({"task": "u", "lang": "python", "attempt": 1, "isolated": True, "final_ok": True,
+                   "checker_version": "u1", "kind": "hidden"})
+        summary = {"mode": "mini_guard", "task_names": ["t", "u"]}
+        with contextlib.redirect_stdout(io.StringIO()):
+            guard.summarize(summary, rs, out, {})
+        self.assertEqual(summary["mixed_checker_versions"], {"t": ["v1", "v2"]})
+        self.assertEqual(summary["verdict"], "incomplete")
+        self.assertIn("checker versions differ", summary["verdict_text"])
+        self.assertEqual(sorted(summary["untallied"]), ["t.python.1", "t.python.2", "t.python.3"])
+        # Only public tasks' versions are public; hidden ones are in guard.json alone.
+        self.assertEqual(summary["public_summary"]["checker_versions"], {"t": ["v1", "v2"]})
+        self.assertEqual(summary["checker_versions"]["u"], ["u1"])
+        # The records themselves are kept as they were.
+        self.assertIs(summary["attempts"][0]["final_ok"], True)
+
+    def test_a_forged_line_saves_nothing(self):
+        # Two stdout lines: the program's failure, and its stderr is not the grader's record.
+        fin = self.f.final({"final": (OK + "\n" + OK, contract_detail(), 0)})
+        self.assertIs(fin["final_ok"], False)
+        self.assertFalse(os.path.exists(os.path.join(self.attempt, "final", "outputs.txt")))
+
+    def test_recheck_checks_the_saved_outputs_under_the_fixed_checker(self):
+        self.f.final({"final": (HELD_LINE, contract_detail(held=True), 3)})
+        calls = []
+
+        def fake(grader, task, outputs, version):
+            calls.append((grader, task, os.path.relpath(outputs, self.attempt), version))
+            return (OK, json.dumps({"passed": 3, "total": 3, "detail": None, "checker_version": version,
+                                    "regraded": True}), 0)
+        sandbox.run_recheck_as = fake
+        with contextlib.redirect_stdout(io.StringIO()):
+            sandbox.recheck_attempt(self.attempt, "v2", "/fixed/pilot")
+        with open(os.path.join(self.attempt, "final.json")) as f:
+            fin = json.load(f)
+        # One regrade of the one saved file (no rounds: the first try is the final grade).
+        self.assertEqual(calls, [("/fixed/pilot", "t", "final/outputs.txt", "v2")])
+        self.assertIs(fin["final_ok"], True)
+        self.assertIs(fin["first_try_ok"], True)
+        self.assertEqual(fin["held"], [])
+        self.assertIsNone(fin["harness_failure"])
+        self.assertEqual(fin["checker_version"], "v2")
+        self.assertEqual(fin["recheck"]["rechecked"], ["final", "first_try"])
+        # The run's own record stays; the checker's is new; the held grade is kept.
+        self.assertEqual(fin["final_detail"]["steps"], [1, 2, 3])
+        self.assertEqual(fin["final_detail"]["flags"], ["unsafe"])
+        self.assertNotIn("held_cases", fin["final_detail"])
+        self.assertIsNone(fin["final_before_recheck"]["final_ok"])
+
+    def test_a_recheck_that_fails_or_holds_again_stays_untallied(self):
+        self.f.final({"final": (HELD_LINE, contract_detail(held=True), 3)})
+        sandbox.run_recheck_as = lambda *a: ("", "this grader checks `t` with checker version `v1`, not `v2`", 2)
+        with contextlib.redirect_stdout(io.StringIO()):
+            sandbox.recheck_attempt(self.attempt, "v2")
+        with open(os.path.join(self.attempt, "final.json")) as f:
+            fin = json.load(f)
+        self.assertIsNone(fin["final_ok"])
+        self.assertIn("no grade (exit status 2)", fin["harness_failure"])
+        sandbox.run_recheck_as = lambda *a: (HELD_LINE, contract_detail(held=True, outputs=None), 3)
+        with contextlib.redirect_stdout(io.StringIO()):
+            sandbox.recheck_attempt(self.attempt, "v2")
+        with open(os.path.join(self.attempt, "final.json")) as f:
+            fin = json.load(f)
+        self.assertIsNone(fin["final_ok"])
+        self.assertEqual(fin["held"], ["final", "first_try"])
+
+    def test_a_grade_without_outputs_is_left_as_it_was(self):
+        self.f.final({"final": ('{"compiled": false, "ok": false, "error": "e"}', '{"detail": "e"}', 1)})
+        sandbox.run_recheck_as = lambda *a: self.fail("nothing to recheck")
+        with contextlib.redirect_stdout(io.StringIO()):
+            sandbox.recheck_attempt(self.attempt, "v2")
+        with open(os.path.join(self.attempt, "final.json")) as f:
+            fin = json.load(f)
+        self.assertIs(fin["final_ok"], False)
+        self.assertEqual(fin["recheck"]["skipped"], ["final", "first_try"])
+
+    def test_the_guard_holds_and_rechecks_every_attempt_of_the_task(self):
+        r_held = {"task": "t", "lang": "python", "dir": "t.python.1", "attempt": 1, "isolated": True,
+                  "final_ok": None, "held": ["final"], "harness_failure": "final: held: ..."}
+        r_pass = dict(r_held, dir="t.python.2", attempt=2, final_ok=True, held=[], harness_failure=None)
+        r_gone = dict(r_held, dir="t.python.3", attempt=3)
+        r_other = {"task": "u", "lang": "python", "dir": "u.python.1", "attempt": 1, "isolated": True,
+                   "final_ok": False}
+        results = [r_held, r_pass, r_gone, r_other]
+        self.assertTrue(guard.held(r_held) and not guard.held(r_pass))
+        mv = guard.mini_verdict(results)
+        self.assertEqual(mv["verdict"], "incomplete")
+        self.assertIn("held for a recheck under a fixed checker, not run again", mv["text"])
+        self.assertIn("t.python.1", mv["text"])
+        out = tempfile.mkdtemp(prefix="stage2-recheck-")
+        self.addCleanup(shutil.rmtree, out)
+        for name, ok in (("t.python.1", True), ("t.python.2", False)):
+            os.makedirs(os.path.join(out, name))
+            with open(os.path.join(out, name, "final.json"), "w") as f:
+                json.dump({"final_ok": ok, "first_try_ok": ok, "held": [], "checker_version": "v2",
+                           "harness_failure": None, "final_failure_kind": None if ok else "wrong_output"}, f)
+        summary = {"mode": "mini_guard", "task_names": ["t", "u"], "attempts": results}
+        grader = os.path.join(out, "pilot")
+        with open(grader, "w") as f:
+            f.write("x")
+        seen = []
+        with contextlib.redirect_stdout(io.StringIO()):
+            guard.recheck(summary, out, "t", "v2", grader, run=seen.append)
+        self.assertEqual(sorted(os.path.basename(d) for d in seen), ["t.python.1", "t.python.2"])
+        self.assertIs(r_held["final_ok"], True)
+        self.assertEqual(r_held["checker_version"], "v2")
+        self.assertIsNone(r_held["recheck_of"]["final_ok"])
+        # A passing attempt is checked again too, and fails under the fixed checker.
+        self.assertIs(r_pass["final_ok"], False)
+        # One that cannot be rechecked is no result.
+        self.assertIn("not rechecked under checker v2", r_gone["error"])
+        self.assertNotIn("recheck_of", r_other)
+        with open(os.path.join(out, "guard.json")) as f:
+            written = json.load(f)
+        self.assertEqual(written["rechecks"][0]["task"], "t")
+        self.assertEqual(written["untallied"], ["t.python.3"])
+
+
 class Verdict(unittest.TestCase):
     def attempt(self, task, final_ok, **kw):
         return {"task": task, "isolated": True, "final_ok": final_ok, **kw}

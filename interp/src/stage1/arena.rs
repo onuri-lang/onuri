@@ -11,6 +11,7 @@ pub static TASK: Task = Task {
     expected: arena,
     trace: None,
     no_heap: true,
+    contract: None,
 };
 
 const CELLS: usize = 64;

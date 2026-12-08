@@ -17,6 +17,32 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # Contract checkers (ADR-0056 decision 6 rule 4; security review of #267, V3): every
+      # checker is compiled in bench-check, which forbids unchecked integer arithmetic,
+      # panicking indexing and `as` casts, and has no `#[inline]`, `allow` or generic `pub fn`
+      # through which code could be codegened outside it.
+      - run: cargo clippy -p bench-check --all-targets --all-features -- -D warnings
+      - name: bench-check keeps its rules
+        run: |
+          bench-check/source-rules.sh
+          # The rules fire: each forbidden form, added to a copy of the crate, fails clippy or
+          # source-rules.sh.
+          bench-check/lint-canary.sh
+          # `external-checkers` is for the harness binary only: no crate of this repository
+          # enables it, and no build of the public grader has it.
+          if git ls-files '*Cargo.toml' | grep -v '^bench-check/Cargo.toml$' | xargs grep -n 'external-checkers'; then
+            echo "external-checkers is enabled by a crate of this repository"; exit 1
+          fi
+          if cargo tree --workspace -e features -i bench-check | grep -n 'external-checkers'; then
+            echo "external-checkers is on in this workspace's build"; exit 1
+          fi
+          if cargo build -q -p onuri-interp --bin pilot --features bench-check/external-checkers 2>/dev/null; then
+            echo "pilot builds with external-checkers"; exit 1
+          fi
+      # The grader is a release build: the contract tests, the wrapping-sum reproducer among
+      # them, must hold there too.
+      - run: cargo test --release -p onuri-interp --test contract
+      - run: cargo test --release -p bench-check --all-features
   native-x64:
     # Runs the cg-x64 tests that execute generated ELF binaries; they are
     # compiled only on Linux x86-64.

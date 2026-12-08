@@ -127,6 +127,7 @@ static OUTSIDE: Task = Task {
     expected: |i| i.iter().map(|x| x * 2).collect(),
     trace: None,
     no_heap: false,
+    contract: None,
 };
 
 #[test]

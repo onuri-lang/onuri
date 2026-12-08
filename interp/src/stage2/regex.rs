@@ -17,6 +17,7 @@ pub static TASK: Task = Task {
     expected,
     trace: None,
     no_heap: false,
+    contract: None,
 };
 
 /// The most input words a case has (the text's limit).
