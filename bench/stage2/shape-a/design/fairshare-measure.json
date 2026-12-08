@@ -1,0 +1,13 @@
+{"langs": {"rust": ["fairshare-rs/target/release/fairshare-proto"],
+           "python": ["python3", "fairshare.py"],
+           "ts": ["node", "fairshare.ts"]},
+ "empty": {"rust": ["fairshare-rs/target/release/empty"],
+           "python": ["python3", "-c", "pass"],
+           "ts": ["node", "-e", ""]},
+ "cases": {"heavy-1": "cases/fairshare-heavy-1.txt", "heavy-2": "cases/fairshare-heavy-2.txt",
+           "heavy-3": "cases/fairshare-heavy-3.txt", "medium-1": "cases/fairshare-medium-1.txt"},
+ "runs": [["ref", "heavy-1", 5, 0], ["ref", "heavy-2", 5, 0], ["ref", "heavy-3", 5, 0],
+          ["ref", "medium-1", 1, 0],
+          ["half", "medium-1", 1, 900], ["naive", "medium-1", 1, 900],
+          ["half", "heavy-1", 1, 60], ["naive", "heavy-1", 1, 60],
+          ["half", "heavy-2", 1, 60], ["naive", "heavy-2", 1, 60]]}

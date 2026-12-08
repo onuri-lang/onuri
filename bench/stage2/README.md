@@ -571,6 +571,12 @@ cases are not run.
 The 3 hidden build tasks and 2 hidden maintenance tasks follow the same shapes and rules;
 their names and content are only in the harness.
 
+### Shape A (ADR-0055)
+
+The design of the public shape-A candidate, `fairshare` (a text draft, its scale, the naive and
+half-measure forms, and prototype measurements against ADR-0055's two bars), is in
+[`shape-a/DESIGN.md`](shape-a/DESIGN.md). The hidden candidate's design is in the harness.
+
 ### Authoring a task (from the `minidb` template)
 
 1. The text: `pilot/tasks/<task>.md`. It requires the package (at least 4 files; 6 for the
