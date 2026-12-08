@@ -614,6 +614,22 @@ bench/stage2/guard.py --mini-guard --out RUN/mini-guard --model haiku \
 
 Cost: 6 attempts at about USD 0.06 each, so about USD 0.4.
 
+### Shape-A mini guard of 2026-12-08
+
+The mini guard ran on 2026-12-08, about 23:35 to 00:05: the smaller model (`haiku`), Python, 3
+attempts for each of the two shape-A candidates, up to 5 rounds. Graders built from onuri
+`c3eaa0d5bbad932ce722be787e620a2b25bd3443` and harness `b6dcd93b0d0a3b7d1beaa64a43d7508ca026aa5f`.
+
+**Verdict: `too_easy`** (5 or 6 of 6 pass; ADR-0055 decision 2 item 3). **6/6 passed**: the public
+task `fairshare` 3/3, and the hidden candidate 3/3 (records in the harness). 0 reruns, 0 runner
+errors, 0 harness failures, 0 flagged attempts; every attempt isolated. Hygiene: the 6 proxy logs
+show 24 allowed `api.anthropic.com:443` connections and 6 refused `example.com:443` (the isolation
+probe), nothing else; a search of 579 files of the run for the full token and for each of its 85
+24-byte pieces found 0 hits; the local token file was kept, by the maintainer's decision, until
+the benchmark phase ends. Cost: USD 0.1349 in total, against about USD 0.4 expected.
+
+Next step: shape B, per ADR-0053 decision 3 and ADR-0055 (pending the decision agent's decision).
+
 ### Authoring a task (from the `minidb` template)
 
 1. The text: `pilot/tasks/<task>.md`. It requires the package (at least 4 files; 6 for the
