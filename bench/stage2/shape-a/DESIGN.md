@@ -80,7 +80,9 @@ heavy shape).
   `drain`'s cost is the number of **turns taken before the last command's tick** (about the busy
   span × flows ÷ total weight), not the span itself. So every case has one of three shapes:
   - **small:** every size ≤ 10^6 units and every command tick ≤ 10^6; any weights and commands;
-  - **short-span large:** sizes up to 2^40 − 1, every command tick ≤ 10^6; any weights and
+  - **short-span large:** every command tick ≤ 10^6, and the total of all sizes either ≤ 10^6
+    or ≥ 2^39 (never in between, so a jump program that falls back to tick-by-tick stepping in
+    some edge state cannot fail only in Onuri); sizes up to 2^40 − 1; any weights and
     commands. `drain` is cheap here (at most 10^6 turns before the last command) and naive
     fails everywhere; the correctness cases with large sizes live here (risk 5);
   - **heavy:** sizes 2^39 to 2^40 − 1, command ticks spread over the whole `u32` range, **every
