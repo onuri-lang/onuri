@@ -884,6 +884,9 @@ pub fn grade_onuri(task: &str, cand: Candidate, files: &[(String, String)], hidd
 
 fn grade_onuri_in(task: &str, cand: Candidate, files: &[(String, String)], hidden: bool) -> Grade {
     let cs = cases(task, hidden);
+    if let Some(e) = bad_layout(files, Lang::Onuri(cand)) {
+        return not_compiled(cs.len(), e);
+    }
     let package = !(files.len() == 1 && files[0].0 == "main.onu");
     let mut meter = Meter::new(task, cs.len());
     let mut g = if let Some(exe) = CASE_RUNNER.get() {
@@ -2078,7 +2081,7 @@ pub fn grade_rust_files(task: &str, files: &[(String, String)], hidden: bool) ->
     let Some(src) = entry(files, "main.rs") else {
         return not_compiled(cs.len(), "the program has no `main.rs`".into());
     };
-    if let Some(e) = clashes(files, &["pilot_rt.rs"]) {
+    if let Some(e) = bad_layout(files, Lang::Rust) {
         return not_compiled(cs.len(), e);
     }
     let dir = match temp_dir_with(files) {
@@ -2236,8 +2239,12 @@ fn compile_step(c: std::process::Command, dir: &std::path::Path) -> Compiled {
     if !on_path(c.get_program()) {
         return Compiled::Harness(format!("`{program}` is not installed (not on PATH)"));
     }
-    let errors = dir.join(".pilot-compile-stderr");
-    let err = std::fs::File::create(&errors).expect("create the compile's stderr file");
+    let errors = dir.join(COMPILE_STDERR);
+    // [`bad_layout`] keeps the program's files off this name: an error here is the grader's.
+    let err = match std::fs::File::create(&errors) {
+        Ok(f) => f,
+        Err(e) => return Compiled::Harness(format!("cannot create {}: {e}", errors.display())),
+    };
     let mut child = limited(c, limits)
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -2270,16 +2277,71 @@ fn entry<'f>(files: &'f [(String, String)], name: &str) -> Option<&'f str> {
         .map(|(_, s)| s.as_str())
 }
 
-/// The error of a submission with a directory named like a file the grader adds next to it
-/// (`ours`: its runtime, `package.json`): the grader could not write that file, which was a
-/// panic, a fault of the harness the program chose (#223 item 3). It is the program's
-/// failure (not compiled).
-fn clashes(files: &[(String, String)], ours: &[&str]) -> Option<String> {
-    files.iter().find_map(|(f, _)| {
-        ours.iter()
-            .find(|o| f.strip_prefix(**o).is_some_and(|rest| rest.starts_with('/')))
-            .map(|o| format!("`{f}`: the grader adds a file `{o}`, so the program cannot have a directory of that name"))
-    })
+/// The longest relative name of a submission's file, in bytes: far below `PATH_MAX` (4096)
+/// under any temp dir the grader makes, so a name the program chose never fails the write
+/// (#223, review of #258, N1).
+const MAX_NAME_BYTES: usize = 1024;
+
+/// The file the compile or check step's stderr goes to, in the dir of the program's files.
+const COMPILE_STDERR: &str = ".pilot-compile-stderr";
+
+/// What the grader writes next to a native program's files: `COMPILE_STDERR`, and for Python
+/// and TypeScript (whose cases run in a copy of those files) the runtime, the cases' `results`
+/// and `stderr`, and TypeScript's `package.json`.
+fn grader_files(lang: Lang) -> &'static [&'static str] {
+    match lang {
+        Lang::Rust => &[COMPILE_STDERR, "pilot_rt.rs"],
+        Lang::Python => &[COMPILE_STDERR, "pilot_rt.py", "results", "stderr"],
+        Lang::Ts => &[
+            COMPILE_STDERR,
+            "pilot_rt.ts",
+            "package.json",
+            "results",
+            "stderr",
+        ],
+        Lang::Onuri(_) => &[],
+    }
+}
+
+/// The error of a submission whose file layout the grader cannot write as it is, checked once
+/// before anything is written; the program's failure (not compiled), never a fault of the
+/// grader the program chose (#223 item 3; security review of #258, B1, B2, N1). Before, each
+/// of these was a panic (exit 101) or `harness_error`:
+/// - a name that is not UTF-8: [`load_submission`] reads it with U+FFFD in its place, so two
+///   names can become one (a file `a\xff.py` and a directory `a\xfe.py/`). A name with U+FFFD
+///   is refused, whatever its bytes were;
+/// - a name that is a directory of another name (`a.py` and `a.py/b.py`), as only such a
+///   merge can give;
+/// - a directory named like a file the grader writes there ([`grader_files`]);
+/// - a name longer than [`MAX_NAME_BYTES`].
+fn bad_layout(files: &[(String, String)], lang: Lang) -> Option<String> {
+    let names: std::collections::HashSet<&str> = files.iter().map(|(f, _)| f.as_str()).collect();
+    let ours = grader_files(lang);
+    for (f, _) in files {
+        if f.contains('\u{FFFD}') {
+            return Some(format!(
+                "`{f}`: a file name must be UTF-8 (and not hold U+FFFD)"
+            ));
+        }
+        if f.len() > MAX_NAME_BYTES {
+            return Some(format!(
+                "a file name longer than {MAX_NAME_BYTES} bytes: `{}…`",
+                &f[..f.floor_char_boundary(64)]
+            ));
+        }
+        for (i, _) in f.match_indices('/') {
+            let dir = &f[..i];
+            if names.contains(dir) {
+                return Some(format!("`{dir}` is both a file and the directory of `{f}`"));
+            }
+            if ours.contains(&dir) {
+                return Some(format!(
+                    "`{f}`: the grader writes a file `{dir}` there, so the program cannot have a directory of that name"
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// Every file of a submission, for [`flag`].
@@ -2360,7 +2422,7 @@ pub fn grade_python_files(task: &str, sub: &[(String, String)], hidden: bool) ->
     if entry(sub, "main.py").is_none() {
         return not_compiled(cs.len(), "the program has no `main.py`".into());
     }
-    if let Some(e) = clashes(sub, &["pilot_rt.py"]) {
+    if let Some(e) = bad_layout(sub, Lang::Python) {
         return not_compiled(cs.len(), e);
     }
     let mut files: Vec<(&str, Vec<u8>)> = sub
@@ -2406,7 +2468,7 @@ pub fn grade_ts_files(task: &str, sub: &[(String, String)], hidden: bool) -> Gra
     if entry(sub, "main.ts").is_none() {
         return not_compiled(cs.len(), "the program has no `main.ts`".into());
     }
-    if let Some(e) = clashes(sub, &["pilot_rt.ts", "package.json"]) {
+    if let Some(e) = bad_layout(sub, Lang::Ts) {
         return not_compiled(cs.len(), e);
     }
     let mut files: Vec<(&str, Vec<u8>)> = sub
@@ -2613,8 +2675,12 @@ mod signal {
     } else {
         19
     };
-    /// Send `sig` to the process `pid` only; false if it was not sent.
+    /// Send `sig` to the process `pid` only, never to the grader itself or its parent;
+    /// false if it was not sent (review of #258, N2).
     pub fn send(pid: u32, sig: i32) -> bool {
+        if pid == std::process::id() || pid == std::os::unix::process::parent_id() {
+            return false;
+        }
         match i32::try_from(pid) {
             Ok(p) if p > 1 => kill(p, sig) == 0,
             _ => false,
