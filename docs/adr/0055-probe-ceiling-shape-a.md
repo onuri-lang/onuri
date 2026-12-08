@@ -148,7 +148,7 @@ Three fresh `opus` idea agents, each given the same brief without the others' an
 
 ## Amendment 1 (2026-12-08): the reference size rule for shape-A tasks
 
-Decided by: the decision agent (for Lumina), on the coordinator's brief, from the shape-A design (onuri #246 for the public candidate; the hidden one in the harness). No hidden name or figure is stated here.
+Decided by: the decision agent (for Lumina), on the coordinator's brief, from the shape-A design (onuri #246 for the public candidate; the hidden one in the harness). No hidden name, text, case or per-task result is stated here; the two length figures below describe the hidden reference's size, not its content.
 
 ### Why
 
@@ -166,14 +166,14 @@ Decided by: the decision agent (for Lumina), on the coordinator's brief, from th
 ### Decision
 
 - **For shape-A tasks**, the Onuri and Rust references need at least **500** code lines, not 600.
-- **No padding.** Only the commands the design names may carry the size, and no command may be added just to reach a line count.
+- **No padding.** Only the commands the design names may carry the size, and no command may be added just to reach a line count. The commands are those of the text drafts at onuri #246 (`bench/stage2/shape-a/DESIGN.md`, the draft's command list, at the commit that merges) and harness #22 (the text-draft note, likewise). The fallback commands that `DESIGN.md` "Risks" 1 lists for reaching 600 are not among them. A reference still below 500 code lines goes to the decision agent. The existing 500-code-line floor for maintenance starting programs (`MAINTENANCE_MIN_CODE`) is the same size.
 - **Comparability.** 500 is within about 20% of the smallest active build reference (610 lines), so the set stays comparable in size. The design's estimate of 550–650 lies inside that.
 - **Everything else is unchanged:** at least 6 files, the four languages, the variants and the other rules.
 - **The test.** `interp/tests/stage2.rs` gets a shape-A list with its own minimum of 500 (the builder of the first shape-A task adds it). Other tasks keep 600.
 
 **Why this option.** It is one constant for one class of tasks, and the easiest to revert. Requiring more commands would add exactly the transcribable load ADR-0053 showed does not separate the models. An open-ended exception would not keep the set comparable.
 
-**For the record.** A cold Opus run solved both candidates from the text drafts in about 7 minutes. The risk of a floor is low. The risk of a ceiling is real, and the mini guard (decision 2, item 3) decides it.
+**For the record.** A cold Opus run solved both candidates from the text drafts in a few minutes (the method seen in about a minute). The risk of a floor is low. The risk of a ceiling is real, and the mini guard (decision 2, item 3) decides it.
 
 ### To revert
 
