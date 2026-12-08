@@ -1381,7 +1381,10 @@ pub const STD_HEAP_OP_COST: u64 = 20;
 /// | any other method | 4 | |
 ///
 /// So `Map::get` of a `u32` key costs 6 + 8 + 90 = 104 steps (the interpreter: about 300
-/// instructions), and inserting into a `Vec<u32>` of `n` elements 4 + n/8.
+/// instructions), and inserting into a `Vec<u32>` of `n` elements 4 + n/8. `Map::remove` probes
+/// inline, then hashes each key its backward shift looks at and the entry that moves into the
+/// hole (#212): about 190 steps with a `u32` key (measured, with the caller's instructions),
+/// independent of the map's size.
 pub fn std_call_cost(name: &str) -> Option<u64> {
     let (ty, m) = match name.strip_prefix("@drop.") {
         Some(t) => (t, "drop"),

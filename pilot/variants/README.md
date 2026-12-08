@@ -331,6 +331,9 @@ case's steps to the reference's steps on that case.
 | `sched/rebuild` | pass, 12,410,144 (max 868,563; 9.5×) | pass 3.7 ms / 5 s | pass 23.6 ms / 50 s | pass 167.9 ms / 200 s |
 | `sched/worse2` | pass, 5,226,023 (max 941,005; 7.4×) | pass 5.8 ms / 5 s | pass 29.9 ms / 50 s | pass 152.9 ms / 200 s |
 
+After #212 (PR #248, 2026-12-08): `Map::remove` is O(1) expected, so four `rebuild` rows above now count fewer steps (limits unchanged, all still pass; the other rows are identical): `minidb/rebuild` 1,239,566 (max 133,313; 6.3×), `regex/rebuild` 2,458,022 (max 425,325, unchanged; 5.9×), `router/rebuild` 1,139,355 (max 71,798; 2.0×), `transport/rebuild` 1,820,638 (max 149,187; 1.2×). The rows above are kept as measured on 2026-12-07.
+
+
 ## The residual bias, both ways (ADR-0054 decision 1)
 
 **Passes in some native language, fails in Onuri: 1 of 21.** It now passes in **every** native

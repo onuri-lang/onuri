@@ -1,0 +1,12 @@
+core: 23,000 cases, 0 divergences
+full: 20000 cases, 0 divergences
+  statuses: {0: 56166, 1: 2727, 2: 601, 3: 10647, 4: 7673, 5: 1013, 6: 894, 7: 930, 8: 42315, 9: 1678, 10: 10578}
+  opcodes: {1: 58298, 2: 10767, 3: 10445, 4: 10676, 5: 10797, 6: 32231, 7: 2008}
+  cases with a jump: 11516; with a turn kept across a class switch: 837; held at the end: 5977; ending in error 1: 2727
+core mutant 'c = rem[f] // w[f]': 2625 of 5,000 diverge
+core mutant 'k = min(k, (T - now + tw - 1) // tw)': 3465 of 5,000 diverge
+core mutant 'elif s >= 1:': 3142 of 5,000 diverge
+full mutant 'k = min(k, fl["rem"] // fl["w"])': 223 of 5,000 diverge
+full mutant 'k = min(k, (T - self.now + tw - 1) // tw)': 616 of 5,000 diverge
+full mutant 'tw += 1': 2340 of 5,000 diverge
+OK

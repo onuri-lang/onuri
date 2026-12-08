@@ -419,6 +419,40 @@ or `timed_out` rather than `memory_limit` when the kernel kills the process. Run
 no other heavy jobs on the machine; a memory limit for native cases is a grader change of its
 own.
 
+### Probe of 2026-12-08
+
+The real probe ran on 2026-12-08, 08:54 to 11:40: 12 tasks (7 public, 5 hidden) x 4 languages,
+48 new attempts, the smaller model (`haiku`), up to 5 rounds, nothing reused. Graders built from
+onuri `ee1cf64a33180ab9c7ada9d733600f991742627c` and harness
+`ff2cbd0b105ad353372f891a6a309744768283de`.
+
+**Verdict: ceiling** (3 of 12 tasks can separate, fewer than 6; ADR-0053 decision 3: shape A).
+45 of 48 attempts passed. By language: Onuri 12/12, Rust 11/12, Python 10/12, TypeScript 12/12.
+The 3 failures are all `wrong_output`. 0 harness failures, 0 runner errors, 0 flagged attempts.
+Criterion 4c's worst-baseline rate (83.3%) was met under all three computations; the verdict stays
+ceiling. Cost: USD 2.96.
+
+Public tasks (final result after up to 5 rounds):
+
+| Task | Onuri | Rust | Python | TypeScript | Can separate |
+|---|---|---|---|---|---|
+| `minidb` | pass | pass | fail (`wrong_output`) | pass | yes |
+| `linker` | pass | pass | pass | pass | no |
+| `regex` | pass | pass | pass | pass | no |
+| `transport` | pass | pass | pass | pass | no |
+| `sched` | pass | pass | pass | pass | no |
+| `billing` | pass | pass | pass | pass | no |
+| `router` | pass | pass | pass | pass | no |
+
+5 hidden tasks: 2 separable; their per-task results are in the private harness.
+
+Token hygiene: the 48 proxy logs hold 192 allowed `api.anthropic.com:443` connections and 48
+refused `example.com:443` (the isolation probe); a search of 12,367 files for the full token and
+its 85 24-byte pieces found 0 hits; the token file was emptied after the run.
+
+What follows (ADR-0053 decision 3): the shape A fallback (ADR-0053), pending the decision agent's
+decision.
+
 ### Without `--probe`: the ceiling and floor guard (ADR-0010 decision 5, replaced)
 
 ```
@@ -536,6 +570,12 @@ cases are not run.
 
 The 3 hidden build tasks and 2 hidden maintenance tasks follow the same shapes and rules;
 their names and content are only in the harness.
+
+### Shape A (ADR-0055)
+
+The design of the public shape-A candidate, `fairshare` (a text draft, its scale, the naive and
+half-measure forms, and prototype measurements against ADR-0055's two bars), is in
+[`shape-a/DESIGN.md`](shape-a/DESIGN.md). The hidden candidate's design is in the harness.
 
 ### Authoring a task (from the `minidb` template)
 

@@ -1847,3 +1847,151 @@ fn no_item_but_the_extern_may_be_named_rand_seed() {
         }
     }
 }
+
+/// #212: `cg-x64/tests/oracle/coll_map_model.onu` (random inserts, removes, gets and
+/// `contains_key` on a `Map<u32, u32>` and a `Map<Pt, u32>`, growing and shrinking) gives exactly
+/// what a model of the documented semantics gives: insertion order, and `remove` moves the last
+/// entry into the hole (RFC-0007). With and without RFC-0013 §11.4's tight growth, which
+/// rebuilds the index table on every growth (small maps only). The backends run the same program in their oracle
+/// tests (`cg-x64/tests/oracle.rs`, `cg-a64/tests/oracle.rs`), natively with a random seed.
+#[test]
+fn map_operations_match_a_model() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../cg-x64/tests/oracle/coll_map_model.onu"
+    );
+    let src = std::fs::read_to_string(path).unwrap();
+    let mut cases: Vec<[u32; 3]> = vec![
+        [1, 600, 16],
+        [2, 900, 400],
+        [3, 800, 64],
+        [4, 300, 2000],
+        [5, 0, 8],
+        [6, 300, 1],
+    ];
+    let mut x = 0x2545_f491u32;
+    for _ in 0..6 {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        cases.push([x, 300 + x % 900, 1 + (x >> 12) % 700]);
+    }
+    for tight in [false, true] {
+        let m = if tight {
+            onuri_interp::front::borrowck::test_only_tight_growth(|| {
+                compile_with(&src, Candidate::A)
+            })
+        } else {
+            compile_with(&src, Candidate::A)
+        }
+        .unwrap_or_else(|d| panic!("{}", d.to_json()));
+        check(&m).unwrap_or_else(|e| panic!("{}", e[0].to_json()));
+        // Tight growth rebuilds the index on every insert of a new key, O(len) each: only the
+        // small maps.
+        for c in cases.iter().filter(|c| !tight || c[2] <= 64) {
+            let got = onuri_interp::interp::with_stack(|| {
+                let mut vm =
+                    Machine::new(&m, onuri_interp::host::TaskHost::new(c.to_vec())).unwrap();
+                vm.run_entry()
+                    .unwrap_or_else(|d| panic!("{c:?}: {}", d.to_json()));
+                vm.host.output
+            });
+            let want = map_model(c[0], c[1], c[2]);
+            assert_eq!(got.len(), want.len(), "{c:?} (tight growth: {tight})");
+            if let Some(at) = got.iter().zip(&want).position(|(a, b)| a != b) {
+                panic!(
+                    "{c:?} (tight growth: {tight}): output {at} is {}, the model gives {}",
+                    got[at], want[at]
+                );
+            }
+        }
+    }
+}
+
+/// `coll_map_model.onu`'s output from a model: a `Vec` of entries searched linearly, and
+/// `swap_remove` for `remove`.
+fn map_model(seed: u32, n: u32, space: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut m: Vec<(u32, u32)> = Vec::new();
+    let pos = |m: &Vec<(u32, u32)>, k: u32| m.iter().position(|e| e.0 == k);
+    let dump = |m: &Vec<(u32, u32)>, out: &mut Vec<u32>| {
+        out.push(m.len() as u32);
+        for e in m {
+            out.extend([e.0, e.1]);
+        }
+    };
+    let opt = |o: Option<u32>| o.map_or(0, |v| v + 1);
+    let mut x = seed | 1;
+    let space = space + 1;
+    for i in 0..n {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        let k = ((x >> 8) % space).wrapping_mul(2654435761);
+        let r = x & 15;
+        let kind = match ((i >> 8) % 3, r) {
+            (0, 0..10) | (1, 0..3) | (2, 0..6) => 0,
+            (0, 10..13) | (1, 3..13) | (2, 6..12) => 1,
+            _ => 2,
+        };
+        out.push(match kind {
+            0 => opt(match pos(&m, k) {
+                Some(p) => Some(std::mem::replace(&mut m[p].1, i)),
+                None => {
+                    m.push((k, i));
+                    None
+                }
+            }),
+            1 => opt(pos(&m, k).map(|p| m.swap_remove(p).1)),
+            _ if r == 15 => pos(&m, k).is_some() as u32,
+            _ => opt(pos(&m, k).map(|p| m[p].1)),
+        });
+        if i & 127 == 127 {
+            dump(&m, &mut out);
+        }
+    }
+    let hits = (0..space)
+        .filter(|j| pos(&m, j.wrapping_mul(2654435761)).is_some())
+        .count();
+    out.push(hits as u32);
+    dump(&m, &mut out);
+    m.clear();
+    for j in 0..space {
+        m.push((j, j));
+    }
+    out.push(space);
+    dump(&m, &mut out);
+    out.push(0);
+    out
+}
+
+/// #212: the steps of a `Map::remove` do not grow with the map (it used to rebuild the whole
+/// index, about 96 steps per entry), and `get` and `insert` cost what they cost before.
+#[test]
+fn map_remove_steps_do_not_grow_with_the_map() {
+    let src = "extern fn input(i: u32) -> u32;
+        #[entry] fn main() { let n = input(0); let mode = input(1);
+            var m: Map<u32, u32> = Map::new(); var i = 0u32;
+            while i < n { let _ = m.insert(i *% 2654435761, i); i = i + 1; }
+            i = 0;
+            while i < n { let k = i *% 2654435761;
+                if mode == 1 { let _ = m.remove(&k); } else if mode == 2 { let _ = m.get(&k); }
+                i = i + 1; } }";
+    let m = module(src);
+    let steps = |n: u32, mode: u32| {
+        onuri_interp::interp::with_stack(|| {
+            let mut vm =
+                Machine::new(&m, onuri_interp::host::TaskHost::new(vec![n, mode])).unwrap();
+            vm.step_limit = Some(u64::MAX);
+            vm.run_entry().unwrap();
+            vm.steps()
+        })
+    };
+    // Steps of one remove (or get), over the inserts and the loop.
+    let per = |n: u32, mode: u32| (steps(n, mode) - steps(n, 0)) / n as u64;
+    let (small, large) = (per(100, 1), per(1600, 1));
+    assert!(small < 400 && large < 400, "{small} {large}");
+    assert!(large * 10 < small * 13, "{small} {large}");
+    // Pinned: the counts of `insert` and `get` before #212.
+    assert_eq!((steps(2000, 0), steps(2000, 2)), (672_877, 887_750));
+}
