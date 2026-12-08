@@ -1,0 +1,10 @@
+# #251 item 2, a write: `set` loses its inner bounds check, and `set(&mut g, 0, 2, 8)`
+# writes `g.m[1][0]`.
+# expect access outside the array
+fn @set
+del 0 5
+fn @main
+del 0 39 2
+ins 0 39
+  %t33 = const u32 0
+  %t34 = const u32 2

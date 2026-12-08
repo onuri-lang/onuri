@@ -114,9 +114,10 @@
 //! - **A method's own shrinking store.** When a collection method stores a lower length into
 //!   its receiver, the element slots from the new length up to the old one are dead from that
 //!   instruction on, not only when the method returns. The one exception is a store of
-//!   exactly one less in a method that moves an element out ([`moves_out`]: `pop`, `truncate`,
-//!   `swap_remove`, `remove`): the slot at the new length is the element it is moving, and it
-//!   dies when the method returns or calls a destructor. Anywhere else (a `get`, an `insert`,
+//!   exactly one less in a method that moves an element out after lowering the length
+//!   ([`moves_out`]: `pop`, `truncate`; `remove` and `swap_remove` move first): the slot at
+//!   the new length is the element it is moving, and it dies when the method returns or
+//!   calls a destructor. Anywhere else (a `get`, an `insert`,
 //!   a `push` that stores a lower length) the slot dies at the store. A collection's drop glue
 //!   is watched the same way, with no exception: it never lowers the length of the value it
 //!   drops, so the elements it would drop after such a store are gone.
@@ -129,12 +130,17 @@
 //!   and written again).
 //! - **An address inside an array stays in it** (loan tracker; #222's review). `field.addr`
 //!   of an array field, and `elem.addr` from a pointer to an array that no bound covers yet,
-//!   tag their result with the array's slots (an array inside an array is no bound of its
-//!   own: lowering walks a nested array through the inner array's pointer), and every address
-//!   computed from that one (`elem.addr`, `field.addr`, a `borrow.*` marker) keeps the bound.
-//!   An access through it outside the array is a fault, also where the object goes on after
-//!   the array (a `FixedVec`'s `len`). Computing such an address is not: an empty view at the
-//!   end of an array points at the next field. A pointer loaded from memory starts unbounded.
+//!   tag their result with the array's slots, and every address computed from that one
+//!   (`elem.addr`, `field.addr`, a `borrow.*` marker) keeps the bound. An array inside an
+//!   array is its own bound only where the source indexes it (#251): an `elem.addr` to an
+//!   inner array with an index the function bounds-checks (`g.m[i]`). Lowering walks a nested
+//!   array with the inner array's pointer from an unchecked constant 0 (`[[0u16; 5]; 4]` is
+//!   filled by one loop of 20), and that walk keeps the outer bound. A reference parameter of
+//!   a source function keeps the bound of the address passed to it, and one of array type no
+//!   more than its own array ([`Dbg::narrow`]; #251). An access through a bounded address
+//!   outside its array is a fault, also where the object goes on after the array (a
+//!   `FixedVec`'s `len`). Computing such an address is not: an empty view at the end of an
+//!   array points at the next field. A pointer loaded from memory starts unbounded.
 //!
 //! Both models assume `&` gives no interior mutability: nothing may change memory a live `&`
 //! view covers. That holds for the subset the fuzzer generates (no `Atomic` behind `&`, no
@@ -149,8 +155,10 @@ use crate::ir::Func;
 /// lowering the length by one first (issue #201): only in these may a store of exactly one less
 /// leave the slot at the new length readable until the method returns or calls a destructor.
 /// In every other method, and in drop glue, any lower length kills every slot it uncovers.
+/// `remove` and `swap_remove` (of every collection) store the new length only after moving
+/// the element out, so they need no exemption (#251; #245's review).
 pub fn moves_out(f: &str) -> bool {
-    const MOVES_OUT: [&str; 4] = [".pop", ".truncate", ".swap_remove", ".remove"];
+    const MOVES_OUT: [&str; 2] = [".pop", ".truncate"];
     !f.starts_with("@drop.") && MOVES_OUT.iter().any(|m| f.ends_with(m))
 }
 
@@ -247,6 +255,10 @@ struct Tag {
     /// A marker's loan on a whole global, passed as the receiver of a generated collection
     /// method ([`Dbg::open`]): a write by another path does not invalidate it.
     open: bool,
+    /// Loan tracker: the array an address with this tag lies in, as an index into
+    /// [`Dbg::extents`] plus one (0: none). Kept in the tag, so a bound costs no entry of its
+    /// own per address computed (#251).
+    bound: u32,
 }
 
 /// The most tags one run makes; past it nothing new is tagged (the checks stay sound, they
@@ -300,10 +312,15 @@ pub(super) struct Dbg {
     /// kills the slots it uncovers at once. The flag: the function moves an element out, so a
     /// store of exactly one less leaves the slot at the new length to it ([`moves_out`]).
     pub recv_len: Vec<Option<(super::Val, usize, usize, bool)>>,
-    /// Loan tracker: the array each address computed by `elem.addr` from a pointer to an array
-    /// (and each address computed from such an address) lies in, by tag: (object, first slot,
-    /// end). An access through the tag outside it is a fault, also inside the same object.
-    bounds: HashMap<u32, (usize, usize, usize)>,
+    /// Loan tracker: the arrays addresses lie in (object, first slot, end), each once
+    /// (`extent_ix`); a tag names its own by [`Tag::bound`]. An access through the tag outside
+    /// it is a fault, also inside the same object. The list grows with the arrays bounded,
+    /// not with the addresses computed into them.
+    extents: Vec<(usize, usize, usize)>,
+    extent_ix: HashMap<(usize, usize, usize), u32>,
+    /// For each function run, the values it passes to a `bounds.check` as the index
+    /// ([`Dbg::index_checked`]).
+    checked: HashMap<String, HashSet<String>>,
     /// The resource types of the program: the struct each `#[drop]` function takes, and that
     /// function.
     pub res_types: HashMap<String, String>,
@@ -378,7 +395,7 @@ impl Dbg {
     /// Check one access to slot `i` of object `o` through a pointer with tag `tag`.
     pub fn check(&self, tag: u32, o: usize, i: usize, a: Access) -> Result<(), String> {
         if tag != 0
-            && let Some(&(bo, lo, hi)) = self.bounds.get(&tag)
+            && let Some((bo, lo, hi)) = self.bound_of(tag)
             && bo == o
             && !(lo..hi).contains(&i)
         {
@@ -648,6 +665,7 @@ impl Dbg {
             func,
             line: 0,
             open: false,
+            bound: 0,
         })?;
         if unique {
             self.live_unique.push(t);
@@ -682,6 +700,7 @@ impl Dbg {
             func,
             line: line as u32,
             open: false,
+            bound: 0,
         })
         .unwrap_or(parent)
     }
@@ -711,14 +730,38 @@ impl Dbg {
         self.dead.contains(&(o, i))
     }
 
+    /// The array an address with tag `t` lies in, if the loan tracker bounded it.
+    fn bound_of(&self, t: u32) -> Option<(usize, usize, usize)> {
+        match t {
+            0 => None,
+            _ => match self.tag(t).bound {
+                0 => None,
+                k => Some(self.extents[k as usize - 1]),
+            },
+        }
+    }
+
+    fn set_bound(&mut self, t: u32, b: (usize, usize, usize)) {
+        let k = match self.extent_ix.get(&b) {
+            Some(&k) => k,
+            None => {
+                self.extents.push(b);
+                let k = self.extents.len() as u32;
+                self.extent_ix.insert(b, k);
+                k
+            }
+        };
+        self.tags[t as usize - 1].bound = k;
+    }
+
     /// The address with tag `t` was computed from one with tag `parent` (`elem.addr`,
-    /// `field.addr`, a `borrow.*` marker); `array` is the array it is the start of or lies in
-    /// (object, first slot, end), if the instruction made one. `field.addr` of an array field
-    /// bounds its result to that field (`FixedVec`'s data, whose `len` follows), whatever its
-    /// parent's bound. `elem.addr` into an array keeps its parent's bound if it has one, and
-    /// takes the array's only if not: lowering steps through a nested array with the inner
-    /// array's pointer (`[[0u16; 5]; 4]` is filled by one loop of 20 over a `[u16; 5]`
-    /// pointer), so an array inside an array is no bound of its own.
+    /// `field.addr`, a `borrow.*` marker, a parameter's new tag); `array` is the array it is
+    /// the start of or lies in (object, first slot, end), if the instruction made one.
+    /// `field.addr` of an array field bounds its result to that field (`FixedVec`'s data, whose
+    /// `len` follows), whatever its parent's bound. `elem.addr` into an array keeps its
+    /// parent's bound if it has one, and takes the array's only if not: lowering steps through
+    /// a nested array with the inner array's pointer (`[[0u16; 5]; 4]` is filled by one loop
+    /// of 20 over a `[u16; 5]` pointer), so an inner array is bounded only by [`Dbg::narrow`].
     pub fn bound(
         &mut self,
         t: u32,
@@ -729,10 +772,49 @@ impl Dbg {
         if t == parent || t == 0 {
             return;
         }
-        let up = self.bounds.get(&parent).copied();
+        let up = self.bound_of(parent);
         if let Some(b) = if field { array.or(up) } else { up.or(array) } {
-            self.bounds.insert(t, b);
+            self.set_bound(t, b);
         }
+    }
+
+    /// Bound the address with tag `t` by `own`, the array it is known to point at, as well as
+    /// by the bound it has (#251): the tighter of the two. A reference parameter of array type
+    /// (`&[u32; 2]` into `g.m[0]`) keeps no more than its own array of the bound it inherits
+    /// (all of `g.m`), and an inner array indexed in the source (`g.m[i]`, its index checked)
+    /// no more than itself.
+    pub fn narrow(&mut self, t: u32, own: (usize, usize, usize)) {
+        if t == 0 {
+            return;
+        }
+        let b = match self.bound_of(t) {
+            Some((o, lo, hi)) if o == own.0 => {
+                let lo = lo.max(own.1);
+                (o, lo, hi.min(own.2).max(lo))
+            }
+            _ => own,
+        };
+        self.set_bound(t, b);
+    }
+
+    /// Whether `f` passes the value `i` to a `bounds.check` as its index: an `elem.addr` with
+    /// that index is the source's own indexing, not one of lowering's walks (#251; a repeat
+    /// literal `[[e; M]; N]` is filled through `elem.addr` with an unchecked constant 0, then
+    /// one flat loop). Found once per function.
+    pub fn index_checked(&mut self, f: &Func, i: &str) -> bool {
+        if !self.checked.contains_key(&f.name) {
+            let set = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter_map(|inst| match &inst.op {
+                    crate::ir::Op::BoundsCheck(i, _) => Some(i.clone()),
+                    _ => None,
+                })
+                .collect();
+            self.checked.insert(f.name.clone(), set);
+        }
+        self.checked[&f.name].contains(i)
     }
 
     /// The calls that made these `&mut` tags returned.

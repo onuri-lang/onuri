@@ -1,0 +1,10 @@
+# #251: `swap_remove` stores its new length before it moves the last element into the hole,
+# then copies that element from the slot the store uncovered. `swap_remove` is no longer
+# exempt from the one-less store rule.
+# on FixedVec<Res> cap 4
+# n 4
+fn @FixedVec<Conn, 4>.swap_remove
+del 2 0 2
+ins 0 9
+  %v90 = field.addr %v, 1
+  store %v90, %v7

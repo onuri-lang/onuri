@@ -1,0 +1,17 @@
+extern fn output(v: u32);
+// #251 item 1: a reference parameter keeps the array bound of the address passed to it.
+struct P { x: [u32; 4], y: u32 }
+struct G { m: [[u32; 2]; 3], tail: u32 }
+fn peek(s: &[u32], i: u32) -> u32 { return s[i]; }
+fn row(r: &[u32; 2], j: u32) -> u32 { return r[j]; }
+fn poke(s: &mut [u32], i: u32, v: u32) { s[i] = v; }
+#[entry] fn main() {
+    var p = P { x: [1, 2, 3, 4], y: 9 };
+    var g = G { m: [[1, 2], [3, 4], [5, 6]], tail: 9 };
+    output(peek(&p.x[0..4], 3));
+    output(peek(&g.m[0][0..2], 1));
+    output(row(&g.m[0], 1));
+    poke(&mut p.x[2..4], 1, 7);
+    output(p.x[3]);
+    output(p.y);
+}

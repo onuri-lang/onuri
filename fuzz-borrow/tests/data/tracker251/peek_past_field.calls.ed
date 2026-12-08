@@ -1,0 +1,10 @@
+# #251 item 1, the review's reproducer: `peek` loses its bounds check and is passed
+# `&p.x[0..4]` and index 4, which is `p.y`, the field after the array. The parameter's
+# new tag used to carry no bound, so this ran clean.
+# expect access outside the array
+fn @peek
+del 0 0
+fn @main
+del 0 69
+ins 0 69
+  %t58 = const u32 4

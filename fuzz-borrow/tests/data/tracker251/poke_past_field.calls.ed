@@ -1,0 +1,9 @@
+# #251 item 1, a write: `poke` loses its bounds check and writes index 2 of
+# `&mut p.x[2..4]`, which is `p.y`.
+# expect access outside the array
+fn @poke
+del 0 0
+fn @main
+del 0 113
+ins 0 113
+  %t93 = const u32 2

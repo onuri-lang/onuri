@@ -679,7 +679,7 @@ impl Memory {
                 },
                 None => 1,
             };
-            let (obj, idx, hi, parent) = match &args[k] {
+            let (obj, idx, hi, parent, array) = match &args[k] {
                 Val::Ptr {
                     loc: Loc::Obj { obj, idx, .. },
                     pointee,
@@ -690,10 +690,20 @@ impl Memory {
                     *idx,
                     idx.saturating_add(n.saturating_mul(slots(pointee))),
                     *tag,
+                    p.len.is_none() && matches!(**pointee, Ty::Array(..)),
                 ),
                 _ => continue,
             };
             if let Some(t) = d.new_tag(parent, p.unique, obj, idx, hi, &f.name) {
+                // #251: the parameter keeps the array bound of the address passed (a view of
+                // `p.x` may not reach `p.y`), and a reference to an array no more than that
+                // array.
+                if d.loans {
+                    d.bound(t, parent, None, false);
+                    if array {
+                        d.narrow(t, (obj, idx as usize, hi as usize));
+                    }
+                }
                 if let Val::Ptr { tag, .. } = &mut args[k] {
                     *tag = t;
                 }
@@ -1101,8 +1111,8 @@ impl Memory {
 
     /// Debug checks (issue #201): a collection method or drop glue stored the length `new` over
     /// `old` in its receiver `p`. The slots the length no longer covers are dead now. Only in a
-    /// method that moves an element out (`moves_out`: `pop`, `truncate`, `swap_remove`,
-    /// `remove`) does a store of exactly one less leave the slot at the new length to it.
+    /// method that moves an element out after lowering the length (`moves_out`: `pop`,
+    /// `truncate`) does a store of exactly one less leave the slot at the new length to it.
     fn dbg_shrunk(&mut self, p: &Val, old: usize, new: usize, moves_out: bool) {
         if old - new > 1 || !moves_out {
             self.dbg_coll_range(p, Some((new, old)));
@@ -2543,7 +2553,7 @@ impl<'m, H: Host> Machine<'m, H> {
                     Op::CallIndirect(p, a) => self.call_indirect(inst, p, a, &fr.env)?,
                     _ => self.step(inst, &fr.env)?,
                 };
-                let v = self.loan_result(inst, v, &fr.env);
+                let v = self.loan_result(f, inst, v, &fr.env);
                 if let Some(d) = &inst.dest {
                     fr.env.insert(d.as_str(), v);
                 }
@@ -2645,7 +2655,7 @@ impl<'m, H: Host> Machine<'m, H> {
     /// Loan tracker: the loan of an instruction's result. An address computed from a pointer
     /// is a loan derived from that pointer's; so is an owning pointer loaded through one (a
     /// pointer stored with a loan keeps it).
-    fn loan_result(&mut self, inst: &Inst, mut v: Val, env: &HashMap<&str, Val>) -> Val {
+    fn loan_result(&mut self, f: &Func, inst: &Inst, mut v: Val, env: &HashMap<&str, Val>) -> Val {
         if self.mem.dbg.is_none() {
             return v;
         }
@@ -2670,6 +2680,15 @@ impl<'m, H: Host> Machine<'m, H> {
             _ => None,
         };
         let field = matches!(inst.op, Op::FieldAddr(..));
+        // #251: `elem.addr` to an inner array with an index the source checked (`g.m[i]`) is
+        // bounded by that inner array too. Lowering's own walks into a nested array start
+        // with an unchecked constant index, and stay bounded by the outer array only.
+        let inner = match (&inst.op, &v) {
+            (Op::ElemAddr(..), Val::Ptr { pointee, .. }) if matches!(**pointee, Ty::Array(..)) => {
+                array_at(&mut self.tys, Some(&v))
+            }
+            _ => None,
+        };
         let Some(d) = self.mem.dbg.as_mut() else {
             return v;
         };
@@ -2678,6 +2697,12 @@ impl<'m, H: Host> Machine<'m, H> {
                 let parent = *tag;
                 *tag = d.derived(parent);
                 d.bound(*tag, parent, array, field);
+                if let (Some(own), Op::ElemAddr(_, i)) = (inner, &inst.op)
+                    && *tag != parent
+                    && d.index_checked(f, i)
+                {
+                    d.narrow(*tag, own);
+                }
             }
             (Op::Load(p), Val::Ptr { tag, .. }) if *tag == 0 => {
                 *tag = d.derived(env.get(p.as_str()).map_or(0, tag_of));
