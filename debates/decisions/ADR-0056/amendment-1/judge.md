@@ -18,10 +18,10 @@ ADR-0055 (decision 2 item 3), `bench/stage2/sandbox.py`, `interp/src/bench.rs`; 
 **The gate record is cited nowhere.** I found it on the coordinator's machine, outside both
 repositories: the four solver directories, the private bundles and the four subagent transcripts.
 What I checked there:
-- **Regrade.** I ran each final bundle against each solution. All four pass every case, with 2, 1,
-  1 and 1 visible-grade rounds used, as the amendment says.
+- **Regrade.** I ran each final bundle against each solution. All four pass every case, with the visible-grade rounds the amendment states for the public draft
+  [per-draft rounds of the hidden draft redacted by the coordinator, ADR-0008].
 - **Models and times.** The transcripts show the Opus and Haiku model ids. Their start and end
-  timestamps match "about 20 / 14 / 2 / 2 min".
+  timestamps match the amendment [per-solve times redacted by the coordinator, ADR-0008].
 - **Outside reads.** None of the Haiku solvers' tool calls touch a path outside its own directory.
   I found no read of the bundle, the checker, a repository or `~`.
 
@@ -77,7 +77,7 @@ not even be independent of the gate it confirms.
 
 **(iii) Is ≥1,000-case fuzz plus 3 mistakes enough?**
 - **Against coding slips: yes.** The two existing prototypes already exceed it by an order of
-  magnitude (onuri #262: 23,628 inputs, 0 divergences; harness #25: 15,000 inputs, 0 divergences).
+  magnitude (onuri #262: 23,628 inputs, 0 divergences; the hidden draft's fuzz is in the harness [size redacted by the coordinator, ADR-0008]).
   The 1,000 floor is low next to decision 2's 10,000, but on these drafts it is not the weak point.
 - **Against a misreading of the text: no.** That is the error count (i) names, and the fuzz cannot
   see it.
