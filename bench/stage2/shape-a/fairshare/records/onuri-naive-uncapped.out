@@ -1,0 +1,14 @@
+
+running 1 test
+case 0: 5248 steps (pass), cumulative 5248, 0 s
+case 1: 5838 steps (pass), cumulative 11086, 0 s
+case 2: 4209 steps (pass), cumulative 15295, 0 s
+case 3: 666 steps (pass), cumulative 15961, 0 s
+case 4: 1819 steps (pass), cumulative 17780, 0 s
+case 5: 715 steps (pass), cumulative 18495, 0 s
+test onuri_steps_uncapped has been running for over 60 seconds
+case 6: 7999981507 steps (not finished or wrong), cumulative 8000000002, 1253 s
+{"variant": "naive", "stopped_at_case": 6, "cumulative_steps": 8000000002, "stop_at": 8000000000, "wall_s": 1253}
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 1253.44s
+

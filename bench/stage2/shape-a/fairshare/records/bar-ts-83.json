@@ -1,0 +1,20 @@
+{
+ "task": "fairshare",
+ "variant": "naive",
+ "lang": "ts",
+ "limit_s": 1000.0,
+ "load_start": 2.01,
+ "start": "2026-12-08T14:47:55+0900",
+ "passed": 0,
+ "total": 1,
+ "failure": [
+  83,
+  "cpu_limit"
+ ],
+ "max_case_cpu_us": 999983475,
+ "per_case_cpu_us": {
+  "83": 999983475
+ },
+ "grade_wall_s": 1000.1,
+ "load_end": 3.1
+}

@@ -1,0 +1,4 @@
+{"variant": "naive", "cases": 6500, "divergences": 0, "max_steps": 109465}
+{"variant": "half", "cases": 6500, "divergences": 0, "max_steps": 106183}
+{"variant": "drain", "cases": 6500, "divergences": 0, "max_steps": 107527}
+{"variant": "drain", "cases": 200, "divergences": 0, "max_steps": 95413386}

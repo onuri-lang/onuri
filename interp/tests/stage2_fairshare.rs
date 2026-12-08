@@ -76,6 +76,10 @@ fn the_cases_meet_the_shape_rule() {
             heavy += 1;
             let (_, counts) = fairshare::play(c, Form::Whole);
             assert!(counts.turns_before_last >= HEAVY_TURNS);
+            println!(
+                "heavy case: {} turns before its last command",
+                counts.turns_before_last
+            );
         }
     }
     assert!(heavy >= 2, "{heavy} heavy cases");
@@ -84,7 +88,7 @@ fn the_cases_meet_the_shape_rule() {
 /// The native per-case CPU limits the text states (ADR-0054 decision 2, amendment 6): the
 /// smallest grid value at least 3.44 times the largest recorded `S + 1000 × (C − S)`
 /// (`bench/stage2/shape-a/fairshare/RECORD.md`): Rust, Python, TypeScript.
-const NATIVE_LIMITS: (u64, u64, u64) = (2, 50, 200);
+const NATIVE_LIMITS: (u64, u64, u64) = (5, 100, 200);
 
 #[test]
 fn the_text_states_the_measured_limits() {
