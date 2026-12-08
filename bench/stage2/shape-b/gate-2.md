@@ -20,10 +20,17 @@ record is in the harness.
 | Solver | Final grade | `grade` runs | Time | Approach (as reported) |
 |---|---|---|---|---|
 | Opus (a) | **40/40** | 2 | about 33 min | beam search over copy-then-erase plans, with retries; it warned that inputs it cannot solve would take about 40 s each |
-| Haiku (b) | **38/40: failed** | — | — | greedy cleaning that kept about 2 free slots; it got stuck with `W` = 1 and with pinned snapshots, and suspected so itself |
+| Haiku (b) | **38/40: failed** (cases 25 and 33: "no room on the chip") | 1 | about 7 min (414 s) | greedy cleaning keeping about 2 free slots; the least-worn page as the victim when the wear gap is at its limit; copies only the needed records (current versions, snapshot versions, delete records that hide older records). It got stuck with `W` = 1 and with pinned snapshots, and suspected so itself |
+
+**The programs** are kept as they were graded: [`gate-2/programs/nandkv-opus/`](gate-2/programs/nandkv-opus/)
+(6 files, 440 code lines) and [`gate-2/programs/nandkv-haiku/`](gate-2/programs/nandkv-haiku/)
+(6 files, 260 code lines). Round 1's `lower` programs are in
+[`gate-1/programs/`](gate-1/programs/): Opus 911 code lines, Haiku 528, both 40/40.
 
 **Verdict: `nandkv` passes the ADR-0056 gate.** Opus solved it and Haiku failed on final
-success. Neither approach report names a single textbook method.
+success. Neither approach report names a single textbook method: Opus's is a search over plans,
+and Haiku's is a greedy cleaning policy. The decision agent reads these reports under amendment
+1.
 
 ## A risk for ADR-0054's limits
 
