@@ -4,6 +4,7 @@
 - **Date:** 2026-12-03
 - **Decided by:** the coordinator, under ADR-0007 principle 4 (the measurement lane's design questions settle by the principles: separation must come from fitness for AI authors, not from tricks). The hidden-task side is recorded in `onuri-lang/harness` (`docs/adr/0001-stage-2-harder-tasks.md`), which names what this public record may not.
 - **Amends:** ADR-0010 decision 5 (task shape, time limits). ADR-0010's guard, protocol, statistics and budget are unchanged.
+- **Corrected by:** #213 (documentation only, 2026-12-08, no charge or count changed): see "Correction (2026-12-08, #213)" after decision 6.
 - **Implements:** ADR-0016 decision 4 (redesign the build tasks after the ceiling).
 
 ## Context
@@ -95,6 +96,16 @@ The first budget counted every IR instruction the interpreter ran, std code incl
 - The interpreter's std itself stays as slow as it was (real time); that is tracked as a known hole: issue #136 (ADR-0007 principle 2). The fixed costs only decide what the budget charges.
 
 To revert: in `interp/src/interp.rs`, count every instruction again (`meter` without the `std` branch, `std_call_cost` returning `None`, no `charge_moved`), and set the budgets back from the per-instruction counts of the references (`print_onuri_reference_steps`). The deadline and the timeout rule can stay.
+
+### Correction (2026-12-08, #213)
+
+Documentation only: no charged cost and no step count changed, and no decision is made here. The independent check of 2026-12-07 (`docs/status/step-cost-check-2026-12-07.md`) found that some derived figures in decisions 2 and 6 differ from what the meter charges, which `interp::std_call_cost`'s doc comment now states in full. The decision text above is left as accepted; read it with these corrections:
+
+- **`push`/`try_push` (decision 6, "3"):** a `Vec`'s `push` and `try_push` also call `grow` (4) and store two words, so they are charged 3 + 4 + 2/8 = 7.25. `pop` and a `FixedVec`'s `push` are 3.
+- **`Vec::insert` ("4 + n/8"):** a `Vec`'s `insert` also calls `grow`: 4 + 4, and every element shifted stores the element and the loop counter of the generated `range` (a stack slot), (w + 1)/8 step for a w-word element, so 8 + n/4 for a `Vec<u32>`. `remove` has no `grow`: 4 + n/4.
+- **`hash` ("1 compression and 3 finalization rounds"):** SipHash-1-3 of one 64-bit word is 5 rounds of 14 ALU operations (the message block, the length block and 3 finalization rounds: 70), plus about 20 of set-up and XORs. 90 stands; the count of rounds in the text was 4.
+- **`Map::insert`:** of a new key it hashes twice (`find`, then `place`): about 204 without growth and about 310 to 375 amortised (it depends on where the number of inserts falls between growths). Compiled code hashes once.
+- **Deadline (decisions 2 and 6, "every 2^20 instructions"):** since ADR-0042 decision 3 the clock is read every 2^20 units of instructions plus work.
 
 ## Consequences
 
