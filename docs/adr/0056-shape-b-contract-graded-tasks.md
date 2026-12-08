@@ -163,3 +163,51 @@ This answers the security concern of the fresh judge (`debates/decisions/ADR-005
 - **Decisions 1 and 2:** restore ADR-0053 decision 3's fallback B as its option B describes it: its own grader PR, two designs per task, mutation survival, a differential checker fuzz, and no gate. The 4b revision is not the revert.
 - **Decision 3:** ADR-0055 decision 3's set returns: 4 maintenance tasks, 4 current build tasks by the SHA-256 rule, and 4 shape-A tasks.
 - **Decision 4:** drop the stop rule. Shape C or later is then open, by a new ADR.
+
+## Amendment 1 (2026-12-09): the first gate results, and the direction of the redesigns
+
+Decided by: the decision agent (for Lumina), on the coordinator's brief.
+- Revised once after the judge's refutation (`debates/decisions/ADR-0056/amendment-1/judge.md`). Refuted again (`judge2.md@7af9a15`), and settled by an idea round.
+- The first version's pull request (#263) was closed: its text named a hidden draft's method and per-task results, against ADR-0008 decision 2.
+- The public candidate is `lower` (#262). Everything about the hidden slot (its draft, its gate results, the gate record) is in the harness (harness #25, where the coordinator commits the gate record). No hidden name, method or per-task result is stated here.
+
+### The gate's record (public slot)
+
+- **The scaffold:**
+  - Claude Code subagents, with Bash and file tools;
+  - a fresh copied directory holding only the task text and a `grade` wrapper (visible cases, at most 5 runs, counted outside the directory);
+  - the transcripts were searched for outside reads, and none was found.
+- **`lower`:** Opus passed every case in 2 grade runs. Haiku passed every case on its first grade. The slot is rejected in the "Haiku passed" direction.
+- **The hidden slot's result** is recorded in the harness.
+
+### What it says
+
+- **About the drafts.** The public draft's difficulty was one insight into a known method, and the smaller model has that knowledge. Shape B's bet is self-consistency over a long contract (decision 1), and such drafts do not test it.
+- **About shape B.** A warning sign, not the fifth ceiling. Only a mini guard's "too easy" counts as that (decision 4).
+- **About the scaffold, as far as is known.** Both use the same model, on Claude Code, with tools and up to 5 visible-case grades. The gate's prompt was not the benchmark's, and their relative strength is not measured. **From now on, the gate's Haiku gets the benchmark's prompt.**
+
+### Decision
+
+1. **A redesign per slot, in a changed direction.**
+   - **The direction:** a long contract with many interacting obligations and no single known method or reduction. The hard part is meeting all of them consistently: state, invariants that span commands, and properties that constrain one another.
+   - **The hidden slot's redesign** must not reuse the rejected draft or its method.
+   - **It counts as new only if it can be checked.** After the gate, each solver (Opus and Haiku) writes a short approach report, and the decision agent reads them. The redesign counts as the new direction only if neither report names a single textbook method or reduction as the solution. If a report does, the slot uses its second redesign.
+2. **When the second redesign is skipped or spent.** If a new-direction redesign is also rejected because Haiku passed, the slot's last draft goes to the mini guard (decision 2), and the remaining redesign is not used. A rejection because the draft is too hard (Opus failed) keeps the second redesign.
+3. **No cheap mini guard** (settled by an idea round; see below). A draft that goes to the mini guard is authored in full first, as decision 2 says: four references, the Rust checker, mutations, the fuzz, and review. Until its mini guard runs, the slot is marked "suspected easy (pre-filter)", which is not a verdict.
+4. **The stop rule is unchanged.** Only a mini guard's "too easy", graded by an authored Rust checker, counts as the fifth ceiling.
+
+**The idea round** (after the second refutation, `debates/decisions/ADR-0056/amendment-1/judge2.md@7af9a15`): three fresh `opus` agents, each given the same brief without the others' answers.
+- **All three chose (A):** drop the cheap mini guard, and author in full before any mini guard.
+- **The reason they gave:** the unsafe error is a false "too easy", and a lenient checker causes it. Under (A), only the trusted Rust checker, with its mutations, its fuzz of at least 10,000 cases and its review, can confirm one. And no new instrument enters the grader's isolation.
+- **(B), the cheap instrument with a pre-tested second checker and a security review,** would build new surface inside the grading boundary only to save authoring time. It stays available by a later ADR if mini guards become frequent.
+- **(A) is also the most revertible option standing.** It builds nothing.
+
+**Why.** The redesign tests the bet that the first drafts did not test, and its direction is checked through the solvers' reports. A "too easy" that ends a shape rests only on a fully authored checker.
+
+**The gate record** is committed in the harness by the design agent (harness #25). This amendment cites it as `document-id@commit` once that commit exists. Until then, the record is the coordinator's.
+
+### To revert
+
+- Restore decision 2 as written: up to two redesigns per slot, whatever the direction. Full authoring before any mini guard is already decision 2's rule.
+- Drop the direction rule.
+
