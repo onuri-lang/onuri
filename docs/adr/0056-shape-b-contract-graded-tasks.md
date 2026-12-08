@@ -213,41 +213,60 @@ Decided by: the decision agent (for Lumina), on the coordinator's brief.
 
 ## Amendment 2 (2026-12-09): `nandkv`'s scale and case set before authoring, and a fresh gate
 
-Decided by: the decision agent (for Lumina), on the coordinator's brief, from the independent design review of `nandkv` (#262, `https://github.com/onuri-lang/onuri/pull/262#issuecomment-7524906384`). `nandkv` is the public slot's redesign.
+Decided by: the decision agent (for Lumina), on the coordinator's brief, from the independent design review of `nandkv` (#262, `https://github.com/onuri-lang/onuri/pull/262#issuecomment-7524906384`). `nandkv` is the public slot's redesign. Revised once after the judge's refutation (`debates/decisions/ADR-0056/amendment-2/judge.md@b029a65`).
 
 ### Why
 
-**F1, speed.** The Opus gate program (a beam search, a plausible primary-model solution) takes 4.1 s of Python CPU over the 40 cases. That is about 160 times the reference. By ADR-0054's calibration (about 9·10^8 Onuri steps for 2.69 s of Python CPU), it is about 1.4·10^9 steps against the 1.6·10^9 pool. That breaks decision 5's rule that every plausible design stays at least 10× under the pool. A search-style solution could fail only in Onuri.
+**F1, speed.** The Opus gate program (a beam search, a plausible primary-model solution) takes 4.1 s of Python CPU over the 40 cases. That is about 160 times the reference. By one calibration point of ADR-0054 (about 9·10^8 Onuri steps for 2.69 s of Python CPU), it would be about 1.4·10^9 steps against the 1.6·10^9 pool. That conversion can be wrong by more than 10× either way: Python's list copies run at C speed, while Onuri pays per element. So only an Onuri measurement can settle decision 5's 10× rule.
 
-**F2, output length.** The 256-word output cap ties the cases to the reference design's economy:
-- graded cases reach 240 and 225 words;
-- a valid design that spends about 6 more MOVEs fails on length alone;
-- the second reference design (O) has not been run against the cap.
+**F2, output length.** The 256-word output cap ties the cases to the reference design's economy. Graded cases reach 240 words, and the second reference design (O) has not been run against the cap.
+
+**The gate's separating cases.** Haiku failed case 25 (`P S W M` = 3 3 3 4, 4 SNAPs) and case 33 (4 4 2 2, 1 SNAP). Neither has `W` = 1. Haiku passed the `W` = 1 case with 6 SNAPs. A rescale that is blind to this could ease exactly the cases that separated.
 
 ### Decision
 
-1. **The scale is fixed before authoring**, by the design agent, under two acceptance rules.
-   - **Speed.** Every program the gate produced that passes the checker, and both reference designs, must take at most 0.48 s of Python CPU over all graded cases, measured as the review measured it. That is 1.6·10^8 steps, a tenth of the pool, by the same calibration. In authoring, the Onuri port of the search-style middle form is measured in steps, and it must be at most 1.6·10^8 for the whole grade. That measurement, not the conversion, decides.
-   - **Output length.** A case is admitted only if both reference designs, G and O (O prototyped now), fit in at most 192 words. The record gives the smallest headroom in the set.
-   - **How.** The designer may reduce the case count, the script lengths, the chip size or the action budget per command. It must keep the case families the gate's Haiku failed (one erase per command with pinned snapshots), at sizes that meet both rules, and not drop them.
-   - The two gate programs are kept under `pilot/variants/nandkv/gate/`, where authoring grades them under the limits, and their real times on the graded cases are recorded.
-2. **The slot goes through the gate again.** The scale is stated in the text, so the solvers would see a different task.
-   - **Re-gate:** fresh Opus and Haiku cold solves, with the benchmark prompt (amendment 1).
-   - **Why, rather than regrading the old programs:** a smaller scale could plausibly make the task easier for Haiku. Its failures were on large cases near the cap, which the length rule may shrink.
-   - **The outcome follows amendment 1:**
+1. **The scale is fixed before the re-gate, by an Onuri measurement.**
+   - **Before the re-gate,** a builder ports the Opus gate program's search (or an equivalent search-style middle form) to Onuri and measures its steps on the candidate case set.
+   - **The scale is fixed when:**
+     - that port takes at most 1.6·10^8 steps for the whole grade;
+     - design G and design O pass the output-length rule (item 2).
+   - **The Python bar** (at most 0.48 s of CPU over the graded cases) is a screen only. Where it and the Onuri count disagree, the Onuri count wins.
+   - **A later breach in authoring:** a measured plausible design over 1.6·10^8 steps. The scale then shrinks, and the slot is re-gated once more, outside the redesign count. A second such breach comes to the decision agent.
+   - The two gate programs are kept under `pilot/variants/nandkv/gate/`, and their real times on the graded cases are recorded.
+2. **Output length, and the separating family kept by parameters.**
+   - **General rule:** a case is admitted only if both designs fit in at most 192 words.
+   - **The family** is defined by parameters taken from cases 25 and 33, never by re-running the old Haiku program as a filter:
+     - `P` ≤ 4;
+     - `M` ≤ `S` + 1;
+     - at least one SNAP whose snapshot is live while cleaning runs.
+
+     The designer may replace it with a sharper predicate, if shown to separate the 2 failures from the 20 passes.
+   - **How many.** The admitted set holds at least 4 such cases, and at least 10% of the set. Each case's membership is recorded.
+   - **If the family cannot meet the 192-word rule,** its cases use a smaller headroom of their own: both designs fit in at most 224 words. That leaves 32 words, above the review's 6 extra MOVEs. If even that fails, the slot comes to the decision agent before the re-gate.
+   - `gate-2.md` corrects its "`W` = 1" description (item 6).
+3. **The slot goes through the gate again,** because the scale is stated in the text.
+   - **The re-gate:** fresh Opus and Haiku cold solves, with the benchmark prompt.
+   - **Outcomes:**
      - Haiku fails and Opus passes: authoring goes ahead;
-     - Haiku passes: no second redesign, and the slot is authored in full for the mini guard;
-     - Opus fails: the second redesign is kept.
-3. **F3, size.** The Rust and Onuri references use whichever of designs G and O is the natural larger one. If neither reaches 500 code lines without padding, the case comes back to the decision agent before review.
-4. **F4, wording.**
-   - Rule 1 reads "before this command" instead of "so far".
+     - Opus fails: the second redesign is kept (amendment 1).
+4. **A Haiku pass after this scale cut gives the slot its second redesign back.** It does not count as amendment 1's "Haiku passes", so there is no mini guard and no possible fifth ceiling from it.
+   - **Why.** The draft did separate at the scale it was gated at, so a pass after the cut may be an artifact of the cut. A false "too easy" that ends shape B is the error to avoid.
+   - The slot is then redesigned once more in amendment 1's direction, and that redesign is its last.
+5. **F3, size.** The Rust and Onuri references use whichever of designs G and O is the natural larger one. If neither reaches 500 code lines without padding, the case comes back to the decision agent before review.
+6. **F4 and F5, wording and record.**
+   - Rule 1 reads "before this command".
    - The text says that for a DEL of an absent key, either NONE or a delete record is accepted.
-   - The redundant "every slot after it is empty too" may stay.
    - Authoring fills the limits section and the examples.
-5. **F5, record.** `gate-2.md` fills in Haiku's grade runs and time, or says why they are unknown. It also notes the thin margin: 38/40, both failures in one family.
+   - `gate-2.md` fills in Haiku's grade runs and time, or says why they are unknown, and notes the thin margin: 38/40, with both failures in the family above.
+
+**Cost:**
+- The Onuri port and its measurement: about one builder session.
+- The re-gate: two cold solves, within the Max plan.
+- A possible extra re-gate after a breach: the same again.
 
 ### To revert
 
-- Drop the two acceptance rules: the scale stays as drafted, and the cap stays at 256 words without headroom.
-- Drop the re-gate: authoring follows the first gate's result.
-
+- **Items 1 and 2:** drop the Onuri measurement, the length rule and the family rule. The scale stays as drafted, and the cap stays at 256 words.
+- **Items 3 and 4:** authoring follows the first gate's result, with no re-gate, and a later Haiku pass counts under amendment 1 as written.
+- **Item 5:** the references' design is left to the authors, and the 500-line rule is checked at review.
+- **Item 6:** the wording points stay as the review left them.
