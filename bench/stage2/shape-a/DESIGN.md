@@ -76,13 +76,22 @@ heavy shape).
 - **Visible and ordinary cases:** small sizes, so every rule is checkable by hand and a
   naive program passes them. That is the point of shape A: the fix rounds run only the
   visible cases, which the naive program passes, and the heavy hidden cases fail it.
-- **The case generator's span rule** (from the review of #246; see the `drain` form below).
-  Every case is one of two shapes: **small** (every size ≤ 10^6 units and every command tick
-  ≤ 10^6) or **heavy** (sizes 2^39 to 2^40 − 1 and command ticks spread over the whole `u32`
-  range, a span above 2^31). No case has large sizes with a command span between about 10^6 and
-  2^31 ticks: there the `drain` form's cost, which is linear in the command span, would land in
-  the band where it passes natively and fails only in Onuri. The grader's model asserts the
-  rule on every case (`within`, or a test over `cases`).
+- **The case generator's shape rule** (from the reviews of #246; see the `drain` form below).
+  `drain`'s cost is the number of **turns taken before the last command's tick** (about the busy
+  span × flows ÷ total weight), not the span itself. So every case has one of three shapes:
+  - **small:** every size ≤ 10^6 units and every command tick ≤ 10^6; any weights and commands;
+  - **short-span large:** sizes up to 2^40 − 1, every command tick ≤ 10^6; any weights and
+    commands. `drain` is cheap here (at most 10^6 turns before the last command) and naive
+    fails everywhere; the correctness cases with large sizes live here (risk 5);
+  - **heavy:** sizes 2^39 to 2^40 − 1, command ticks spread over the whole `u32` range, **every
+    weight 1–3, from OPEN and from WEIGHT alike, and no HOLD**; and, asserted, **at least 10^9
+    turns taken before the last command's tick**. The grader's model counts that exactly with
+    its efficient form: between two events, each pass applied is one turn per flow in the line,
+    plus the turns run one by one.
+
+  No case has large sizes, a command span above 10^6 and fewer than 10^9 turns before its last
+  command: there `drain` could pass natively and fail only in Onuri. The grader's model asserts
+  the rule on every case (`within`, or a test over `cases`).
 
 ### The efficient idea (for the authors; never in the text)
 
@@ -105,7 +114,7 @@ the passes; the prototypes check it against the tick-by-tick form on 23,000 core
 |---|---|---|
 | **naive** (the text transcribed) | one tick at a time, every tick from 0 | ≥ the units sent: 2.6–2.7·10^13 loop turns |
 | **half** (the natural improvement) | one turn at a time (a turn's units at once), idle stretches skipped | ≥ the turns: 1.5–1.8·10^13 loop turns |
-| **drain** (middle form; found by the review of #246) | turn by turn up to the last command, whole passes only in the final run-on | about 2.1–2.3·10^9 turns: linear in the command span, not in the sizes |
+| **drain** (middle form; found by the review of #246) | turn by turn up to the last command, whole passes only in the final run-on | about 2.1–2.3·10^9 turns: the turns taken before the last command, not the sizes |
 | **efficient** | whole passes at once | about 10^4 operations |
 
 Further forms, each as slow as naive or half, or wrong: one pass at a time (O(k) per pass, as
@@ -113,7 +122,7 @@ many passes as units ÷ `W`); ticks skipped only while the link is idle; a short
 single flow is left; a fluid or proportional finish-time formula (wrong output); a jump to the
 next finish assuming equal weights (wrong output: the cases mix weights). The `drain` form is
 the exception: it is about 10^4 times cheaper than naive and half, because it pays only for
-the span of the command ticks.
+the turns taken before the last command.
 
 **`drain`, per language** (measured on `heavy32-1..3`, `design/results-fairshare-drain*.json`):
 
@@ -127,7 +136,7 @@ the span of the command ticks.
 On the heavy shape `drain` fails in Onuri, Rust and Python and passes in TypeScript: not an
 Onuri-only failure, but it passes in a native language and fails in Onuri, so it goes on
 ADR-0054's bias list. **The reference authors write `drain` in all four languages and grade it
-as a recorded half-measure** (ADR-0055 decision 2). The span rule above keeps it out of the
+as a recorded half-measure** (ADR-0055 decision 2). The shape rule above keeps it out of the
 band where it would fail only in Onuri.
 
 ### Prototype numbers
@@ -207,7 +216,7 @@ a few dozen steps), far below `G`. The reference authors measure it.
   once the cumulative count passes 8·10^9 steps**; the record says it was stopped there and
   gives the count at the stop (the run cannot end: about 10^13 steps per heavy case).
 - **Recorded half-measures to write and grade in all four languages:** `half` and `drain`.
-- **The case generator's span rule** (above), asserted by the grader's model.
+- **The case generator's shape rule** (above), asserted by the grader's model.
 
 ### Risks and open points for the next step
 
@@ -238,7 +247,9 @@ a few dozen steps), far below `G`. The reference authors measure it.
    order of the line after a jump, a turn kept across a class switch, a WEIGHT that changes
    only later turns, or a CANCEL of the flow holding a turn, wrong (all covered by
    `fairshare_full.py`'s cross-check; the authors' own fuzz of at least 10,000 cases must reach
-   them too). That is a
+   them too). The cases that catch a wrong jump by output use the **short-span large** shape
+   (large sizes, weights of any size, classes, HOLD; command ticks ≤ 10^6); heavy cases mix
+   weights only among 1–3 (the shape rule). That is a
    correctness failure on hidden cases, which separates the models just as well; the cases must
    include short heavy-shaped cases (few flows, large sizes, mixed weights and classes) so that a
    wrong jump is caught by output, not only by time.
