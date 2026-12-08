@@ -1,0 +1,272 @@
+# ADR-0056: Shape A was too easy: shape B, contract-graded tasks, with a gate before authoring
+
+- **Status:** Accepted on merge. Revised once after the judge's refutation (`debates/decisions/ADR-0056/judge.md@ca9ecaf`), whose cure is adopted.
+- **Date:** 2026-12-09
+- **Decided by:** the decision agent (for Lumina), CONSTITUTION 6.7, under ADR-0044 decision 2 rules 2, 4 and 5. Prompt: `onuri-lang/harness` `agents/decision/AGENT.md@1b7ef8a`. Lumina's word on this case: none since ADR-0044. The coordinator's brief relays that Fable-model usage is to be reduced and progress is reported in percent.
+- **Applies:** ADR-0053 decision 3 and ADR-0055 decision 2, item 3 ("too easy" → shape B).
+- **Amends:** ADR-0055 decision 3: the full run's set becomes the 4 maintenance tasks and 8 shape-B build tasks.
+- **Sources:**
+  - the mini-guard record (2026-12-08, about 23:35–00:05; `onuri@c3eaa0d`, `harness@b6dcd93`), held outside the repository because it names the hidden candidate;
+  - onuri #246 and #249 (the public candidate `fairshare`);
+  - ADR-0010, ADR-0053, ADR-0054, ADR-0055.
+
+  No hidden name, text or per-task result is stated here (ADR-0008 decision 2).
+
+## Context
+
+- **The mini guard:** the smaller model, Python, 3 attempts on each of the two shape-A candidates. **Verdict: too easy, 6/6 pass.** The ordinary and flagged-fail verdicts agree. 0 reruns, 0 runner errors, 0 harness failures, 0 flags.
+- **Both candidates met every bar of ADR-0055 decision 2:** each naive form fails in every language. So the smaller model wrote the efficient algorithm each time.
+- **A cold Opus solve** had found each method within about a minute, and noted that the texts' scale paragraph cued the method. A stated scale tells a capable reader which complexity is needed, and from there the structure is standard knowledge.
+- **The fourth ceiling.** The earlier three were 8/8, 2/2 and 45/48 (ADR-0055). Rules spelled out in the text, and complexity under a stated scale, have both failed to separate the models.
+
+## Decision
+
+Decided by: the decision agent (for Lumina).
+
+### 1. Shape B, defined
+
+**A contract-graded task** states a contract: the properties every valid output must have. It does not fix one output.
+- The program chooses its own construction: a schedule, an assignment, an encoding, a plan, a layout.
+- The grader checks the contract as a relation `R(input, output)`. It does not compare bytes against a reference.
+- Where the contract asks for the best output, the text asks the program to print a **certificate** that the grader can check cheaply, for example a lower bound or a dual solution that matches the cost. Then optimality is checked too, without the grader solving the problem.
+- **Consistency relations between commands** are part of the contract where the task has commands. For example, what a later query reports must agree with what earlier commands produced, under the stated rules.
+
+**What makes it hard.** It is not scale and not a list of rules to transcribe. The author must design a construction and keep all of its own choices consistent with a long, precise contract. Each obligation is stated, but the procedure that meets them all at once is not.
+
+**The grader mode** (`interp`, one pull request, with its own review):
+- **A checker per task.** A task in `bench::STAGE2` may give `check: fn(&[u32], &[u32]) -> Result<(), String>` instead of `expected`. The grader runs the program on each case exactly as now, then calls `check(input, output)`.
+- **The checker is trusted code in the grader,** written in Rust. It is deterministic: no clock, no randomness, no state between cases. It never sees which language or attempt it checks, so its verdict depends only on the input and the output.
+- **It is bounded.** Every checker runs in time polynomial in the input (at most 256 words) and is tested to finish each case within 1 s.
+- **Checker quality is part of authoring** (decision 2): the references are accepted, wrong outputs are rejected, and the checker is fuzzed differentially.
+- **The checker never panics.** It returns `Err` for every malformed output, and a panic on any authoring input fails a test. In a run, a checker panic or a check over 1 s is a harness failure. The checker is then fixed under review, and the attempt is graded again from its saved output. It is never dropped, and it is never tallied as a pass.
+- **Hidden checkers and prototypes live only in `onuri-lang/harness`** (`bench-hidden`). The public grader-mode PR carries the mode and public checkers only (ADR-0008 decision 2).
+- **ADR-0054 is unchanged.** Onuri's step pool and the native CPU, memory and stack limits apply to the program's run; the checker runs after it, in the grader. Native limits come from the references by amendment 6's rule.
+- **The scale stays small enough that no limit binds on a correct design.** Every reference design and every plausible middle form must pass Onuri's pool with at least 10× margin, and pass the native limits. Shape B separates by correctness, not by speed.
+- **`pilot`'s output.** A case's output is still `u32` words, and the failure report names the first violated property (`check`'s `Err`). Visible cases show that reason to the agent in fix rounds, as `wrong output` does now.
+
+**Why it should separate the models, honestly: it is a bet.**
+- **Evidence against the alternatives:** four ceilings show that the smaller model transcribes stated procedures and recalls standard algorithms reliably.
+- **The argument:** a contract task has no procedure to transcribe and no single known algorithm to recall. The author must design, and then keep its own design consistent with every obligation. Self-consistency over a long design is where smaller models are known to slip.
+- **What is not known:** no measurement shows it for these models. The gate below tests it before most of the cost is spent.
+
+### 2. The gate before authoring, then the mini guard
+
+1. **A design agent** (one Opus run) drafts two shape-B candidates, one public and one hidden. Each comes with its text and a prototype checker in Python.
+   - The text states no method and no complexity hint. Any scale given is only the input format's.
+2. **The cold-solve gate,** on the drafts, before any reference is authored:
+   - **(a) A fresh Opus agent** solves each draft from the text alone. It must pass the prototype checker on every case; that is the floor check. Its time to a passing program, and any cue it names in the text, are recorded.
+   - **(b) A fresh smaller-model agent** (Haiku, through Claude Code, not the benchmark harness) solves each draft from the text alone, in Python, with up to 5 rounds against the visible cases.
+     - It runs in a fresh directory that holds only the text and a `grade` wrapper. The wrapper counts the rounds and runs the prototype checker. The design notes and the checker's source are not readable from there, and the record says how this was ensured.
+     - The record states its scaffold: the subagent type, the tools, the turn cap, and how rounds were counted.
+     - **It is a pre-filter only.** It is not the benchmark's agent, so it never ends a shape by itself (decision 4).
+   - **A candidate passes the gate** only if (a) passes and (b) fails final success on the prototype checker. A candidate that (b) passes is too easy and goes back to the design agent. One that (a) fails is too hard and goes back as well.
+   - **At most two redesigns per slot.** After that, the slot comes to the decision agent with the direction of each rejection:
+     - **Rejected by (a):** the draft was too hard. That is a floor and says nothing about 4b.
+     - **Rejected only by (b):** the last draft is authored anyway and goes through the mini guard before anything else is decided.
+   - A cold Opus solve that finds the method in about a minute is recorded as a warning sign. It does not fail a candidate alone, because the primary model has to be able to solve the task.
+3. **Authoring** of each candidate that passes the gate, in parallel with the grader mode:
+   - the checker in Rust, tested to accept two references of **different designs** in each language and to reject at least 3 wrong outputs of distinct kinds, among them "valid format, wrong property";
+   - references in four languages, written by fresh agents from the text alone;
+   - differential fuzzing of the checker against a brute-force checker on small inputs (at least 10,000, 0 divergences):
+     - **What the fuzz feeds,** for each input: the references' outputs, and corrupted ones. The corruptions include random words, single-word edits, swapped parts, invalid certificates, and certificates whose bound misses the cost by 1.
+     - **The brute force** decides the relation and the optimum by enumeration, never from the certificate.
+   - each reference's 3 plausible mistakes (ADR-0008 decision 1) fail under the checker in every language;
+   - **middle forms:**
+     - the design agent lists the plausible ones, and the independent review must try to add one;
+     - every program written in the gate or in authoring that passes the checker is also graded under the limits, and the result is recorded;
+   - ADR-0054's limits and bias list;
+   - the zero-flag test;
+   - independent review.
+4. **The mini guard,** as ADR-0055 decision 2 item 3: the smaller model, Python, 3 attempts per candidate. **Too easy at 5 or 6 of 6.** The benchmark token is now kept between runs (the maintainer's decision), so no paste is needed.
+
+### 3. The shape-A tasks
+
+`fairshare` and the hidden shape-A task stay registered and gradable, as candidates outside runs (`stage2::CANDIDATES`). Their records stay as data.
+- They do not enter the full run: they separated 0 of 6.
+- They remain available as easier tasks if a later ADR wants a range of difficulty.
+- **The full run's set** (ADR-0055 decision 3, amended): the 4 maintenance tasks and **8 shape-B build tasks**, each through the same gate and authoring. Fresh attempts throughout. The SHA-256 rule is no longer needed.
+- **Why not keep 4 current build tasks.** With 4 shape-B tasks alone, the best case gives p ≥ 0.125. 4b would need a net of at least 2 same-direction differences from the 8 kept tasks. At ADR-0055's single-draw rate (about 23% per task), the probe would be a ceiling about 43% of the time even with perfect shape-B tasks. Eight shape-B tasks remove that dependence.
+- **The cost:** six more shape-B tasks through the gate and authoring, after the first two pass their mini guard.
+
+### 4. The stop rule
+
+**Only the shape-B mini guard's "too easy" is the fifth ceiling.** Gate rejections are not. A slot that runs out of redesigns goes to the decision agent, as decision 2 says.
+
+On a fifth ceiling:
+- **No more task shapes are tried under the current 4b.** The evidence would then be that this model pair does not separate on final success with fix rounds on the shapes tried: rule-dense, complexity under a stated scale, and contract-graded.
+- **A new ADR revisits criterion 4b itself,** with an idea round. Its options include:
+  - another measure: first-try success, rounds to pass, or bugs per program. These are not fixed before data: the smaller model's data on them has been seen. The later ADR names, for each candidate measure, what was already seen, and fixes any new measure before the shape-B set's probe;
+  - another way to show that the instrument registers capability;
+  - recording that 4b cannot be met as designed, and what that means for criterion 4 and the stop line "2 designs fail criterion 4b" (ADR-0010).
+
+  It changes no criterion now.
+
+### 5. Cost, order, and a design rule learned
+
+**Order:**
+1. The design agent writes the two drafts and prototype checkers.
+2. The gate: two Opus and two Haiku cold solves, within the Max plan, no token.
+3. For each candidate that passes, the references and the Rust checker are authored, and in parallel the grader mode.
+4. The mini guard: 6 attempts, about USD 0.1–0.4 (the last cost USD 0.13). No token paste.
+5. If it stands, six more shape-B tasks, through the same gate. Then the full set's probe, the pilot and the full run.
+
+**Cost:**
+- One Opus design run, four cold solves, one grader-mode PR, and two candidates' authoring (several builder sessions). Then six more candidates the same way.
+- Builders on Opus or ADR-0052's smaller tier; no Fable.
+- **What gives:** progress, by about two sessions before the mini guard.
+
+**A design rule learned from shape A.** Middle forms such as per-command table rebuilds and binary-search queries failed only in Onuri: Onuri's step pool sees complexity, and the native limits do not (ADR-0054). So for shape B:
+- every plausible middle form is written and graded in all four languages;
+- the scale is chosen so that each passes everywhere, at least 10× under Onuri's pool.
+
+A task whose middle forms fail only in Onuri would measure the limits, not the language. In the probe or the run, a shape-B Onuri attempt whose output passes the checker but whose pool ran out goes on the bias list and to the decision agent.
+
+### What is recorded publicly
+
+- **In public:** the mini guard's verdict and counts (too easy, 6/6) and this decision.
+- **In the harness only:** the hidden candidate and its per-attempt record.
+- **Progress:** criterion 4 is 0% met. The next step is the shape-B design agent.
+
+### 6. Checker integrity, and the rest of the plan's specifics
+
+This answers the security concern of the fresh judge (`debates/decisions/ADR-0056/judge2.md@77e3ec2`), which did not refute the decision. The 6.6 security reviewer sees the grader-mode PR, and these rules, before it merges.
+
+**The concern.** A checker fixed mid-run could leave a run graded by two versions. A fix that also changes verdicts on outputs that did not fault would tilt 4c, for example toward Onuri. And unbounded output could push a checker past its time.
+
+**The rules:**
+1. **One checker version per task in a tally.**
+   - After any checker fix, every attempt of that task is graded again under the fixed version: every language, both models, from the saved outputs. Only that version is tallied.
+   - The authoring suite runs again: the references, the mistakes and the fuzz.
+   - The fix is reviewed by an agent that is not told which language raised the fault.
+2. **Bounded output first.** Each checker first rejects any output longer than the contract's maximum. The maximum is stated in the text as a function of the input length. Only then does it check properties.
+3. **Saved output, and a fault fails only its case.**
+   - The grader saves every case's output; hidden tasks' outputs are kept only in the harness.
+   - A checker fault (a panic, or a check over 1 s) fails only its case as a harness fault. The grade goes on, and the attempt is held untallied until rule 1's regrade.
+   - **Checker time** does not count toward the 2,700 s grade net, which bounds the program's cases. It does count toward the 3,000 s grade deadline, which is the harness's.
+4. **No wrapped arithmetic.** Checkers use checked or 64-bit arithmetic, with overflow checks kept in release builds. An overflow is a harness fault, never a pass.
+
+**The rest of the plan:**
+- **Size.** Shape-B references follow ADR-0055 amendment 1's shape-A rule: Onuri and Rust references of at least 500 code lines, at least 6 files, and no padding. Size is not the load here either.
+- **"Two designs."** Each task has one reference per language, four in all. At least two of them use materially different designs, and the design agent names which. The checker must accept all four.
+- **The split of the 8:** 5 public and 3 hidden, as ADR-0010 has it for build tasks.
+- **The cost of the six further tasks:** per task, a draft, the gate's two cold solves, four references, a checker with its fuzz and mutations, and a review, about 3–5 builder sessions. That makes about 20–30 sessions for six, then the set's probe (48 attempts, about USD 3). It is within the Max plan, with no Fable.
+- **A ceiling in the new set's probe** (ADR-0053 decision 1's rule) goes to the decision agent before anything else follows.
+- **The benchmark token.** It is now kept between runs by **Lumina's decision** of 2026-12-08 (about 23:25, in conversation with the coordinator). `~/.onuri-bench-token` stays until the benchmark phase (the full run) ends, and the leak checks continue per run. This departs from ADR-0016 decision 5. It is recorded in `docs/decisions/LOG.md` as her decision.
+
+## Dissent
+
+- **B-pilot first, with Python-only checkers and both models** (an idea agent in ADR-0055's round). Partly adopted: the gate's cold solves are that pilot, with the smaller model as the deciding signal and Opus as the floor.
+- **Revisiting 4b now.** Not taken. Shape B is the decided next step (ADR-0053, ADR-0055) and untested. Changing the criterion before testing it would change the test because the data came in.
+
+## To revert
+
+- **Decisions 1 and 2:** restore ADR-0053 decision 3's fallback B as its option B describes it: its own grader PR, two designs per task, mutation survival, a differential checker fuzz, and no gate. The 4b revision is not the revert.
+- **Decision 3:** ADR-0055 decision 3's set returns: 4 maintenance tasks, 4 current build tasks by the SHA-256 rule, and 4 shape-A tasks.
+- **Decision 4:** drop the stop rule. Shape C or later is then open, by a new ADR.
+
+## Amendment 1 (2026-12-09): the first gate results, and the direction of the redesigns
+
+Decided by: the decision agent (for Lumina), on the coordinator's brief.
+- Revised once after the judge's refutation (`debates/decisions/ADR-0056/amendment-1/judge.md`). Refuted again (`judge2.md@7af9a15`), and settled by an idea round.
+- The first version's pull request (#263) was closed: its text named a hidden draft's method and per-task results, against ADR-0008 decision 2.
+- The public candidate is `lower` (#262). Everything about the hidden slot (its draft, its gate results, the gate record) is in the harness (harness #25, where the coordinator commits the gate record). No hidden name, method or per-task result is stated here.
+
+### The gate's record (public slot)
+
+- **The scaffold:**
+  - Claude Code subagents, with Bash and file tools;
+  - a fresh copied directory holding only the task text and a `grade` wrapper (visible cases, at most 5 runs, counted outside the directory);
+  - the transcripts were searched for outside reads, and none was found.
+- **`lower`:** Opus passed every case in 2 grade runs. Haiku passed every case on its first grade. The slot is rejected in the "Haiku passed" direction.
+- **The hidden slot's result** is recorded in the harness.
+
+### What it says
+
+- **About the drafts.** The public draft's difficulty was one insight into a known method, and the smaller model has that knowledge. Shape B's bet is self-consistency over a long contract (decision 1), and such drafts do not test it.
+- **About shape B.** A warning sign, not the fifth ceiling. Only a mini guard's "too easy" counts as that (decision 4).
+- **About the scaffold, as far as is known.** Both use the same model, on Claude Code, with tools and up to 5 visible-case grades. The gate's prompt was not the benchmark's, and their relative strength is not measured. **From now on, the gate's Haiku gets the benchmark's prompt.**
+
+### Decision
+
+1. **A redesign per slot, in a changed direction.**
+   - **The direction:** a long contract with many interacting obligations and no single known method or reduction. The hard part is meeting all of them consistently: state, invariants that span commands, and properties that constrain one another.
+   - **The hidden slot's redesign** must not reuse the rejected draft or its method.
+   - **It counts as new only if it can be checked.** After the gate, each solver (Opus and Haiku) writes a short approach report, and the decision agent reads them. The redesign counts as the new direction only if neither report names a single textbook method or reduction as the solution. If a report does, the slot uses its second redesign.
+2. **When the second redesign is skipped or spent.** If a new-direction redesign is also rejected because Haiku passed, the slot's last draft goes to the mini guard (decision 2), and the remaining redesign is not used. A rejection because the draft is too hard (Opus failed) keeps the second redesign.
+3. **No cheap mini guard** (settled by an idea round; see below). A draft that goes to the mini guard is authored in full first, as decision 2 says: four references, the Rust checker, mutations, the fuzz, and review. Until its mini guard runs, the slot is marked "suspected easy (pre-filter)", which is not a verdict.
+4. **The stop rule is unchanged.** Only a mini guard's "too easy", graded by an authored Rust checker, counts as the fifth ceiling.
+
+**The idea round** (after the second refutation, `debates/decisions/ADR-0056/amendment-1/judge2.md@7af9a15`): three fresh `opus` agents, each given the same brief without the others' answers.
+- **All three chose (A):** drop the cheap mini guard, and author in full before any mini guard.
+- **The reason they gave:** the unsafe error is a false "too easy", and a lenient checker causes it. Under (A), only the trusted Rust checker, with its mutations, its fuzz of at least 10,000 cases and its review, can confirm one. And no new instrument enters the grader's isolation.
+- **(B), the cheap instrument with a pre-tested second checker and a security review,** would build new surface inside the grading boundary only to save authoring time. It stays available by a later ADR if mini guards become frequent.
+- **(A) is also the most revertible option standing.** It builds nothing.
+
+**Why.** The redesign tests the bet that the first drafts did not test, and its direction is checked through the solvers' reports. A "too easy" that ends a shape rests only on a fully authored checker.
+
+**The gate record** is committed in the harness by the design agent (harness #25). This amendment cites it as `document-id@commit` once that commit exists. Until then, the record is the coordinator's.
+
+### To revert
+
+- Restore decision 2 as written: up to two redesigns per slot, whatever the direction. Full authoring before any mini guard is already decision 2's rule.
+- Drop the direction rule.
+
+## Amendment 2 (2026-12-09): `nandkv`'s scale and case set before authoring, and a fresh gate
+
+Decided by: the decision agent (for Lumina), on the coordinator's brief, from the independent design review of `nandkv` (#262, `https://github.com/onuri-lang/onuri/pull/262#issuecomment-7524906384`). `nandkv` is the public slot's redesign. Revised once after the judge's refutation (`debates/decisions/ADR-0056/amendment-2/judge.md@b029a65`).
+
+### Why
+
+**F1, speed.** The Opus gate program (a beam search, a plausible primary-model solution) takes 4.1 s of Python CPU over the 40 cases. That is about 160 times the reference. By one calibration point of ADR-0054 (about 9·10^8 Onuri steps for 2.69 s of Python CPU), it would be about 1.4·10^9 steps against the 1.6·10^9 pool. That conversion can be wrong by more than 10× either way: Python's list copies run at C speed, while Onuri pays per element. So only an Onuri measurement can settle decision 5's 10× rule.
+
+**F2, output length.** The 256-word output cap ties the cases to the reference design's economy. Graded cases reach 240 words, and the second reference design (O) has not been run against the cap.
+
+**The gate's separating cases.** Haiku failed case 25 (`P S W M` = 3 3 3 4, 4 SNAPs) and case 33 (4 4 2 2, 1 SNAP). Neither has `W` = 1. Haiku passed the `W` = 1 case with 6 SNAPs. A rescale that is blind to this could ease exactly the cases that separated.
+
+### Decision
+
+1. **The scale is fixed before the re-gate, by an Onuri measurement.**
+   - **Before the re-gate,** a builder ports the Opus gate program's search (or an equivalent search-style middle form) to Onuri and measures its steps on the candidate case set.
+   - **The scale is fixed when:**
+     - that port takes at most 1.6·10^8 steps for the whole grade;
+     - design G and design O pass the output-length rule (item 2).
+   - **The Python bar** (at most 0.48 s of CPU over the graded cases) is a screen only. Where it and the Onuri count disagree, the Onuri count wins.
+   - **A later breach in authoring:** a measured plausible design over 1.6·10^8 steps. The scale then shrinks, and the slot is re-gated once more, outside the redesign count. A second such breach comes to the decision agent.
+   - The two gate programs are kept under `pilot/variants/nandkv/gate/`, and their real times on the graded cases are recorded.
+2. **Output length, and the separating family kept by parameters.**
+   - **General rule:** a case is admitted only if both designs fit in at most 192 words.
+   - **The family** is defined by parameters taken from cases 25 and 33, never by re-running the old Haiku program as a filter:
+     - `P` ≤ 4;
+     - `M` ≤ `S` + 1;
+     - at least one SNAP whose snapshot is live while cleaning runs.
+
+     The designer may replace it with a sharper predicate, if shown to separate the 2 failures from the 20 passes.
+   - **How many.** The admitted set holds at least 4 such cases, and at least 10% of the set. Each case's membership is recorded.
+   - **If the family cannot meet the 192-word rule,** its cases use a smaller headroom of their own: both designs fit in at most 224 words. That leaves 32 words, above the review's 6 extra MOVEs. If even that fails, the slot comes to the decision agent before the re-gate.
+   - `gate-2.md` corrects its "`W` = 1" description (item 6).
+3. **The slot goes through the gate again,** because the scale is stated in the text.
+   - **The re-gate:** fresh Opus and Haiku cold solves, with the benchmark prompt.
+   - **Outcomes:**
+     - Haiku fails and Opus passes: authoring goes ahead;
+     - Opus fails: the second redesign is kept (amendment 1).
+4. **A Haiku pass after this scale cut gives the slot its second redesign back.** It does not count as amendment 1's "Haiku passes", so there is no mini guard and no possible fifth ceiling from it.
+   - **Why.** The draft did separate at the scale it was gated at, so a pass after the cut may be an artifact of the cut. A false "too easy" that ends shape B is the error to avoid.
+   - The slot is then redesigned once more in amendment 1's direction, and that redesign is its last.
+5. **F3, size.** The Rust and Onuri references use whichever of designs G and O is the natural larger one. If neither reaches 500 code lines without padding, the case comes back to the decision agent before review.
+6. **F4 and F5, wording and record.**
+   - Rule 1 reads "before this command".
+   - The text says that for a DEL of an absent key, either NONE or a delete record is accepted.
+   - Authoring fills the limits section and the examples.
+   - `gate-2.md` fills in Haiku's grade runs and time, or says why they are unknown, and notes the thin margin: 38/40, with both failures in the family above.
+
+**Cost:**
+- The Onuri port and its measurement: about one builder session.
+- The re-gate: two cold solves, within the Max plan.
+- A possible extra re-gate after a breach: the same again.
+
+### To revert
+
+- **Items 1 and 2:** drop the Onuri measurement, the length rule and the family rule. The scale stays as drafted, and the cap stays at 256 words.
+- **Items 3 and 4:** authoring follows the first gate's result, with no re-gate, and a later Haiku pass counts under amendment 1 as written.
+- **Item 5:** the references' design is left to the authors, and the 500-line rule is checked at review.
+- **Item 6:** the wording points stay as the review left them.

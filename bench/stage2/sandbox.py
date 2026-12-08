@@ -277,7 +277,8 @@ def grading_view(grader, sub, mounts=None, shim=None):
 
 
 # The grader starts each native case as `unshare --user --pid --fork --mount-proc --kill-child
-# PROGRAM...` (`pilot::own_pidns`, found on PATH). In the grading view PATH finds this script
+# setsid PROGRAM...` (`pilot::own_pidns`, found on PATH; `setsid` gives the program a session
+# and process group of its own, so its `kill(0)` cannot reach `unshare`, #223 item 4). In the grading view PATH finds this script
 # first (`/opt/bin`): the same namespaces, and before the program runs, an empty read-only tmpfs
 # over `/opt/grader`, `/sub` and `/opt/bin`, then every capability dropped (`setpriv`: empty
 # bounding set, no new privileges). A native program can then neither run nor read the grader
@@ -1676,7 +1677,10 @@ def can(f):
 seen = {"list /opt/grader": can(lambda: os.listdir("/opt/grader")),
         "read the grader": can(lambda: open("/opt/grader/grader", "rb").read(1)),
         "run the grader": os.access("/opt/grader/grader", os.X_OK),
-        "list /sub": can(lambda: os.listdir("/sub")), "list /opt/bin": can(lambda: os.listdir("/opt/bin"))}
+        "list /sub": can(lambda: os.listdir("/sub")), "list /opt/bin": can(lambda: os.listdir("/opt/bin")),
+        # #223 item 4: the case leads its own session (`setsid`), so `kill(0)` reaches only its
+        # own processes, never `unshare` (which must outlive the program to have it killed).
+        "share a process group outside the case": os.getpgid(0) != os.getpid()}
 raise RuntimeError("CASE-VIEW " + json.dumps(seen, sort_keys=True))
 """
 
@@ -1684,7 +1688,8 @@ raise RuntimeError("CASE-VIEW " + json.dumps(seen, sort_keys=True))
 def case_view_check(grader, task, run):
     """A native case can neither read nor run the grader (which holds every case's expected
     output, and for `bench-hidden` every hidden task's text), nor see `/sub` (security review of
-    #230, V1: `CASE_SHIM`). Graded as a real Python submission on `task`'s visible cases; the
+    #230, V1: `CASE_SHIM`), and it leads a process group of its own (#223 item 4: a grader
+    built before `setsid` fails the check). Graded as a real Python submission on `task`'s visible cases; the
     probe's error line says what it reached. Anything reached, or no report, fails the check."""
     with tempfile.TemporaryDirectory(prefix="onuri-caseview-") as sub:
         with open(os.path.join(sub, "main.py"), "w") as f:
@@ -1707,7 +1712,8 @@ def case_view_check(grader, task, run):
     ok = seen is not None and not reached
     why = None if ok else (f"a native case reached: {', '.join(reached)}" if seen else
                            f"no report from the probe (exit {code}): {err[-300:]}")
-    return {"check": "a native case cannot read or run the grader, nor see /sub", "lang": "python",
+    return {"check": "a native case cannot read or run the grader, nor see /sub, nor signal unshare",
+            "lang": "python",
             "kind": "case_view", "ok": ok, "exit": code, "why": why, "stderr": err[-500:], "seen": seen}
 
 

@@ -701,6 +701,140 @@ fn function_pointers_are_unsupported_target() {
     }
 }
 
+/// #207 item 2: an integer address is a device address, and a plain access to one is E7.
+/// The verifier accepts `inttoptr` to a plain pointer (a C library needs it, spec section 3)
+/// and the interpreter stops at the first plain access with E7, but this backend used to
+/// lower the access as an ordinary LDR/STR/LDREX into RAM or a device (`ret 00000055` for
+/// every case below). It refuses the conversion now: the flows of the pointer (steps, calls,
+/// memory) are not tracked, so refusing only the accesses would miss some.
+#[test]
+fn inttoptr_to_a_plain_pointer_is_refused() {
+    let u32t = Ty::Int {
+        signed: false,
+        bits: 32,
+    };
+    let u8t = Ty::Int {
+        signed: false,
+        bits: 8,
+    };
+    let at = "  %a = const u64 0x20007100\n";
+    let store_load =
+        |p: &str| format!("  %v = const u32 0x55\n  store {p}, %v\n  %r = load {p}\n  ret %r");
+    let mut cases: Vec<(&str, Module)> = [
+        (
+            "load and store",
+            format!("{at}  %p = inttoptr %a, ptr<u32, private>\n{}", store_load("%p")),
+        ),
+        (
+            "atomic",
+            format!(
+                "{at}  %p = inttoptr %a, ptr<u32, private>\n  %o = const u32 1\n  %r = atomic.rmw add %p, %o, relaxed, system\n  ret %r"
+            ),
+        ),
+        (
+            "array element",
+            format!(
+                "{at}  %p = inttoptr %a, ptr<[u32; 4], private>\n  %k = const u32 2\n  %q = elem.addr %p, %k\n{}",
+                store_load("%q")
+            ),
+        ),
+        (
+            "a register pointer read from device memory",
+            format!(
+                "{at}  %p = inttoptr %a, ptr<ptr<volatile u32, private>, private>\n  %q = load %p\n  %r = volatile.load %q\n  ret %r"
+            ),
+        ),
+    ]
+    .into_iter()
+    .map(|(n, body)| (n, parse(&main_ir("u32", &body)).unwrap()))
+    .collect();
+    // Passed on: the access is in another function.
+    cases.push((
+        "call argument",
+        parse(&format!(
+            "onuri.ir 0\nfn @get(%q: ptr<u32, private>) -> u32 {{\n^entry:\n  %r = load %q\n  ret %r\n}}\nentry\nfn @main() -> u32 {{\n^entry:\n{at}  %p = inttoptr %a, ptr<u32, private>\n  %r = call @get(%p)\n  ret %r\n}}\n"
+        ))
+        .unwrap(),
+    ));
+    // Struct types have no text form: retype `%p` and step to field 1 (aligned offset 4).
+    let field = |pointee: Ty, defs: Vec<(String, Vec<Ty>)>| {
+        let mut m = parse(&main_ir(
+            "u32",
+            &format!(
+                "{at}  %p = inttoptr %a, ptr<u32, private>\n  %f = elem.addr %p, %a\n{}",
+                store_load("%f")
+            ),
+        ))
+        .unwrap();
+        m.struct_defs = defs;
+        for i in &mut m.fns[0].blocks[0].insts {
+            match &mut i.op {
+                Op::IntToPtr(_, t) => {
+                    *t = Ty::Ptr {
+                        volatile: false,
+                        pointee: Box::new(pointee.clone()),
+                        space: Space::Private,
+                    }
+                }
+                op @ Op::ElemAddr(..) => *op = Op::FieldAddr("%p".into(), 1),
+                _ => {}
+            }
+        }
+        m
+    };
+    cases.push((
+        "struct field",
+        field(
+            Ty::Struct("S".into(), vec![u8t.clone(), u32t.clone()]),
+            vec![],
+        ),
+    ));
+    cases.push((
+        "struct field, struct written by name only",
+        field(
+            Ty::Struct("N".into(), vec![]),
+            vec![("N".into(), vec![u8t, u32t])],
+        ),
+    ));
+    for (name, m) in &cases {
+        onuri_interp::check::verify(m).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let mut vm = Machine::new(m, EmbeddedHost::new(TICKS)).unwrap();
+        let r = vm.run_entry();
+        assert!(
+            matches!(&r, Err(d) if d.msg.contains("(E7)")),
+            "{name}: the interpreter gave {r:?}"
+        );
+        let e = match lower(m, &opts()) {
+            Ok(_) => panic!("{name}: lowered, but must be refused"),
+            Err(e) => e,
+        };
+        assert_eq!(e.kind, "codegen", "{name}: {}", e.to_json());
+        assert!(
+            e.msg.contains("inttoptr to ") && e.msg.contains("only a volatile pointer"),
+            "{name}: {}",
+            e.msg
+        );
+    }
+    // Refused without any access too; a volatile register pointer still lowers, also as an
+    // array of registers stepped by `elem.addr` (the oracle runs those).
+    assert!(
+        lower_err(&main_ir(
+            "unit",
+            &format!("{at}  %p = inttoptr %a, ptr<u8, private>\n  ret")
+        ))
+        .contains("inttoptr to ptr<u8, private>")
+    );
+    lower(
+        &parse(&main_ir(
+            "u32",
+            "  %a = const u64 0x40020000\n  %p = inttoptr %a, ptr<volatile [u32; 4], private>\n  %k = const u32 2\n  %q = elem.addr %p, %k\n  %v = const u32 0x55\n  volatile.store %q, %v\n  %r = volatile.load %q\n  ret %r",
+        ))
+        .unwrap(),
+        &opts(),
+    )
+    .unwrap();
+}
+
 #[test]
 fn types_past_2_31_bytes_are_rejected_not_wrapped() {
     // Review of #114: `size` arithmetic in u32 used to wrap, so a huge local got a frame of
@@ -1215,19 +1349,29 @@ fn functions_over_16_kib() {
     assert_eq!(sim(&img.elf, false), Ok(expected(&m, None)));
 }
 
-/// A fault that is not a trap: LDREX at an odd address (UNALIGNED UsageFault).
-fn crash_program() -> Module {
-    parse(&main_ir(
+/// A fault that is not a trap: a device read inside the MPU stack guard (MemManage), with
+/// SP still in RAM. Without trace mode, so the read goes to the address as written. (It was
+/// an LDREX at an odd address through `inttoptr` to a plain pointer, which this backend now
+/// refuses, #207; the verifier proves every other atomic aligned.)
+fn crash_image() -> Image {
+    let m = parse(&main_ir(
         "u32",
-        "  %a = const u64 0x20000101\n  %p = inttoptr %a, ptr<u32, private>\n  %o = const u32 1\n  %r = atomic.rmw add %p, %o, relaxed, system\n  ret %r",
+        "  %a = const u64 0x10000000\n  %p = inttoptr %a, ptr<volatile u32, private>\n  %r = volatile.load %p\n  ret %r",
     ))
-    .unwrap()
+    .unwrap();
+    let o = Options {
+        trace: false,
+        ..opts()
+    };
+    lower(&m, &o).unwrap()
 }
 
 #[test]
 fn a_crash_is_not_a_trap_on_the_simulator() {
-    let img = lower(&crash_program(), &opts()).unwrap();
-    assert_eq!(sim(&img.elf, false), Ok(("crash\n".to_string(), 1)));
+    assert_eq!(
+        sim(&crash_image().elf, false),
+        Ok(("crash\n".to_string(), 1))
+    );
 }
 
 #[test]
@@ -1284,7 +1428,7 @@ fn qemu_matches_the_interpreter() {
     let mut failed = failed.into_inner().unwrap();
     // The fault handler tells a crash from a trap.
     let path = dir.join("crash.elf");
-    std::fs::write(&path, lower(&crash_program(), &opts()).unwrap().elf).unwrap();
+    std::fs::write(&path, crash_image().elf).unwrap();
     let got = qemu(&path);
     if got != Some(("crash\n".to_string(), 1)) {
         eprintln!("FAIL crash: got {got:?}");
