@@ -586,6 +586,34 @@ its fuzzing, limits, bars and half-measure grades is
 [`shape-a/fairshare/RECORD.md`](shape-a/fairshare/RECORD.md). Shape-A references need 500
 code lines in Onuri and Rust, not 600 (ADR-0055 amendment 1; `interp/tests/stage2.rs`).
 
+**The shape-A mini guard** (ADR-0055 decision 2 item 3), `guard.py --mini-guard`: the smaller
+model makes 3 attempts per candidate, with fix rounds, in Python, on the two shape-A candidates
+(one public, one hidden), so 6 attempts in one session with one token paste.
+
+- **Verdict.** `too_easy` at 5 or 6 passes of 6: shape B starts (ADR-0053 decision 3).
+  Otherwise the shape `stands` and the remaining shape-A tasks are written.
+  `incomplete`, `invalid` and `flag_sensitive` mean what they mean for the probe, above.
+- **What it refuses.** A task that is not in both `CANDIDATES` and `SHAPE_A` of its registry,
+  at the revision its grader was built from, is refused even with `--allow-partial`. So is
+  `--reuse` (every attempt is new). Without `--allow-partial`, it refuses anything but one
+  public and one hidden build candidate in Python.
+- **Everything else is the probe's.** The same preflight, sandbox, proxy, token handling, one
+  rerun after a runner error, and host-side stream record. Attempts go to
+  `RUN/<task>.python.<n>/` (n = 1..3). `guard.json` has `passed` and `by_task` (each
+  attempt's result: harness only). `public_summary` has the verdict, the passes of 6 and the
+  per-language totals, with no task name.
+
+```
+bench/stage2/guard.py --mini-guard --out RUN/mini-guard --model haiku \
+    --onuri ONURI --pilot RUN/bin/pilot --oir RUN/bin/oir \
+    --harness HARNESS --bench-hidden RUN/bin/bench-hidden \
+    --built-from-onuri <ONURI revision> --built-from-harness <HARNESS revision> \
+    --token-file RUN/token \
+    public:fairshare hidden:<the hidden shape-A candidate>
+```
+
+Cost: 6 attempts at about USD 0.06 each, so about USD 0.4.
+
 ### Authoring a task (from the `minidb` template)
 
 1. The text: `pilot/tasks/<task>.md`. It requires the package (at least 4 files; 6 for the
