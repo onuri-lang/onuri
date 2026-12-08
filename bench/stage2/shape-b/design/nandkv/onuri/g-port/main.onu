@@ -1,0 +1,394 @@
+// nandkv design G (nand_ref.py) ported to Onuri for a step measurement: one open page,
+// incremental cleaning of one victim page at a time within the budget, wear by victim choice.
+extern fn input_len() -> u32;
+extern fn input(i: u32) -> u32;
+extern fn output(v: u32);
+
+const NONE: u32 = 4294967295;
+
+struct Snap {
+    live: bool,
+    ver: [u32; 256],
+}
+
+struct G {
+    p: u32,
+    s: u32,
+    w: u32,
+    m: u32,
+    slot: [u32; 72],
+    ec: [u32; 12],
+    isv: [bool; 256],
+    rkey: [u32; 256],
+    store: [u32; 256],
+    open: u32,
+    victim: u32,
+    snaps: Vec<Snap>,
+    acts: Vec<u32>,
+}
+
+fn fill(g: &G, p: u32) -> u32 {
+    var n = 0u32;
+    while n < g.s && g.slot[p * g.s + n] != 0 {
+        n += 1;
+    }
+    return n;
+}
+
+fn is_empty_page(g: &G, p: u32) -> bool {
+    return fill(g, p) == 0 && p != g.open && p != g.victim;
+}
+
+fn dest(g: &mut G) -> u32 {
+    var o = g.open;
+    if o == NONE || fill(g, o) == g.s {
+        var best = NONE;
+        for p in 0..g.p {
+            if is_empty_page(g, p) && (best == NONE || g.ec[p] < g.ec[best]) {
+                best = p;
+            }
+        }
+        if best == NONE {
+            // stuck: no page to write
+            return NONE;
+        }
+        o = best;
+        g.open = o;
+    }
+    return o * g.s + fill(g, o);
+}
+
+fn needed(g: &G, n: u32, victim: u32) -> bool {
+    let ns = g.p * g.s;
+    for a in 0..ns {
+        if a / g.s != victim && g.slot[a] == n {
+            return false;
+        }
+    }
+    let k = g.rkey[n];
+    if g.isv[n] {
+        if g.store[k] == n {
+            return true;
+        }
+        for i in 0..g.snaps.len() {
+            if g.snaps[i].live && g.snaps[i].ver[k] == n {
+                return true;
+            }
+        }
+        return false;
+    }
+    if g.store[k] != 0 {
+        return false;
+    }
+    var newest = 0u32;
+    for a in 0..ns {
+        let x = g.slot[a];
+        if x != 0 && g.rkey[x] == k && x > newest {
+            newest = x;
+        }
+    }
+    if newest != n {
+        return false;
+    }
+    for a in 0..ns {
+        let x = g.slot[a];
+        if a / g.s != victim && x != 0 && g.rkey[x] == k && x < n {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn gap_after(g: &G, p: u32) -> u32 {
+    var hi = 0u32;
+    var lo = NONE;
+    for q in 0..g.p {
+        var c = g.ec[q];
+        if q == p {
+            c += 1;
+        }
+        if c > hi {
+            hi = c;
+        }
+        if c < lo {
+            lo = c;
+        }
+    }
+    return hi - lo;
+}
+
+fn free_slots(g: &G) -> u32 {
+    var f = 0u32;
+    if g.open != NONE {
+        f = g.s - fill(g, g.open);
+    }
+    for p in 0..g.p {
+        if is_empty_page(g, p) {
+            f += g.s;
+        }
+    }
+    return f;
+}
+
+fn cost(g: &G, p: u32) -> u32 {
+    var c = 0u32;
+    for j in 0..g.s {
+        let x = g.slot[p * g.s + j];
+        if x != 0 && needed(g, x, p) {
+            c += 1;
+        }
+    }
+    return c;
+}
+
+fn pick_victim(g: &G) -> u32 {
+    var best = NONE;
+    var bc = 0u32;
+    for p in 0..g.p {
+        if fill(g, p) > 0 && p != g.open && gap_after(g, p) <= g.w {
+            let c = cost(g, p);
+            if best == NONE || c < bc || (c == bc && g.ec[p] < g.ec[best]) {
+                best = p;
+                bc = c;
+            }
+        }
+    }
+    return best;
+}
+
+fn min_ec(g: &G) -> u32 {
+    var lo = NONE;
+    for p in 0..g.p {
+        if g.ec[p] < lo {
+            lo = g.ec[p];
+        }
+    }
+    return lo;
+}
+
+fn low_empty(g: &G) -> u32 {
+    let lo = min_ec(g);
+    for p in 0..g.p {
+        if is_empty_page(g, p) && g.ec[p] == lo {
+            return p;
+        }
+    }
+    return NONE;
+}
+
+fn erase(g: &mut G, p: u32) {
+    for j in 0..g.s {
+        g.slot[p * g.s + j] = 0;
+    }
+    g.ec[p] += 1;
+    g.acts.push(2);
+    g.acts.push(p);
+}
+
+// The actions before a command; false if stuck.
+fn actions(g: &mut G) -> bool {
+    g.acts.clear();
+    var n = 0u32;
+    var guard = 0u32;
+    while n < g.m {
+        guard += 1;
+        if guard > 100 {
+            break;
+        }
+        var v = g.victim;
+        if v == NONE {
+            if free_slots(g) >= g.s + 2 {
+                break;
+            }
+            let le = low_empty(g);
+            v = pick_victim(g);
+            if v == NONE {
+                if le != NONE && gap_after(g, le) <= g.w {
+                    erase(g, le);
+                    n += 1;
+                    continue;
+                }
+                let lo = min_ec(g);
+                var lowp = NONE;
+                for p in 0..g.p {
+                    if lowp == NONE && g.ec[p] == lo && p != g.open {
+                        lowp = p;
+                    }
+                }
+                if lowp == NONE {
+                    return false;
+                }
+                v = lowp;
+            }
+            g.victim = v;
+            continue;
+        }
+        var todo = 0u32;
+        var src = NONE;
+        for j in 0..g.s {
+            let x = g.slot[v * g.s + j];
+            if x != 0 && needed(g, x, v) {
+                todo = x;
+                src = v * g.s + j;
+                break;
+            }
+        }
+        if todo != 0 {
+            let d = dest(g);
+            if d == NONE {
+                return false;
+            }
+            g.slot[d] = todo;
+            g.acts.push(1);
+            g.acts.push(src);
+            g.acts.push(d);
+            n += 1;
+            continue;
+        }
+        if gap_after(g, v) > g.w {
+            let le = low_empty(g);
+            if le != NONE {
+                erase(g, le);
+                n += 1;
+                continue;
+            }
+            g.victim = NONE;
+            break;
+        }
+        erase(g, v);
+        n += 1;
+        g.victim = NONE;
+        if g.open == v {
+            g.open = NONE;
+        }
+    }
+    return true;
+}
+
+fn key_id(ids: &mut Map<u32, u32>, k: u32) -> u32 {
+    match ids.get(&k) {
+        Some(x) => {
+            return x;
+        }
+        None => {}
+    }
+    let n = ids.len() + 1;
+    ids.insert(k, n);
+    return n;
+}
+
+fn find(g: &G, want: u32) -> u32 {
+    for a in 0..g.p * g.s {
+        if g.slot[a] == want {
+            return a;
+        }
+    }
+    return NONE;
+}
+
+#[entry]
+fn main() {
+    let len = input_len();
+    var g = G { p: input(0), s: input(1), w: input(2), m: input(3), slot: [0u32; 72], ec: [0u32; 12], isv: [false; 256], rkey: [0u32; 256], store: [0u32; 256], open: NONE, victim: NONE, snaps: Vec::new(), acts: Vec::new() };
+    var ids: Map<u32, u32> = Map::new();
+    var out: Vec<u32> = Vec::new();
+    var i = 4u32;
+    var num = 0u32;
+    var ok = true;
+    while i < len && ok {
+        let op = input(i);
+        num += 1;
+        if !actions(&mut g) {
+            ok = false;
+            break;
+        }
+        out.push(g.acts.len() / 3 + 0);
+        // the count is of actions, not words: recount
+        var na = 0u32;
+        var x = 0u32;
+        while x < g.acts.len() {
+            na += 1;
+            if g.acts[x] == 1 {
+                x += 3;
+            } else {
+                x += 2;
+            }
+        }
+        let last = out.len() - 1;
+        out[last] = na;
+        for y in 0..g.acts.len() {
+            out.push(g.acts[y]);
+        }
+        if op == 1 {
+            let k = key_id(&mut ids, input(i + 1));
+            g.isv[num] = true;
+            g.rkey[num] = k;
+            let d = dest(&mut g);
+            if d == NONE {
+                ok = false;
+                break;
+            }
+            g.slot[d] = num;
+            g.store[k] = num;
+            out.push(d);
+            i += 3;
+        } else if op == 2 {
+            let k = key_id(&mut ids, input(i + 1));
+            g.store[k] = 0;
+            var any = false;
+            for a in 0..g.p * g.s {
+                let r = g.slot[a];
+                if r != 0 && g.rkey[r] == k {
+                    any = true;
+                }
+            }
+            if any {
+                g.isv[num] = false;
+                g.rkey[num] = k;
+                let d = dest(&mut g);
+                if d == NONE {
+                    ok = false;
+                    break;
+                }
+                g.slot[d] = num;
+                out.push(d);
+            } else {
+                out.push(NONE);
+            }
+            i += 2;
+        } else if op == 3 {
+            let k = key_id(&mut ids, input(i + 1));
+            let want = g.store[k];
+            if want == 0 {
+                out.push(NONE);
+            } else {
+                out.push(find(&g, want));
+            }
+            i += 2;
+        } else if op == 4 {
+            var sn = Snap { live: true, ver: [0u32; 256] };
+            for k in 0..ids.len() + 1 {
+                sn.ver[k] = g.store[k];
+            }
+            g.snaps.push(sn);
+            i += 1;
+        } else if op == 5 {
+            let s = input(i + 1);
+            g.snaps[s - 1].live = false;
+            i += 2;
+        } else {
+            let s = input(i + 1);
+            let k = key_id(&mut ids, input(i + 2));
+            let want = g.snaps[s - 1].ver[k];
+            if want == 0 {
+                out.push(NONE);
+            } else {
+                out.push(find(&g, want));
+            }
+            i += 3;
+        }
+    }
+    for y in 0..out.len() {
+        output(out[y]);
+    }
+}

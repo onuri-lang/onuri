@@ -1,0 +1,80 @@
+{
+ "by_kind": {
+  "at-bound": {
+   "accepted": 0,
+   "pairs": 520
+  },
+  "edit": {
+   "accepted": 253,
+   "pairs": 4160
+  },
+  "empty": {
+   "accepted": 0,
+   "pairs": 520
+  },
+  "extend": {
+   "accepted": 0,
+   "pairs": 520
+  },
+  "insert-action-raw": {
+   "accepted": 6,
+   "pairs": 1040
+  },
+  "mistake-budget": {
+   "accepted": 23,
+   "pairs": 26
+  },
+  "mistake-nosnap": {
+   "accepted": 18,
+   "pairs": 24
+  },
+  "mistake-notomb": {
+   "accepted": 6,
+   "pairs": 26
+  },
+  "mistake-nowear": {
+   "accepted": 25,
+   "pairs": 26
+  },
+  "mistake-oldver": {
+   "accepted": 14,
+   "pairs": 26
+  },
+  "over-bound": {
+   "accepted": 0,
+   "pairs": 520
+  },
+  "random": {
+   "accepted": 0,
+   "pairs": 520
+  },
+  "random-small": {
+   "accepted": 0,
+   "pairs": 520
+  },
+  "reference-G": {
+   "accepted": 26,
+   "pairs": 26
+  },
+  "reference-O": {
+   "accepted": 26,
+   "pairs": 26
+  },
+  "swap-parts": {
+   "accepted": 17,
+   "pairs": 520
+  },
+  "swap-words": {
+   "accepted": 411,
+   "pairs": 1560
+  },
+  "truncate": {
+   "accepted": 0,
+   "pairs": 520
+  }
+ },
+ "divergences": 0,
+ "examples": [],
+ "inputs": 26,
+ "pairs": 11100
+}
