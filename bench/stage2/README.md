@@ -577,6 +577,15 @@ The design of the public shape-A candidate, `fairshare` (a text draft, its scale
 half-measure forms, and prototype measurements against ADR-0055's two bars), is in
 [`shape-a/DESIGN.md`](shape-a/DESIGN.md). The hidden candidate's design is in the harness.
 
+`fairshare` is **authored** as a candidate (`stage2::CANDIDATES`, `stage2::SHAPE_A`): its text
+`pilot/tasks/fairshare.md`, the grader's model `interp/src/stage2/fairshare.rs` (with the
+design's three case shapes, asserted by `within`), references in `pilot/reference/fairshare/`,
+the variants `naive`, `half` and `drain` in `pilot/variants/fairshare/`, the fuzz driver
+`shape-a/fairshare/fuzz.py` and the tools in `interp/tests/stage2_fairshare.rs`. The record of
+its fuzzing, limits, bars and half-measure grades is
+[`shape-a/fairshare/RECORD.md`](shape-a/fairshare/RECORD.md). Shape-A references need 500
+code lines in Onuri and Rust, not 600 (ADR-0055 amendment 1; `interp/tests/stage2.rs`).
+
 ### Authoring a task (from the `minidb` template)
 
 1. The text: `pilot/tasks/<task>.md`. It requires the package (at least 4 files; 6 for the

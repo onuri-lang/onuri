@@ -1,0 +1,8 @@
+
+running 1 test
+test onuri_on_cases has been running for over 60 seconds
+{"variant": "reference", "cases": 10000, "divergences": 0, "max_steps": 504208}
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 171.59s
+
+EXIT 0

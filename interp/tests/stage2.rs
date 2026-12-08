@@ -1,8 +1,8 @@
 //! Stage-2 benchmark tasks (ADR-0010 decision 5): every reference is a package that passes every
 //! case in every language, the texts match the graders, the cases stay within the texts' limits, at
 //! least 3 plausible mistakes fail in each reference (each on at least 2 cases), the Onuri and Rust
-//! references are at least 600 lines long and every reference has at least 4 files (6 for the
-//! harder set of ADR-0020). Also the grader's visible-only mode, used in fix rounds.
+//! references are at least 600 lines long (500 for shape A, ADR-0055 amendment 1) and every
+//! reference has at least 4 files (6 for the harder set of ADR-0020). Also the grader's visible-only mode, used in fix rounds.
 //!
 //! CI cost (ADR-0020): the references and mutations of each task are one test (`per_task!`), so
 //! tasks run in parallel; a mutation stops after its 2nd failing case, cheap cases first; heavy
@@ -49,6 +49,8 @@ fn code_lines(files: &[(String, String)], comment: &str) -> usize {
 
 /// The size rule of ADR-0010 decision 5, for the Onuri and Rust references of build tasks.
 const MIN_LINES: usize = 600;
+/// ADR-0055 amendment 1: shape-A tasks (`stage2::SHAPE_A`) need at least 500 code lines.
+const MIN_LINES_SHAPE_A: usize = 500;
 const MIN_FILES: usize = 4;
 /// ADR-0020: the harder set (`stage2::HARDER`) needs at least 6 files.
 const MIN_FILES_HARDER: usize = 6;
@@ -155,7 +157,7 @@ macro_rules! per_task {
 }
 
 per_task!(
-    minidb, linker, regex, billing, router, transport, sched, kvlog
+    minidb, linker, regex, billing, router, transport, sched, kvlog, fairshare
 );
 
 fn is_maintenance(task: &str) -> bool {
@@ -177,7 +179,12 @@ fn references_are_packages_and_long_enough() {
             let n = code_lines(&files, comment);
             // Build tasks only: a maintenance task's size rule is on its starting program.
             if (key == "A" || key == "rust") && !is_maintenance(task) {
-                assert!(n >= MIN_LINES, "{task} {key}: {n} lines");
+                let min = if stage2::SHAPE_A.contains(&task) {
+                    MIN_LINES_SHAPE_A
+                } else {
+                    MIN_LINES
+                };
+                assert!(n >= min, "{task} {key}: {n} lines");
             }
         }
     }

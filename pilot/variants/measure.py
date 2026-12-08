@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measures the native limits of ADR-0054 decision 2 and grades the naive variants under them.
 
-    measure.py limits [--runs 5] [--max-load 2] [--out limits.json]
+    measure.py limits [--runs 5] [--max-load 2] [--out limits.json] [--tasks a,b]
     measure.py grade TASK VARIANT LANG --limit SECS|none [--runs N] [--cases 3,88] [--max-load 2]
                      [--out f.json]
 
@@ -17,7 +17,8 @@ median) for each active task and language. The runs go round-robin: each round r
 of a task's reference once, each followed by one `S` run of the same language, and the rounds
 repeat `--runs` times. A round counts only if the 1-minute load average is below `--max-load`
 before and after it; otherwise it is run again once the load has fallen. `L = S + 1000 (C - S)`
-is reported unrounded and as the texts state it (rounded up, at least 1 s).
+is reported unrounded and as the texts state it (rounded up, at least 1 s). `--tasks` measures
+those tasks only (candidates included; `S` then runs on the first task's cases).
 
 `grade`: VARIANT is `reference` or a directory under `pilot/variants/<task>/` (a variant is the
 reference with its files put over it). The program runs under ADR-0054's case limits:
@@ -44,7 +45,8 @@ import tempfile
 import time
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-TASKS = ["minidb", "linker", "regex", "billing", "router", "transport", "sched"]
+TASKS_ACTIVE = ["minidb", "linker", "regex", "billing", "router", "transport", "sched"]
+TASKS = list(TASKS_ACTIVE)
 LANGS = ["rust", "python", "ts"]
 EXT = {"rust": ".rs", "python": ".py", "ts": ".ts"}
 EMPTY = {"rust": "fn main() {}\n", "python": "pass\n", "ts": "export {};\n"}
@@ -67,10 +69,13 @@ def all_cases():
     if os.environ.get("CASES"):  # a file of `print_active_cases` lines, to skip the build
         out = open(os.environ["CASES"]).read()
     else:
+        env = dict(os.environ)
+        if any(t not in TASKS_ACTIVE for t in TASKS):  # candidates: print them by name
+            env["STAGE2_TASKS"] = ",".join(TASKS)
         out = subprocess.run(
             ["cargo", "test", "--release", "-q", "-p", "onuri-interp", "--test", "stage2_limits",
              "--", "--ignored", "--nocapture", "--exact", "print_active_cases"],
-            cwd=REPO, capture_output=True, text=True, check=True).stdout
+            cwd=REPO, capture_output=True, text=True, check=True, env=env).stdout
     cs = {}
     for line in out.splitlines():
         if line.startswith("CASE "):
@@ -203,7 +208,7 @@ def limits_cmd(runs, max_load, out):
            "runs": runs, "max_load": max_load, "S": {}, "tasks": {t: {} for t in TASKS}, "rounds": []}
     for lang in LANGS:
         empty = Program(lang, {f"main{EXT[lang]}": EMPTY[lang].encode()})
-        s_cases = cs["regex"]
+        s_cases = cs["regex" if "regex" in TASKS else TASKS[0]]
         s_samples, s_i = [], 0
         for t in TASKS:
             prog = Program(lang, submission(t, "reference", lang))
@@ -312,10 +317,14 @@ def main():
     a = sys.argv[1:]
     opt = {a[i]: a[i + 1] for i in range(len(a)) if a[i].startswith("--") and i + 1 < len(a)}
     try:
+        if "--tasks" in opt:
+            TASKS[:] = opt["--tasks"].split(",")
         if a and a[0] == "limits":
             limits_cmd(int(opt.get("--runs", 5)), float(opt.get("--max-load", 2)),
                        opt.get("--out", "limits.json"))
         elif a and a[0] == "grade" and len(a) >= 4:
+            if a[1] not in TASKS:  # a candidate task
+                TASKS[:] = [a[1]]
             lim = opt.get("--limit", "none")
             only = [int(x) for x in opt["--cases"].split(",")] if "--cases" in opt else None
             grade_cmd(a[1], a[2], a[3], None if lim == "none" else float(lim),

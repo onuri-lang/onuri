@@ -1,0 +1,7 @@
+{"cases": 10000, "shapes": {"Heavy": 500, "ShortSpanLarge": 3000, "Small": 6500}}
+{"checker": "design fairshare_full.py", "cases": 10000, "naive_on_small": 6500, "divergences": 0}
+{"coverage": {"statuses": {"0": 70590, "1": 982, "2": 236, "3": 4957, "4": 551, "5": 564, "6": 380, "7": 304, "8": 17289, "9": 1610, "10": 6538}, "opcodes": {"1": 56882, "2": 7474, "3": 7346, "4": 6709, "5": 6609, "6": 18226, "other": 755}, "cases_with_whole_passes": 7801, "cases_with_a_turn_kept_across_a_class_switch": 2196, "cases_held_at_the_end": 3249, "cases_ending_in_error_1": 982}}
+{"checker": "rust reference", "cases": 10000, "divergences": 0, "first": []}
+{"checker": "python reference", "cases": 10000, "divergences": 0, "first": []}
+{"checker": "ts reference", "cases": 10000, "divergences": 0, "first": []}
+EXIT 0

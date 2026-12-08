@@ -1,0 +1,23 @@
+// pkg::report: the final report, each flow's finish tick in opening order.
+use pkg::flows;
+use pkg::state;
+use pkg::state::Fate;
+use pkg::state::Net;
+use pkg::wide;
+
+// The report's words.
+pub fn finish_ticks(n: &Net) -> Vec<u32> {
+    var out: Vec<u32> = Vec::new();
+    for f in 0..flows::count(n) {
+        match n.flows[f].fate {
+            Fate::Finished(t) => {
+                wide::push(&mut out, t);
+            }
+            _ => {
+                out.push(wide::NEVER);
+                out.push(wide::NEVER);
+            }
+        }
+    }
+    return out;
+}
