@@ -127,6 +127,32 @@ A task whose middle forms fail only in Onuri would measure the limits, not the l
 - **In the harness only:** the hidden candidate and its per-attempt record.
 - **Progress:** criterion 4 is 0% met. The next step is the shape-B design agent.
 
+### 6. Checker integrity, and the rest of the plan's specifics
+
+This answers the security concern of the fresh judge (`debates/decisions/ADR-0056/judge2.md@77e3ec2`), which did not refute the decision. The 6.6 security reviewer sees the grader-mode PR, and these rules, before it merges.
+
+**The concern.** A checker fixed mid-run could leave a run graded by two versions. A fix that also changes verdicts on outputs that did not fault would tilt 4c, for example toward Onuri. And unbounded output could push a checker past its time.
+
+**The rules:**
+1. **One checker version per task in a tally.**
+   - After any checker fix, every attempt of that task is graded again under the fixed version: every language, both models, from the saved outputs. Only that version is tallied.
+   - The authoring suite runs again: the references, the mistakes and the fuzz.
+   - The fix is reviewed by an agent that is not told which language raised the fault.
+2. **Bounded output first.** Each checker first rejects any output longer than the contract's maximum. The maximum is stated in the text as a function of the input length. Only then does it check properties.
+3. **Saved output, and a fault fails only its case.**
+   - The grader saves every case's output; hidden tasks' outputs are kept only in the harness.
+   - A checker fault (a panic, or a check over 1 s) fails only its case as a harness fault. The grade goes on, and the attempt is held untallied until rule 1's regrade.
+   - **Checker time** does not count toward the 2,700 s grade net, which bounds the program's cases. It does count toward the 3,000 s grade deadline, which is the harness's.
+4. **No wrapped arithmetic.** Checkers use checked or 64-bit arithmetic, with overflow checks kept in release builds. An overflow is a harness fault, never a pass.
+
+**The rest of the plan:**
+- **Size.** Shape-B references follow ADR-0055 amendment 1's shape-A rule: Onuri and Rust references of at least 500 code lines, at least 6 files, and no padding. Size is not the load here either.
+- **"Two designs."** Each task has one reference per language, four in all. At least two of them use materially different designs, and the design agent names which. The checker must accept all four.
+- **The split of the 8:** 5 public and 3 hidden, as ADR-0010 has it for build tasks.
+- **The cost of the six further tasks:** per task, a draft, the gate's two cold solves, four references, a checker with its fuzz and mutations, and a review, about 3–5 builder sessions. That makes about 20–30 sessions for six, then the set's probe (48 attempts, about USD 3). It is within the Max plan, with no Fable.
+- **A ceiling in the new set's probe** (ADR-0053 decision 1's rule) goes to the decision agent before anything else follows.
+- **The benchmark token.** It is now kept between runs by **Lumina's decision** of 2026-12-08 (about 23:25, in conversation with the coordinator). `~/.onuri-bench-token` stays until the benchmark phase (the full run) ends, and the leak checks continue per run. This departs from ADR-0016 decision 5. It is recorded in `docs/decisions/LOG.md` as her decision.
+
 ## Dissent
 
 - **B-pilot first, with Python-only checkers and both models** (an idea agent in ADR-0055's round). Partly adopted: the gate's cold solves are that pilot, with the smaller model as the deciding signal and Opus as the floor.
