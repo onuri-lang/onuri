@@ -163,3 +163,52 @@ This answers the security concern of the fresh judge (`debates/decisions/ADR-005
 - **Decisions 1 and 2:** restore ADR-0053 decision 3's fallback B as its option B describes it: its own grader PR, two designs per task, mutation survival, a differential checker fuzz, and no gate. The 4b revision is not the revert.
 - **Decision 3:** ADR-0055 decision 3's set returns: 4 maintenance tasks, 4 current build tasks by the SHA-256 rule, and 4 shape-A tasks.
 - **Decision 4:** drop the stop rule. Shape C or later is then open, by a new ADR.
+
+## Amendment 1 (2026-12-09): the first gate results, the direction of the redesigns, and a cheap mini guard for a gate-rejected draft
+
+Decided by: the decision agent (for Lumina), on the coordinator's brief.
+- Revised once after the judge's refutation (`debates/decisions/ADR-0056/amendment-1/judge.md`), whose cure is adopted.
+- The first version's pull request (#263) was closed: its text named a hidden draft's method and per-task results, against ADR-0008 decision 2.
+- The public candidate is `lower` (#262). Everything about the hidden slot (its draft, its gate results, the gate record) is in the harness (harness #25, where the coordinator commits the gate record). No hidden name, method or per-task result is stated here.
+
+### The gate's record (public slot)
+
+- **The scaffold:**
+  - Claude Code subagents, with Bash and file tools;
+  - a fresh copied directory holding only the task text and a `grade` wrapper (visible cases, at most 5 runs, counted outside the directory);
+  - the transcripts were searched for outside reads, and none was found.
+- **`lower`:** Opus passed every case in 2 grade runs. Haiku passed every case on its first grade. The slot is rejected in the "Haiku passed" direction.
+- **The hidden slot's result** is recorded in the harness.
+
+### What it says
+
+- **About the drafts.** The public draft's difficulty was one insight into a known method, and the smaller model has that knowledge. Shape B's bet is self-consistency over a long contract (decision 1), and such drafts do not test it.
+- **About shape B.** A warning sign, not the fifth ceiling. Only a mini guard's "too easy" counts as that (decision 4).
+- **About the scaffold, as far as is known.** Both use the same model, on Claude Code, with tools and up to 5 visible-case grades. The gate's prompt was not the benchmark's, and their relative strength is not measured. **From now on, the gate's Haiku gets the benchmark's prompt.**
+
+### Decision
+
+1. **A redesign per slot, in a changed direction.**
+   - **The direction:** a long contract with many interacting obligations and no single known method or reduction. The hard part is meeting all of them consistently: state, invariants that span commands, and properties that constrain one another.
+   - **The hidden slot's redesign** must not reuse the rejected draft.
+   - **It counts as new only if it can be checked.** After the gate, each solver (Opus and Haiku) writes a short approach report. The redesign counts as the new direction only if neither report names a single textbook method or reduction as the solution. If a report does, the slot uses its second redesign.
+2. **When the second redesign is skipped or spent.** If a new-direction redesign is also rejected because Haiku passed, the slot's last draft goes to the mini guard (decision 2), and the remaining redesign is not used. A rejection because the draft is too hard (Opus failed) keeps the second redesign.
+3. **A cheap mini guard for a draft the gate rejected.** It confirms or refutes "too easy" without four-language authoring.
+   - **The instrument:** ADR-0055's mini guard in every other respect: the sandbox, the `claude -p` Haiku agent, ADR-0054's Python limits, the flags, the saved outputs.
+   - **The checker:** grading uses the draft's Python prototype checker, unreadable from the agent's view. Before the run, it must accept a Python reference, reject 3 plausible mistakes and decision 2's corrupted outputs, and pass a differential fuzz of at least 1,000 small cases against a brute force that never trusts the certificate. If the checker cannot be kept unreadable in the sandbox, the full mini guard is used.
+   - **Confirming "too easy".** It counts toward the stop rule only after two checks:
+     - a second checker, written by a fresh agent from the text alone, regrades the saved outputs of every passing attempt; any disagreement is reviewed against the text;
+     - every case small enough is regraded by brute force.
+
+     "Not too easy" needs neither: full authoring then follows before the task is used.
+   - A checker fault is handled as decision 6 says.
+4. **The stop rule is unchanged.** Only a mini guard's confirmed "too easy" counts as the fifth ceiling.
+
+**Why.** The redesign tests the bet that the first drafts did not. Its direction is checked by the solvers' own reports, not by intent. The cheap mini guard saves four-language authoring for drafts that may only confirm a ceiling, and its "too easy" stands only when a second checker agrees.
+
+### To revert
+
+- Restore decision 2 as written: up to two redesigns, and full authoring before any mini guard.
+- Drop the direction rule.
+- A cheap mini guard's verdict given before the revert is set aside and is not counted toward the stop rule.
+
