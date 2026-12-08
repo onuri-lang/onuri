@@ -1282,13 +1282,9 @@ impl World<'_> {
                 match find(self, k) {
                     Some(i) => {
                         // The last entry fills the hole.
+                        // A `Map` deletes the index slot in place and allocates nothing,
+                        // in the tight mode too (#212: it used to rebuild the table).
                         let x = self.coll(h).items.swap_remove(i).1;
-                        // A `Map` rebuilds its index at the same size: the tight mode
-                        // allocates a table for that, which a heap limit can refuse.
-                        let table = self.coll(h).table;
-                        if heap && cfg.tight && !self.fits(table) {
-                            return Err(Trap);
-                        }
                         self.out.push(1);
                         self.show(x)?;
                     }
@@ -1403,10 +1399,6 @@ impl World<'_> {
                 for k in 0..KEYS {
                     if let Some(i) = self.coll(h).items.iter().position(|e| e.0 == k) {
                         let x = self.coll(h).items.swap_remove(i).1;
-                        let table = self.coll(h).table;
-                        if cfg.heap() && cfg.tight && !self.fits(table) {
-                            return Err(Trap);
-                        }
                         self.out.push(k);
                         self.show(x)?;
                     }

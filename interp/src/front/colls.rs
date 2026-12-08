@@ -1674,9 +1674,160 @@ fn map_try_insert(c: &Coll) -> ir::Func {
     )
 }
 
+/// `Map::remove(&k, out: Option<V>)`, O(1) expected (#212). The last entry moves into the hole,
+/// as before, so insertion order changes only as RFC-0007 states. The index table is kept in
+/// place, with no tombstones, so `find` and `place` (and so `get` and `insert`) are unchanged:
+/// - the removed key's slot is emptied by backward-shift deletion (linear probing): each later
+///   slot of its cluster whose key's home slot does not lie cyclically in `(hole, slot]` moves
+///   back into the hole, up to the first empty slot;
+/// - when an entry moved, the slot that holds the last entry's index + 1 (found by probing from
+///   that key's hash) is set to the hole's.
+fn map_remove(c: &Coll) -> ir::Func {
+    let sc = c.store();
+    let vt = c.val.clone();
+    let ot = builtin_enum_ty("Option", vec![vt.clone()]);
+    let mut b = B::new();
+    let tcap = b.load_f("%m", 2);
+    let z = b.u(0);
+    let none = b.cmp(CmpOp::Eq, &tcap, &z);
+    b.if_(none, |b| {
+        b.tag("%out", 1);
+        b.ret(None);
+    });
+    // Probe for the key, as `find` does, but keep the slot.
+    let (pos, mask, tab) = probe_start(&mut b, c, "%k");
+    let s = b.fa("%m", 0);
+    let (head, found, next) = (b.lbl(), b.lbl(), b.lbl());
+    b.br(&head, &head);
+    let p = b.op(Op::Load(pos.clone()));
+    let sp = b.op(Op::ElemAddr(tab.clone(), p.clone()));
+    let e = b.op(Op::Load(sp));
+    let z = b.u(0);
+    let empty = b.cmp(CmpOp::Eq, &e, &z);
+    b.if_(empty, |b| {
+        b.tag("%out", 1);
+        b.ret(None);
+    });
+    let one = b.u(1);
+    let i = b.bin(BinOp::Sub, &e, &one);
+    let entry = b.elem(&sc, &s, &i);
+    let kp = b.fa(&entry, 0);
+    let eq = b.key_eq(&kp, "%k", &c.key);
+    b.cond(eq, &found, &next, &next);
+    let one = b.u(1);
+    let n = b.bin(BinOp::Add, &p, &one);
+    let n = b.bin(BinOp::And, &n, &mask);
+    b.void(Op::Store(pos.clone(), n));
+    b.br(&head, &found);
+
+    // Found at slot `p`, entry `i`: the value out first.
+    let vp = b.fa(&entry, 1);
+    let d = b.fa("%out", opt_payload(&ot));
+    b.mv(&d, &vp, &vt);
+    b.tag("%out", 0);
+
+    // Backward-shift deletion from slot `p`. `(x + tcap - y) & mask` is the cyclic distance
+    // from `y` up to `x` (no overflow: both are below `tcap`, a power of two below 2^32).
+    let hole = b.slot(u32t());
+    b.void(Op::Store(hole.clone(), p.clone()));
+    let one = b.u(1);
+    let j0 = b.bin(BinOp::Add, &p, &one);
+    let j0 = b.bin(BinOp::And, &j0, &mask);
+    b.void(Op::Store(pos.clone(), j0));
+    let (shead, sbody, sout) = (b.lbl(), b.lbl(), b.lbl());
+    b.br(&shead, &shead);
+    let j = b.op(Op::Load(pos.clone()));
+    let jp = b.op(Op::ElemAddr(tab.clone(), j.clone()));
+    let x = b.op(Op::Load(jp));
+    let z = b.u(0);
+    let full = b.cmp(CmpOp::Ne, &x, &z);
+    b.cond(full, &sbody, &sout, &sbody);
+    let s2 = b.fa("%m", 0);
+    let one = b.u(1);
+    let xi = b.bin(BinOp::Sub, &x, &one);
+    let xe = b.elem(&sc, &s2, &xi);
+    let xk = b.fa(&xe, 0);
+    let h = b.op(Op::Call(c.f("hash"), vec!["%m".into(), xk]));
+    let h = b.op(Op::Trunc(u32t(), h));
+    let h = b.bin(BinOp::And, &h, &mask);
+    let hl = b.op(Op::Load(hole.clone()));
+    let jt = b.bin(BinOp::Add, &j, &tcap);
+    let from_home = b.bin(BinOp::Sub, &jt, &h);
+    let from_home = b.bin(BinOp::And, &from_home, &mask);
+    let from_hole = b.bin(BinOp::Sub, &jt, &hl);
+    let from_hole = b.bin(BinOp::And, &from_hole, &mask);
+    let back = b.cmp(CmpOp::Ge, &from_home, &from_hole);
+    {
+        let (tab, hole, j) = (tab.clone(), hole.clone(), j.clone());
+        b.if_(back, move |b| {
+            let hp = b.op(Op::ElemAddr(tab, hl));
+            b.void(Op::Store(hp, x));
+            b.void(Op::Store(hole, j));
+        });
+    }
+    let one = b.u(1);
+    let jn = b.bin(BinOp::Add, &j, &one);
+    let jn = b.bin(BinOp::And, &jn, &mask);
+    b.void(Op::Store(pos, jn));
+    b.br(&shead, &sout);
+    let hl = b.op(Op::Load(hole));
+    let hp = b.op(Op::ElemAddr(tab, hl));
+    let z = b.u(0);
+    b.void(Op::Store(hp, z));
+
+    // The last entry moves into the hole: its slot is repointed, then the entry is moved.
+    let s = b.fa("%m", 0);
+    let len = b.len(&s);
+    let one = b.u(1);
+    let last = b.bin(BinOp::Sub, &len, &one);
+    let moved = b.cmp(CmpOp::Ne, &i, &last);
+    {
+        let (c2, sc, et, last) = (c.clone(), sc.clone(), c.elem.clone(), last.clone());
+        b.if_(moved, move |b| {
+            let s = b.fa("%m", 0);
+            let lp = b.elem(&sc, &s, &last);
+            let lk = b.fa(&lp, 0);
+            let (pos, mask, tab) = probe_start(b, &c2, &lk);
+            let (rhead, rhit, rnext) = (b.lbl(), b.lbl(), b.lbl());
+            b.br(&rhead, &rhead);
+            let q = b.op(Op::Load(pos.clone()));
+            let qp = b.op(Op::ElemAddr(tab, q.clone()));
+            let y = b.op(Op::Load(qp.clone()));
+            let hit = b.cmp(CmpOp::Eq, &y, &len);
+            b.cond(hit, &rhit, &rnext, &rnext);
+            let one = b.u(1);
+            let qn = b.bin(BinOp::Add, &q, &one);
+            let qn = b.bin(BinOp::And, &qn, &mask);
+            b.void(Op::Store(pos, qn));
+            b.br(&rhead, &rhit);
+            b.void(Op::Store(qp, e));
+            let s = b.fa("%m", 0);
+            let ep = b.elem(&sc, &s, &i);
+            let lp = b.elem(&sc, &s, &last);
+            b.mv(&ep, &lp, &et);
+        });
+    }
+    // The entries' address again: the move above wrote through a pointer of its own.
+    let s = b.fa("%m", 0);
+    b.store_f(&s, 1, last);
+    b.finish(
+        c.f("remove"),
+        vec![
+            ("%m", ptr_to(c.ty.clone())),
+            ("%k", ptr_to(c.key.clone())),
+            ("%out", ptr_to(ot)),
+        ],
+        Ty::Unit,
+        c.no_heap(),
+    )
+}
+
 /// `get(&k, out: Option<V>)` (a copy; plain values only) and `remove(&k, out: Option<V>)` (the
-/// last entry moves into the hole; Map then rebuilds its index, O(len)).
+/// last entry moves into the hole). `Map::remove` is [`map_remove`].
 fn map_get_remove(c: &Coll, remove: bool) -> ir::Func {
+    if remove && c.kind == Kind::Map {
+        return map_remove(c);
+    }
     let sc = c.store();
     let vt = c.val.clone();
     let ot = builtin_enum_ty("Option", vec![vt.clone()]);
@@ -1706,14 +1857,6 @@ fn map_get_remove(c: &Coll, remove: bool) -> ir::Func {
             b.mv(&ep, &lp, &et);
         });
         b.store_f(&s, 1, last);
-        if c.kind == Kind::Map {
-            // ponytail: remove rebuilds the whole index, O(len); backward-shift deletion if
-            // remove-heavy maps matter.
-            // Same table size: nothing is allocated.
-            let t = b.load_f("%m", 2);
-            let no = b.op(Op::Const(Ty::Bool, ir::Lit::Bool(false)));
-            b.op(Op::Call(c.f("rebuild"), vec!["%m".into(), t, no]));
-        }
     }
     b.finish(
         c.f(if remove { "remove" } else { "get" }),
