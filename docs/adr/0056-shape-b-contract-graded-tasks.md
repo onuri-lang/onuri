@@ -163,3 +163,47 @@ This answers the security concern of the fresh judge (`debates/decisions/ADR-005
 - **Decisions 1 and 2:** restore ADR-0053 decision 3's fallback B as its option B describes it: its own grader PR, two designs per task, mutation survival, a differential checker fuzz, and no gate. The 4b revision is not the revert.
 - **Decision 3:** ADR-0055 decision 3's set returns: 4 maintenance tasks, 4 current build tasks by the SHA-256 rule, and 4 shape-A tasks.
 - **Decision 4:** drop the stop rule. Shape C or later is then open, by a new ADR.
+
+## Amendment 1 (2026-12-09): the first gate results, the direction of the redesigns, and a cheaper mini guard for a gate-rejected draft
+
+Decided by: the decision agent (for Lumina), on the coordinator's brief. The public candidate is `lower` (#262); the hidden candidate is in harness #25. No hidden name or figure is stated here.
+
+### The gate's record
+
+- **The scaffold:**
+  - Claude Code subagents (Opus or Haiku), with Bash and file tools;
+  - a fresh copied directory holding only the task text and a `grade` wrapper that runs the visible cases, at most 5 runs, counted outside the directory;
+  - the solvers were told not to read outside it. Their transcripts were searched for outside reads, and none was found.
+- **Both drafts passed for both models, on all cases, under the private final bundles:**
+  - **Opus:** `lower` in 2 grade runs (about 20 min); the hidden draft in 1 run (about 2 min).
+  - **Haiku:** `lower` in 1 run (about 14 min); the hidden draft in 1 run (about 2 min).
+- **So both slots are rejected in the "Haiku passed" direction.** Neither is a floor.
+
+### What this says
+
+- **About the drafts.** Each draft's difficulty was one insight into a known method: register allocation with parallel moves, and an LP dual or minimum-cost circulation. Haiku has that knowledge, as it had the algorithms of shape A. Shape B's bet was self-consistency over a long contract (decision 1), and these drafts did not test it: each had a single known solution.
+- **About shape B as a whole.** It is a warning sign, not yet the fifth ceiling. Two different contract tasks were both solved by Haiku on its first grade. Under decision 4, only the mini guard's "too easy" counts as the fifth ceiling.
+- **About the scaffold.** The gate's Haiku and the benchmark's agent are the same model, both on Claude Code, both with tools and up to 5 visible-case grades. Neither caps thinking, and the difference in their strength is not measured. So the gate is a fair forecast of the mini guard, neither clearly stronger nor weaker.
+
+### Decision
+
+1. **One redesign per slot, in a changed direction** (each slot has two allowed; this is the first).
+   - **The new direction:** a long contract with many interacting obligations and no single known method or reduction behind it. The hard part is meeting all obligations consistently: state, invariants that span commands, and properties that constrain one another.
+   - **What the design agent avoids:** a single insight that names a textbook algorithm, a scale that hints at a method, and a certificate that hints at a dual. It records why the contract has no single known solution.
+   - The gate runs again, unchanged.
+2. **If the redesign is also rejected because Haiku passed,** the slot does not use its second redesign. Two directions rejected the same way is enough evidence to test the shape. That slot's last draft goes to the mini guard (decision 2).
+3. **A cheaper mini guard for a draft the gate rejected.** Such a draft's mini guard only confirms "too easy", and the mini guard is Python only. So it may grade with the draft's prototype checker in Python, without four-language authoring, if the checker first passes these checks:
+   - it accepts a Python reference;
+   - it rejects 3 plausible mistakes and the corrupted outputs of decision 2;
+   - it passes a differential fuzz of at least 1,000 small cases against a brute force that never trusts the certificate.
+
+   A checker fault in this mini guard is handled as decision 6 says. If this mini guard is not "too easy", full authoring follows before the slot's task is used.
+4. **The stop rule is unchanged.** Only a mini guard's "too easy" counts as the fifth ceiling. If both slots' mini guards are too easy, decision 4 applies: a new ADR revisits 4b.
+
+**Why.** The redesign tests the bet that shape B was meant to test, and the drafts so far did not. Stopping after a second rejection avoids spending four more cold-solve rounds against a pattern already seen. The cheaper mini guard saves four-language authoring for drafts that are only being confirmed as too easy. The changes are small and easy to revert.
+
+### To revert
+
+- Restore decision 2 as written: up to two redesigns per slot, and full authoring before any mini guard.
+- Drop the direction rule.
+
