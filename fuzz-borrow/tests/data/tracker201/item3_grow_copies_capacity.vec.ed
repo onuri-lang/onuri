@@ -1,0 +1,10 @@
+# Issue #201 item 3: `copy.bytes` reads its source. `grow`'s copy loop bounded by the old
+# capacity instead of the length copies the slot of the element `truncate` dropped: dead, but
+# dead by its destructor, not by the length, so the copy only carried its deadness to the
+# destination before.
+# expect stale read
+# says `copy.bytes` from a value that is not there
+fn @Vec<Conn>.grow
+del 20 2
+ins 20 2
+  %v51 = field.addr %v, 2

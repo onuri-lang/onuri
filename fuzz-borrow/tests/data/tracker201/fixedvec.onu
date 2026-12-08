@@ -1,0 +1,15 @@
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { output(c.id); }
+#[entry] fn main() {
+    var one: FixedVec<u32, 4> = FixedVec::new();
+    let _ = one.push(7);
+    let _ = one.insert(0, 6);
+    output(one[0] + one[1]);
+    var full: FixedVec<Conn, 4> = FixedVec::new();
+    let _ = full.push(Conn { id: 10 }); let _ = full.push(Conn { id: 11 });
+    let _ = full.push(Conn { id: 12 }); let _ = full.push(Conn { id: 13 });
+    let c = full.remove(0);
+    output(c.id);
+    output(full.len());
+}

@@ -1,0 +1,12 @@
+# Issue #201 item 2: a method's own store that lowers its receiver's length, then a read of the
+# old index. `insert(0, x)` on a one-element vector stores length 0 before its shift loop loads
+# element 0. A store of exactly one less used to leave that slot live (as if the method were
+# moving the element out), so this ran clean; only `pop`, `truncate`, `swap_remove` and
+# `remove` move an element out.
+# expect stale read
+# says the slot holds no value
+fn @FixedVec<u32, 4>.insert
+ins 3 0
+  %mut.z = const u32 0
+  %mut.l = field.addr %v, 1
+  store %mut.l, %mut.z

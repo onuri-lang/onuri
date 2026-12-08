@@ -1,0 +1,8 @@
+# #222's review, on #201: `remove`'s shift loop runs once more (`lt j, len` made `le`). On a
+# full `FixedVec<Conn, 4>` the extra iteration copies from `elem.addr data, 4`, which is not a
+# slot of `[Conn; 4]` but the `len` field after it in the same object.
+# expect access outside the array
+fn @FixedVec<Conn, 4>.remove
+del 1 1
+ins 1 1
+  %v14 = le %v13, %v2

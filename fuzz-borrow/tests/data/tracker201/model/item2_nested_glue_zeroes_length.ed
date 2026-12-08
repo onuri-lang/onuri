@@ -1,0 +1,10 @@
+# Issue #201 item 2 in drop glue (CI sample survivor `shrink_store in
+# @drop.FixedVec<FixedVec<Conn, 2>, 3>`, read as equivalent): the glue stores length 0 into the
+# value it drops, then drops the inner vectors after it. The elements past the stored length
+# are dead from that store on, so the glue's next element is a stale read.
+# on FixedVec<Nested> cap 3 global assign
+fn @drop.FixedVec<FixedVec<Conn, 2>, 3>
+ins 2 4
+  %mut.z = const u32 0
+  %mut.l = field.addr %v, 1
+  store %mut.l, %mut.z

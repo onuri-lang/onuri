@@ -1,0 +1,10 @@
+# #222's review, on #201 (campaign survivor `const_bump in @FixedMap<u32, Conn, 4>.insert`,
+# read as equivalent in effect): the old value is copied out with one slot too many. For the
+# last entry of a full map that slot is the entries' `len` after the array, reached through an
+# address `elem.addr` computed inside the array.
+# on FixedMap<Res> cap 4
+# n 4
+fn @FixedMap<u32, Conn, 4>.insert
+del 1 6
+ins 1 6
+  %v16 = const u32 2

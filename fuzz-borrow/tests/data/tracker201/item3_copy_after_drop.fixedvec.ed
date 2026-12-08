@@ -1,0 +1,8 @@
+# Issue #201 item 3, a dropped value: `remove` runs the element's destructor and then copies it
+# out. The copy reads a value whose destructor ran; only its destination was marked dead before,
+# and the fault came later, at a read of the copy.
+# expect stale read
+# says `copy.bytes` from a value that is not there
+fn @FixedVec<Conn, 4>.remove
+ins 0 7
+  call @close(%v4)

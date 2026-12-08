@@ -1,0 +1,10 @@
+# Issue #201 item 2, in drop glue: the glue of `FixedVec<Conn, 4>` stores length 0 into the
+# value it drops, then hands its elements to the destructor. Drop glue was not watched for a
+# lower length, so the elements it read after its own shrink were live to the checks.
+# expect stale read
+# says the slot holds no value
+fn @drop.FixedVec<Conn, 4>
+ins 2 3
+  %mut.z = const u32 0
+  %mut.l = field.addr %v, 1
+  store %mut.l, %mut.z

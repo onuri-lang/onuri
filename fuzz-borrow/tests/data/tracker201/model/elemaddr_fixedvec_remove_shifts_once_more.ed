@@ -1,0 +1,10 @@
+# #222's review, on #201 (campaign survivors `flip_cmp` and `const_bump in
+# @FixedVec<Conn, 4>.remove`, read as equivalent in effect): the shift loop runs once more
+# (`lt j, len` made `le`). On a full vector the extra iteration copies from `elem.addr data,
+# cap`, the `len` field after the array in the same object.
+# on FixedVec<Res> cap 4
+# n 4
+fn @FixedVec<Conn, 4>.remove
+del 1 1
+ins 1 1
+  %v14 = le %v13, %v2

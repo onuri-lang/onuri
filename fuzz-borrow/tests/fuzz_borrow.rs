@@ -1809,6 +1809,64 @@ fn the_mutation_mode_makes_wrong_generators_and_the_oracle_sees_them() {
     }
 }
 
+/// Issue #201 items 2 and 3, and the `elem.addr` gap #222's review reported there (ADR-0049
+/// entry condition 4). Each script of `tests/data/tracker201` makes one generated function of
+/// the program it is named after (`<name>.<program>.ed`) do what the debug checks could not
+/// see: a store of one less in a method that moves nothing out, then a read of the old index; a
+/// shrinking store in drop glue; `copy.bytes` from slots that were never written, or from a
+/// value whose destructor ran; an `elem.addr` past an array into the field after it. Each must
+/// fault with the class its `# expect` line names (and the message its `# says` line quotes,
+/// where a later check would fault too). The unmutated programs, and `controls.onu`
+/// (every method that moves an element out, on one element; a fixed collection with spare
+/// capacity moved whole; a view of an array's last elements and an empty view at its end,
+/// with a field after it; a `Vec` with spare capacity grown), run clean.
+#[test]
+fn the_debug_checks_see_the_blind_spots_of_201() {
+    use fuzz::mutate;
+    let dir = repo().join("fuzz-borrow/tests/data/tracker201");
+    let run = |base: &str, script: Option<&str>| {
+        let src = std::fs::read_to_string(dir.join(format!("{base}.onu"))).unwrap();
+        let mut mk = borrowck::compile_marked(&src, Candidate::A)
+            .unwrap_or_else(|d| panic!("{base}: {}", d.to_json()));
+        if let Some(s) = script {
+            mutate::apply_script(&mut mk.module, s).unwrap_or_else(|e| panic!("{base}: {e}"));
+        }
+        onuri_interp::check::check(&mk.module).unwrap_or_else(|e| panic!("{base}: {e:?}"));
+        fuzz::run_marked(&mk, ref_params(&src).unwrap(), &src)
+    };
+    for base in ["fixedvec", "vec", "controls"] {
+        let v = run(base, None);
+        assert!(matches!(v, Verdict::Clean), "{base}: {v:?}");
+    }
+    let mut scripts: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "ed"))
+        .collect();
+    scripts.sort();
+    assert_eq!(scripts.len(), 5);
+    let mut bad = Vec::new();
+    for f in scripts {
+        let name = f.file_name().unwrap().to_string_lossy().to_string();
+        let text = std::fs::read_to_string(&f).unwrap();
+        let expect = text
+            .lines()
+            .find_map(|l| l.strip_prefix("# expect "))
+            .unwrap_or_else(|| panic!("{name}: no `# expect` line"));
+        // `# says`: the message, where an earlier check could fault later for another reason.
+        let says = text.lines().find_map(|l| l.strip_prefix("# says "));
+        match run(name.split('.').nth(1).unwrap(), Some(&text)) {
+            Verdict::Hole { class, diag, .. }
+                if class == expect && says.is_none_or(|m| diag.contains(m)) =>
+            {
+                assert!(diag.contains("debug check"), "{name}: {diag}");
+            }
+            v => bad.push(format!("{name}: expected `{expect}`, got {v:?}")),
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
 /// The run-time oracle on the holes of the two reviews of #186 (issue #201; ADR-0045 decision
 /// 5). Each script of `tests/data/holes` makes a wrong generated method of the program it is
 /// named after (`<name>.<program>.ed`). The debug checks with the loan tracker fault on every

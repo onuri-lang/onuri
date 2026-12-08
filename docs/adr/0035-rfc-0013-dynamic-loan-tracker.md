@@ -118,6 +118,16 @@ The reproducer and its two controls fault; the safe twin is accepted by both che
 - `oir-fuzz-borrow fuzz` exits with failure when it found a hole, an internal error, an untracked function, an IR-check hole or a reference mismatch.
 - The comment of `the_tracker_follows_a_guarded_root` says what the test shows.
 
+### 11. Issue #201 items 2 and 3, and an array bound (ADR-0049 entry condition 4)
+
+The checks of #201 run beside the tracker (`interp::dbg`, module docs, "Drop accounting and what a method's own code does"); ADR-0045 decision 5 lists them. Closing items 2 and 3 changed three things:
+
+- **An own-store shrink poisons the slots above it.** A store of exactly one less used to leave the slot at the new length live in every collection method, as if each moved an element out; a mutant `insert` that stored length 0 into a one-element vector and then read element 0 ran clean. The exemption is now only for `pop`, `truncate`, `swap_remove` and `remove`. Drop glue of a collection is watched like a method, with no exemption.
+- **`copy.bytes` from a dead slot is a read.** Only a slot dead by its collection's length was checked; a value dead by its destructor or a scope end, or never written (`grow` copying a fresh buffer's slots past the length), only passed its deadness to the destination. Now a copied value none of whose slots holds a value is a stale read. A value with one live slot is still a value, so an enum whose unused payload was dropped is not a fault.
+- **An `elem.addr` stays in its array** (#222's review, reported on #201). With the tracker on, an address inside an array carries the array's slots (set by `field.addr` of an array field, and by `elem.addr` from a pointer to an array that is not itself inside a bounded array: lowering walks a nested array through the inner array's pointer), and so does every address derived from it; an access outside them is a fault even inside the same object. Without the tracker there are no tags, so the physical-only mode does not have this check.
+
+Item 1 (double and lost drops) was closed by the drop accounting of ADR-0045 decision 5; nothing here changes it. Reproducers and controls: `fuzz-borrow/tests/data/tracker201`; each test fails with its check switched off. Nothing here runs outside the debug checks: no metered step count or result changes (the 956 cases of the pilot and stage-2 Onuri references: 238,996,645 steps, every case's count and output identical).
+
 ## Consequences
 
 - The ground truth of `oir-fuzz-borrow` (`run`, `fuzz`, `fuzz --shadow`), of `disagree.txt`'s entries and of the #71 suite is: the physical checks, the loan tracker, and both again with tight growth. A clean run counts as evidence about loans only when no function of the program was untracked (decision 1); every campaign prints that count.
