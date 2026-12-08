@@ -1,0 +1,55 @@
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { output(c.id); }
+struct P { x: [u32; 4], y: u32 }
+fn sum(s: &[u32]) -> u32 { var t: u32 = 0; for i in 0..s.len() { t = t + s[i]; } return t; }
+#[entry] fn main() {
+    // A store of one less in the methods that move an element out, on one element.
+    var a: FixedVec<Conn, 4> = FixedVec::new();
+    let _ = a.push(Conn { id: 1 });
+    match a.pop() { Some(c) => { output(c.id); } None => { } }
+    let _ = a.push(Conn { id: 2 });
+    let r = a.remove(0);
+    output(r.id);
+    let _ = a.push(Conn { id: 3 });
+    let s = a.swap_remove(0);
+    output(s.id);
+    let _ = a.push(Conn { id: 4 });
+    a.truncate(0);
+    var v: Vec<Conn> = Vec::new();
+    v.push(Conn { id: 5 });
+    match v.pop() { Some(c) => { output(c.id); } None => { } }
+    v.push(Conn { id: 6 });
+    let w = v.remove(0);
+    output(w.id);
+    v.push(Conn { id: 7 });
+    let x = v.swap_remove(0);
+    output(x.id);
+    v.push(Conn { id: 8 });
+    v.truncate(0);
+    // An enum whose payload was dropped and written again, copied whole.
+    var q: FixedVec<Option<Conn>, 2> = FixedVec::new();
+    let _ = q.push(Some(Conn { id: 9 }));
+    q.truncate(0);
+    let _ = q.push(None);
+    match q.pop() { Some(e) => { output(e.is_none() as u32); } None => { } }
+    let _ = q.push(None);
+    let q2 = q;
+    output(q2.len());
+    // A fixed collection with spare capacity moved whole; a view of the last element and an
+    // empty view at the end of an array that a field follows.
+    var f: FixedVec<u32, 4> = FixedVec::new();
+    let _ = f.push(1);
+    let g = f;
+    output(g.len());
+    var p = P { x: [1, 2, 3, 4], y: 9 };
+    output(sum(&p.x[1..4]));
+    output(sum(&p.x[4..4]));
+    p.y = 10;
+    output(p.x[3] + p.y);
+    // A Vec built with spare capacity and grown.
+    var u: Vec<u32> = Vec::with_capacity(4);
+    u.push(1);
+    u.reserve(8);
+    output(u[0]);
+}

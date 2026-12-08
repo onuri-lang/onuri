@@ -1,0 +1,7 @@
+# Issue #201 item 3 (CI sample survivor `wrong_field in @Vec<Entry<u32, u32>>.grow`): the
+# same edit on a map's entries.
+# on Map<Scalar> tight
+fn @Vec<Entry<u32, u32>>.grow
+del 16 2
+ins 16 2
+  %v43 = field.addr %v, 2

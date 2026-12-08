@@ -1,0 +1,8 @@
+# Issue #201 item 3 (CI sample survivor `wrong_field in @Vec<Option<Conn>>.grow`, read as
+# equivalent in effect): `grow`'s copy loop bounded by the old capacity instead of the length
+# copies slots of the old buffer that hold no value. `copy.bytes` now reads its source.
+# on Vec<OptRes> tight
+fn @Vec<Option<Conn>>.grow
+del 16 2
+ins 16 2
+  %v43 = field.addr %v, 2

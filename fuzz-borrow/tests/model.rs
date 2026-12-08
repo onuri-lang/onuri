@@ -247,6 +247,46 @@ fn the_model_kills_the_mutants_of_the_review_of_208() {
     assert!(survivors.is_empty(), "{}", survivors.join("\n"));
 }
 
+/// Issue #201 items 2 and 3 and the `elem.addr` gap reported there by #222's review (ADR-0049
+/// entry condition 4): the survivors of the mutation campaigns that were read as equivalent or
+/// equivalent in effect only because the debug checks could not see what they do. Each script
+/// of `tests/data/tracker201/model` is such a mutant (drop glue that zeroes the length of the
+/// value it drops; `grow` copying the old capacity; a copy or shift one slot past an array into
+/// the field after it), and the model's drivers now kill each one. Without the `copy.bytes`
+/// check the two `grow` scripts survive, and without the glue watch the glue script does. The
+/// two `elem.addr` scripts are killed by either check: on a state that is not full, the extra
+/// slot is past the length and never written (the `copy.bytes` check); on a full one, it is the
+/// `len` field (the array bound, which `tracker201/elemaddr_remove_past_array` tests alone).
+#[test]
+fn the_model_kills_the_blind_spot_mutants_of_201() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tracker201/model");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "ed"))
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 5);
+    let survivors: Vec<String> = each(&files, |f| {
+        let name = f.file_name().unwrap().to_string_lossy().into_owned();
+        let script = std::fs::read_to_string(f).unwrap();
+        // `# n N`: the state size the survivor was found at (a `cap 4` driver needs 4).
+        let n = script
+            .lines()
+            .find_map(|l| l.strip_prefix("# n ")?.trim().parse().ok())
+            .unwrap_or(3);
+        match model::kills_script_with(&script, n, false, false) {
+            Ok(Some(_)) => None,
+            Ok(None) => Some(format!("{name}: survives")),
+            Err(e) => Some(format!("{name}: {e}")),
+        }
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(survivors.is_empty(), "{}", survivors.join("\n"));
+}
+
 /// The `Map` seed (ADR-0030; issue #174 item 5). The cases with the most entries of the two
 /// `Map<Res>` drivers without limits run with two host seeds (`model::validate` runs a smaller
 /// probe of the same kind on every `Map` driver): the output is the model's with either (the seed changes nothing a program can

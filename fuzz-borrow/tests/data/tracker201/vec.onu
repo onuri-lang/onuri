@@ -1,0 +1,11 @@
+extern fn output(v: u32);
+#[drop(close)] resource struct Conn { id: u32 }
+fn close(c: Conn) { output(c.id); }
+#[entry] fn main() {
+    var v: Vec<Conn> = Vec::new();
+    v.push(Conn { id: 1 });
+    v.push(Conn { id: 2 });
+    v.truncate(1);
+    v.reserve(8);
+    output(v.len());
+}

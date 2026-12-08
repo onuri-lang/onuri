@@ -96,8 +96,8 @@
 //!
 //! # Drop accounting and what a method's own code does (issue #201)
 //!
-//! Three things the checks above could not see, and now do. None depends on the loan rules, so
-//! they run with and without the loan tracker.
+//! Things the checks above could not see, and now do. All but the last depend on no loan
+//! rule, so they run with and without the loan tracker.
 //!
 //! - **Each resource value is dropped once.** A slot remembers which value it holds: a `store`
 //!   makes a new one, and a `copy.bytes` of a type that holds a resource (a type with a
@@ -113,14 +113,28 @@
 //!   after it.
 //! - **A method's own shrinking store.** When a collection method stores a lower length into
 //!   its receiver, the element slots from the new length up to the old one are dead from that
-//!   instruction on, not only when the method returns. The exception is a store of exactly
-//!   one less: the slot at the new length is the element the method is moving out (`pop`,
-//!   `truncate`, `swap_remove`), and it dies when the method returns or calls a destructor.
+//!   instruction on, not only when the method returns. The one exception is a store of
+//!   exactly one less in a method that moves an element out ([`moves_out`]: `pop`, `truncate`,
+//!   `swap_remove`, `remove`): the slot at the new length is the element it is moving, and it
+//!   dies when the method returns or calls a destructor. Anywhere else (a `get`, an `insert`,
+//!   a `push` that stores a lower length) the slot dies at the store. A collection's drop glue
+//!   is watched the same way, with no exception: it never lowers the length of the value it
+//!   drops, so the elements it would drop after such a store are gone.
 //! - **`copy.bytes` reads.** Copying a struct out of a slot that is past its collection's
-//!   length is a stale read like a `load`. A fixed collection moved whole still copies its
-//!   spare slots: the spare capacity of every `FixedVec`, `FixedString` and `FixedMap` inside
-//!   the copied type is exempt, and so is a slot that is dead for another reason (the unused
-//!   payload of an enum that was dropped and written again).
+//!   length is a stale read like a `load`; so is copying a value none of whose slots holds a
+//!   value (each slot dead for any reason, or never written: a fresh buffer's slots past the
+//!   length). A fixed collection moved whole still copies its spare slots: the spare capacity
+//!   of every `FixedVec`, `FixedString` and `FixedMap` inside the copied type is exempt, and a
+//!   value with one live slot is a value (the tag of an enum whose unused payload was dropped
+//!   and written again).
+//! - **An address inside an array stays in it** (loan tracker; #222's review). `field.addr`
+//!   of an array field, and `elem.addr` from a pointer to an array that no bound covers yet,
+//!   tag their result with the array's slots (an array inside an array is no bound of its
+//!   own: lowering walks a nested array through the inner array's pointer), and every address
+//!   computed from that one (`elem.addr`, `field.addr`, a `borrow.*` marker) keeps the bound.
+//!   An access through it outside the array is a fault, also where the object goes on after
+//!   the array (a `FixedVec`'s `len`). Computing such an address is not: an empty view at the
+//!   end of an array points at the next field. A pointer loaded from memory starts unbounded.
 //!
 //! Both models assume `&` gives no interior mutability: nothing may change memory a live `&`
 //! view covers. That holds for the subset the fuzzer generates (no `Atomic` behind `&`, no
@@ -130,6 +144,15 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ir::Func;
+
+/// Whether the generated collection method `f` moves an element out of its receiver by
+/// lowering the length by one first (issue #201): only in these may a store of exactly one less
+/// leave the slot at the new length readable until the method returns or calls a destructor.
+/// In every other method, and in drop glue, any lower length kills every slot it uncovers.
+pub fn moves_out(f: &str) -> bool {
+    const MOVES_OUT: [&str; 4] = [".pop", ".truncate", ".swap_remove", ".remove"];
+    !f.starts_with("@drop.") && MOVES_OUT.iter().any(|m| f.ends_with(m))
+}
 
 /// What the debug checks need from the program besides its IR.
 #[derive(Debug, Clone, Default)]
@@ -272,9 +295,15 @@ pub(super) struct Dbg {
     /// What the innermost running call was called on, if it is drop glue: (object, slot, type).
     /// The type is the pointer's shared `Arc<Ty>`; `==` on it compares the types structurally.
     pub glue_arg: Option<(usize, u64, std::sync::Arc<crate::ir::Ty>)>,
-    /// The length slot of each collection method's receiver now running (innermost last), in
-    /// both modes: a lower length stored there kills the slots it uncovers at once.
-    pub recv_len: Vec<Option<(super::Val, usize, usize)>>,
+    /// The length slot of each collection method's receiver, and of each collection's drop
+    /// glue's value, now running (innermost last), in both modes: a lower length stored there
+    /// kills the slots it uncovers at once. The flag: the function moves an element out, so a
+    /// store of exactly one less leaves the slot at the new length to it ([`moves_out`]).
+    pub recv_len: Vec<Option<(super::Val, usize, usize, bool)>>,
+    /// Loan tracker: the array each address computed by `elem.addr` from a pointer to an array
+    /// (and each address computed from such an address) lies in, by tag: (object, first slot,
+    /// end). An access through the tag outside it is a fault, also inside the same object.
+    bounds: HashMap<u32, (usize, usize, usize)>,
     /// The resource types of the program: the struct each `#[drop]` function takes, and that
     /// function.
     pub res_types: HashMap<String, String>,
@@ -348,6 +377,16 @@ impl Dbg {
 
     /// Check one access to slot `i` of object `o` through a pointer with tag `tag`.
     pub fn check(&self, tag: u32, o: usize, i: usize, a: Access) -> Result<(), String> {
+        if tag != 0
+            && let Some(&(bo, lo, hi)) = self.bounds.get(&tag)
+            && bo == o
+            && !(lo..hi).contains(&i)
+        {
+            return Err(
+                "debug check: access outside the array it indexes: the address was computed by `elem.addr` past the array's end (or before its start), into the rest of the object that holds it"
+                    .into(),
+            );
+        }
         if a == Access::CopyLive
             && self.dead.contains(&(o, i))
             && self.last.get(&(o, i)).is_some_and(|l| l.2 == Cause::Spare)
@@ -664,6 +703,35 @@ impl Dbg {
     pub fn open(&mut self, t: u32) {
         if t != 0 && self.tag(t).kind != Kind::Derived && self.tag(t).line != 0 {
             self.tags[t as usize - 1].open = true;
+        }
+    }
+
+    /// Whether slot `i` of `o` is dead (past a length, its scope ended, its destructor ran).
+    pub fn is_dead(&self, o: usize, i: usize) -> bool {
+        self.dead.contains(&(o, i))
+    }
+
+    /// The address with tag `t` was computed from one with tag `parent` (`elem.addr`,
+    /// `field.addr`, a `borrow.*` marker); `array` is the array it is the start of or lies in
+    /// (object, first slot, end), if the instruction made one. `field.addr` of an array field
+    /// bounds its result to that field (`FixedVec`'s data, whose `len` follows), whatever its
+    /// parent's bound. `elem.addr` into an array keeps its parent's bound if it has one, and
+    /// takes the array's only if not: lowering steps through a nested array with the inner
+    /// array's pointer (`[[0u16; 5]; 4]` is filled by one loop of 20 over a `[u16; 5]`
+    /// pointer), so an array inside an array is no bound of its own.
+    pub fn bound(
+        &mut self,
+        t: u32,
+        parent: u32,
+        array: Option<(usize, usize, usize)>,
+        field: bool,
+    ) {
+        if t == parent || t == 0 {
+            return;
+        }
+        let up = self.bounds.get(&parent).copied();
+        if let Some(b) = if field { array.or(up) } else { up.or(array) } {
+            self.bounds.insert(t, b);
         }
     }
 

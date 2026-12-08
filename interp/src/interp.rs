@@ -1014,6 +1014,53 @@ impl Memory {
         (carries, spare)
     }
 
+    /// Debug checks (issue #201): `copy.bytes` of `n` slots from `s` reads them. A source value
+    /// (each run of the slots of `s`'s pointee; all `n` when it has none) in which no slot holds
+    /// a value is a stale read: every slot is dead (past a length, its scope ended, its
+    /// destructor ran) or was never written (a fresh buffer's slots past the length). The spare
+    /// capacity of a fixed collection copied with it (`plan`) is not looked at. A value with one
+    /// live slot is a value (an enum whose unused payload was dropped is still its tag).
+    fn dbg_copy_reads(&self, s: &Val, n: u64, plan: &dbg::CopyPlan) -> Result<(), String> {
+        let (Some(d), Val::Ptr { pointee, .. }) = (&self.dbg, s) else {
+            return Ok(());
+        };
+        let es = match slots(pointee) {
+            0 => n,
+            k => k,
+        };
+        let mut k = 0;
+        while k < n {
+            let end = k.saturating_add(es).min(n);
+            let (mut looked, mut held) = (false, false);
+            for off in k..end {
+                let Ok((o, i)) = self.resolve(s, off) else {
+                    // `copy_slot` reports it.
+                    return Ok(());
+                };
+                if plan
+                    .1
+                    .iter()
+                    .any(|&(po, a, b)| po == o && (a..b).contains(&i))
+                {
+                    continue;
+                }
+                looked = true;
+                if self.objs[o].slots[i].is_some() && !d.is_dead(o, i) {
+                    held = true;
+                    break;
+                }
+            }
+            if looked && !held {
+                return Err(
+                    "debug check: stale read: `copy.bytes` from a value that is not there (every slot of it is past its collection's length, was never written, or was dropped or ended its scope)"
+                        .into(),
+                );
+            }
+            k = end;
+        }
+        Ok(())
+    }
+
     /// The spare capacity of the fixed collections inside the value of type `t` at `at`.
     fn dbg_spare(&self, obj: usize, at: usize, t: &Ty, out: &mut Vec<(usize, usize, usize)>) {
         if out.len() >= Self::MAX_RANGES {
@@ -1052,11 +1099,12 @@ impl Memory {
         }
     }
 
-    /// Debug checks (issue #201): a collection method stored the length `new` over `old` in
-    /// its receiver `p`. The slots the length no longer covers are dead now; a store of one
-    /// less leaves the slot at the new length to the method (the element it is moving out).
-    fn dbg_shrunk(&mut self, p: &Val, old: usize, new: usize) {
-        if old - new > 1 {
+    /// Debug checks (issue #201): a collection method or drop glue stored the length `new` over
+    /// `old` in its receiver `p`. The slots the length no longer covers are dead now. Only in a
+    /// method that moves an element out (`moves_out`: `pop`, `truncate`, `swap_remove`,
+    /// `remove`) does a store of exactly one less leave the slot at the new length to it.
+    fn dbg_shrunk(&mut self, p: &Val, old: usize, new: usize, moves_out: bool) {
+        if old - new > 1 || !moves_out {
             self.dbg_coll_range(p, Some((new, old)));
         }
     }
@@ -1157,11 +1205,11 @@ impl Memory {
                 .rev()
                 .flatten()
                 .find(|r| (r.1, r.2) == (o, i))
-                .map(|r| (r.0.clone(), *old as usize, *new as usize)),
+                .map(|r| (r.0.clone(), *old as usize, *new as usize, r.3)),
             _ => None,
         };
-        if let Some((recv, old, new)) = shrunk {
-            self.dbg_shrunk(&recv, old, new);
+        if let Some((recv, old, new, moves_out)) = shrunk {
+            self.dbg_shrunk(&recv, old, new, moves_out);
         }
         if let Some(d) = &mut self.dbg {
             d.check(tag_of(p), o, i, dbg::Access::Write)?;
@@ -2035,13 +2083,20 @@ impl<'m, H: Host> Machine<'m, H> {
         let loans = self.mem.dbg.as_ref().is_some_and(|d| d.loans);
         // Issue #201, in both modes: a receiver's length slot is watched for a lower length,
         // and each resource value is dropped once.
-        let len_slot = recv.as_ref().and_then(|p| {
+        // A collection's drop glue is watched like a method: it has no reason to store a lower
+        // length into the value it drops, and the elements it drops after such a store are gone.
+        let glue_of = f
+            .name
+            .strip_prefix("@drop.")
+            .is_some_and(|n| COLLS.iter().any(|c| n.starts_with(&c[1..])))
+            .then(|| args.first().cloned())
+            .flatten();
+        let watched = recv.is_some() || glue_of.is_some();
+        let len_slot = recv.as_ref().or(glue_of.as_ref()).and_then(|p| {
             let (o, i) = self.mem.dbg_len_slot(p)?;
-            Some((p.clone(), o, i))
+            Some((p.clone(), o, i, dbg::moves_out(&f.name)))
         });
-        if recv.is_some()
-            && let Some(d) = self.mem.dbg.as_mut()
-        {
+        if watched && let Some(d) = self.mem.dbg.as_mut() {
             d.recv_len.push(len_slot);
         }
         // Test use only: which generated functions user destructors run under.
@@ -2049,9 +2104,7 @@ impl<'m, H: Host> Machine<'m, H> {
         let dropping = match self.dbg_drop_enter(f, &args) {
             Ok(k) => k,
             Err(m) => {
-                if recv.is_some()
-                    && let Some(d) = self.mem.dbg.as_mut()
-                {
+                if watched && let Some(d) = self.mem.dbg.as_mut() {
                     d.recv_len.pop();
                 }
                 return Err(rt(f.line, m));
@@ -2061,9 +2114,7 @@ impl<'m, H: Host> Machine<'m, H> {
         if framed && let Some(g) = self.mem.dbg.as_mut().and_then(|d| d.gen_frames.as_mut()) {
             g.pop();
         }
-        if recv.is_some()
-            && let Some(d) = self.mem.dbg.as_mut()
-        {
+        if watched && let Some(d) = self.mem.dbg.as_mut() {
             d.recv_len.pop();
         }
         if r.is_ok() {
@@ -2531,7 +2582,9 @@ impl<'m, H: Host> Machine<'m, H> {
                 // `&mut s[0..0]` where `s` is `&mut p.x[2..2]` points at `p.y`, and a write
                 // of `p.y` made the reborrow a fault in a sound program).
                 if let (Val::Ptr { tag, .. }, Some(d)) = (&mut v, self.mem.dbg.as_mut()) {
-                    *tag = d.borrowed(*tag, *unique, &f.name, *line);
+                    let parent = *tag;
+                    *tag = d.borrowed(parent, *unique, &f.name, *line);
+                    d.bound(*tag, parent, None, false);
                 }
                 if let Some(d) = &inst.dest {
                     fr.env.insert(d.as_str(), v);
@@ -2590,12 +2643,38 @@ impl<'m, H: Host> Machine<'m, H> {
     /// is a loan derived from that pointer's; so is an owning pointer loaded through one (a
     /// pointer stored with a loan keeps it).
     fn loan_result(&mut self, inst: &Inst, mut v: Val, env: &HashMap<&str, Val>) -> Val {
+        if self.mem.dbg.is_none() {
+            return v;
+        }
+        // Issue #201: an `elem.addr` from a pointer to an array stays inside that array, also
+        // where the object that holds the array goes on (`FixedVec`'s length after its data).
+        // `field.addr` of an array field: the field is the bound. `elem.addr` from a pointer
+        // to an array: the array, unless the pointer already lies in a bounded array.
+        let array_at = |tys: &mut TyCache, p: Option<&Val>| match p {
+            Some(Val::Ptr {
+                loc: Loc::Obj { obj, idx, .. },
+                pointee,
+                ..
+            }) if matches!(**pointee, Ty::Array(..)) => {
+                let n = tys.shape(pointee).slots;
+                Some((*obj, *idx as usize, idx.saturating_add(n) as usize))
+            }
+            _ => None,
+        };
+        let array = match &inst.op {
+            Op::ElemAddr(p, _) => array_at(&mut self.tys, env.get(p.as_str())),
+            Op::FieldAddr(..) => array_at(&mut self.tys, Some(&v)),
+            _ => None,
+        };
+        let field = matches!(inst.op, Op::FieldAddr(..));
         let Some(d) = self.mem.dbg.as_mut() else {
             return v;
         };
         match (&inst.op, &mut v) {
             (Op::ElemAddr(..) | Op::FieldAddr(..), Val::Ptr { tag, .. }) => {
-                *tag = d.derived(*tag);
+                let parent = *tag;
+                *tag = d.derived(parent);
+                d.bound(*tag, parent, array, field);
             }
             (Op::Load(p), Val::Ptr { tag, .. }) if *tag == 0 => {
                 *tag = d.derived(env.get(p.as_str()).map_or(0, tag_of));
@@ -3761,6 +3840,9 @@ impl<'m, H: Host> Machine<'m, H> {
                     // Debug checks (issue #201): which source slots may be dead, and whether
                     // the copy moves a resource.
                     let plan = self.mem.dbg_copy_plan(&s, n);
+                    self.mem
+                        .dbg_copy_reads(&s, n, &plan)
+                        .map_err(|m| rt(line, m))?;
                     if let Some(g) = self.mem.dbg.as_mut() {
                         g.copy = Some(plan);
                     }

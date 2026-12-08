@@ -1460,6 +1460,7 @@ fn classify(d: &Diag) -> Option<String> {
         "dynamic loan violation",
         "stale read through a shared view",
         "stale read",
+        "access outside the array",
         "use after scope end",
         "use after return",
         "alias of a unique borrow",
