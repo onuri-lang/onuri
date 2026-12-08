@@ -1632,14 +1632,13 @@ def checker_versions(results):
 
 
 def versions_record(results):
-    """The checker versions for the record: every task's (harness only), and what the public
-    record may carry, the public tasks' by name and the hidden ones' only as a digest, so two
-    models' directories can be compared without naming a hidden task (ADR-0008 decision 2)."""
+    """The checker versions for the record: every task's (harness only, `guard.json`), and what
+    the public record may carry, the public tasks' alone. A hidden task's version is not
+    published in any form, not even hashed: its name and version are guessable inputs
+    (security re-review of #267); two models' directories are compared in the harness."""
     vs = checker_versions(results)
     kinds = {r["task"]: r.get("kind", "public") for r in results}
-    hidden = sorted((t, v) for t, v in vs.items() if kinds.get(t) == "hidden")
-    return vs, {"public": {t: v for t, v in vs.items() if kinds.get(t) != "hidden"},
-                "harness_only_sha256": hashlib.sha256(json.dumps(hidden).encode()).hexdigest() if hidden else None}
+    return vs, {t: v for t, v in vs.items() if kinds.get(t) == "public"}
 
 
 def summarize(summary, results, out, ref_steps):

@@ -366,10 +366,9 @@ class ContractGrades(unittest.TestCase):
         self.assertEqual(summary["verdict"], "incomplete")
         self.assertIn("checker versions differ", summary["verdict_text"])
         self.assertEqual(sorted(summary["untallied"]), ["t.python.1", "t.python.2", "t.python.3"])
-        pub = summary["public_summary"]["checker_versions"]
-        self.assertEqual(pub["public"], {"t": ["v1", "v2"]})
-        self.assertNotIn('"u"', json.dumps(pub))
-        self.assertIsNotNone(pub["harness_only_sha256"])
+        # Only public tasks' versions are public; hidden ones are in guard.json alone.
+        self.assertEqual(summary["public_summary"]["checker_versions"], {"t": ["v1", "v2"]})
+        self.assertEqual(summary["checker_versions"]["u"], ["u1"])
         # The records themselves are kept as they were.
         self.assertIs(summary["attempts"][0]["final_ok"], True)
 

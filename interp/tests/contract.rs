@@ -7,10 +7,13 @@
 //! The grade's settings (the net, the check limit, the fault switch) are global: the tests
 //! here run one at a time.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use onuri_interp::bench::{Contract, Task, Violation, check_text, register};
+use bench_check::fixtures::{
+    FAULTY as FAULTY_CONTRACT, FIXED, SLOW as SLOW_CONTRACT, SLOW_STARTED,
+};
+use onuri_interp::bench::{Task, check_text, register};
 use onuri_interp::front::Candidate;
 use onuri_interp::pilot::{
     Checked, Grade, SAVED_MAGIC, Subset, check_output, grade, grade_files, grade_files_subset,
@@ -27,9 +30,10 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     g
 }
 
-/// The example checker lives with the checkers, in `bench-check` (built with overflow checks,
-/// under the arithmetic lints: ADR-0056 decision 6 rule 4).
+/// The example checker lives with the checkers, in `bench-check`, as every checker must
+/// (ADR-0056 decision 6 rule 4); the faulty and slow ones are its test fixtures.
 use bench_check::example as order;
+use bench_check::example::CONTRACT as ORDER_CONTRACT;
 
 const ORDER_TEXT: &str = "# Task: order (a test fixture)\n\n\
 Print the indices `0..n` of the input's `n` values, each once, in an order in which the values \
@@ -54,13 +58,6 @@ fn order_example(input: &[u32]) -> Vec<u32> {
     p
 }
 
-static ORDER_CONTRACT: Contract = Contract {
-    version: "order-1",
-    max_output: order::max_output,
-    check: order::check,
-    overflow_probe: bench_check::overflow_probe,
-};
-
 static ORDER: Task = Task {
     name: "contract-order",
     text: ORDER_TEXT,
@@ -71,46 +68,11 @@ static ORDER: Task = Task {
     contract: Some(&ORDER_CONTRACT),
 };
 
-/// Until fixed, the faulty checker panics on any output that starts with index 0 of an input
-/// of 3 or more values: visible case 1 (`5 5 1`) is spared, so are inputs shorter than 3.
-static FIXED: AtomicBool = AtomicBool::new(false);
-
-fn faulty_check(input: &[u32], output: &[u32]) -> Result<(), Violation> {
-    if !FIXED.load(Ordering::SeqCst) && input.len() >= 3 && output.first() == Some(&0) {
-        panic!("the faulty checker's bug");
-    }
-    order::check(input, output)
-}
-
-static FAULTY_CONTRACT: Contract = Contract {
-    version: "faulty-1",
-    max_output: order::max_output,
-    check: faulty_check,
-    overflow_probe: bench_check::overflow_probe,
-};
-
 static FAULTY: Task = Task {
     name: "contract-faulty",
     text: ORDER_TEXT,
     contract: Some(&FAULTY_CONTRACT),
     ..ORDER_LIKE
-};
-
-/// Checks of the slow checker started.
-static SLOW_STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// A checker that takes 150 ms per case (the net and limit tests).
-fn slow_check(input: &[u32], output: &[u32]) -> Result<(), Violation> {
-    SLOW_STARTED.fetch_add(1, Ordering::SeqCst);
-    std::thread::sleep(Duration::from_millis(150));
-    order::check(input, output)
-}
-
-static SLOW_CONTRACT: Contract = Contract {
-    version: "slow-1",
-    max_output: order::max_output,
-    check: slow_check,
-    overflow_probe: bench_check::overflow_probe,
 };
 
 static SLOW: Task = Task {
@@ -239,13 +201,7 @@ fn an_output_past_the_contracts_maximum_is_rejected_before_the_check() {
         )
     );
     // The checker never sees it: one that would panic on it gives `TooLong`, not a fault.
-    static PANICS: Contract = Contract {
-        version: "p",
-        max_output: |n| n,
-        check: |_, _| panic!("called"),
-        overflow_probe: bench_check::overflow_probe,
-    };
-    let (v, max) = check_output(&PANICS, &[1, 2], &[0, 1, 2]);
+    let (v, max) = check_output(&bench_check::fixtures::PANICS, &[1, 2], &[0, 1, 2]);
     assert_eq!(v, Checked::TooLong { len: 3, max: 2 });
     assert_eq!(max, Some(2));
     // Saved up to one word past the maximum, with the full length.
@@ -456,21 +412,21 @@ fn a_regrade_needs_every_case() {
 }
 
 #[test]
-fn a_checker_crate_without_overflow_checks_is_never_trusted() {
+fn a_checker_that_would_wrap_is_rejected_in_every_build() {
     let _s = serial();
-    // ADR-0056 decision 6 rule 4: a probe that wraps (as a crate without overflow checks
-    // would) makes every check a fault, and the grade held: never a pass.
-    static WRAPS: Contract = Contract {
-        version: "w",
-        max_output: |n| n,
-        check: |_, _| Ok(()),
-        overflow_probe: |x| x.wrapping_add(1),
-    };
-    let (v, _) = check_output(&WRAPS, &[1], &[0]);
-    assert_eq!(
-        v,
-        Checked::Fault("not checked: the checker's crate was built without overflow checks".into())
-    );
+    // The security review's reproducer (#267, V3): "the input sums to 1", on `[u32::MAX, 2]`,
+    // which sums to 1 only by wrapping. A contract can only be built in `bench-check` (one
+    // written here does not compile: the crate's `compile_fail` doctests), and there the sum
+    // overflows and panics, in debug and in release (CI runs this file in both): a held case,
+    // never a pass.
+    let (v, _) = check_output(&bench_check::fixtures::SUM, &[u32::MAX, 2], &[0, 1]);
+    match v {
+        Checked::Fault(why) => assert!(why.contains("overflow"), "{why}"),
+        other => panic!("a wrapping sum was not a fault: {other:?}"),
+    }
+    let (v, _) = check_output(&bench_check::fixtures::SUM, &[0, 1], &[0, 1]);
+    assert_eq!(v, Checked::Accepted);
+    // And the example contract, as the grader sees it, checks (it holds nothing).
     let (v, _) = check_output(&ORDER_CONTRACT, &[1], &[0]);
     assert_eq!(v, Checked::Accepted);
 }

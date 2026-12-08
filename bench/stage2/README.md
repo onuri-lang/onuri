@@ -496,11 +496,17 @@ its lines carry none of the keys below.
   property; the agent's line shows it for a visible case (`case K: output [...] breaks the
   contract: PROPERTY: DETAIL`) and only `a hidden test case failed (wrong result)` for a hidden
   one, as for byte-match tasks.
-- **Checkers live in `bench-check`**, a crate built with overflow checks in release too
-  (`[profile.release.package.bench-check]`) and under `clippy::arithmetic_side_effects`, so an
-  overflow panics (decision 6 rule 4); the interpreter's build is unchanged. Each `Contract`
-  names its crate's `overflow_probe`, and the grader refuses to check (a fault) unless the probe
-  panics. The harness's hidden checkers follow the same pattern in a crate of their own.
+- **Checkers live in `bench-check`**, and only there: `Contract`'s fields are private and its
+  constructor is the crate's own, so every `max_output` and `check` is a plain function of that
+  crate whose pointer is taken there, codegened there (never inlined into or instantiated in
+  the grader). The crate forbids `clippy::arithmetic_side_effects`, `clippy::indexing_slicing`
+  and `clippy::as_conversions` (no `allow` can undo `forbid`), and CI checks the attribute and
+  that no `#[inline]`, `allow` or generic `pub fn` is there. It is also built with overflow
+  checks in release (`[profile.release.package.bench-check]`), as defence in depth: an
+  overflow panics, a held case, never a wrapped pass (decision 6 rule 4). CI runs the contract
+  tests in release too, with the review's wrapping-sum reproducer (`fixtures::SUM`). Test
+  fixtures are behind the crate's `fixtures` feature, which only the tests enable. The
+  harness's hidden checkers follow the same pattern in a crate of their own.
 - **A checker fault** (a panic, an overflow, or a check over
   `bench::CHECK_LIMIT_SECS` = 1 s) fails only its case, as the harness's: the grade goes on and
   is **held** (`"held": true` on both lines, `held_cases` on the stderr line, exit status 3;
@@ -528,7 +534,7 @@ its lines carry none of the keys below.
   version other than its own, and saved outputs that lack any case. At tally time a task whose
   attempts carry different `checker_version`s is not tallied (`mixed_checker_versions`); the
   versions are in `guard.json` (`checker_versions`), and in the public summary for public tasks
-  (other tasks only as a digest), so two models' directories can be compared.
+  only (a hidden task's version is not published in any form).
 - **Held and `wall_net`.** A held attempt whose recheck ends in `wall_net` does not get ADR-0054's
   idle regrade: that regrade runs the program under the run's grader, an older checker version.
   Its wall-net failure stands, tallied, and counts as a skipped regrade

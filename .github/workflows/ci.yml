@@ -17,6 +17,21 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # Contract checkers (ADR-0056 decision 6 rule 4; security review of #267, V3): every
+      # checker is compiled in bench-check, which forbids unchecked integer arithmetic,
+      # panicking indexing and `as` casts, and has no `#[inline]`, `allow` or generic `pub fn`
+      # through which code could be codegened outside it.
+      - run: cargo clippy -p bench-check --all-targets --all-features -- -D warnings
+      - name: bench-check keeps its rules
+        run: |
+          grep -Pzq '#!\[forbid\(\s*clippy::arithmetic_side_effects,\s*clippy::indexing_slicing,\s*clippy::as_conversions,?\s*\)\]' bench-check/src/lib.rs
+          if grep -rnE '#\[inline|allow\(|pub (const )?fn [A-Za-z0-9_]+<|impl<|: impl ' bench-check/src | grep -vE '^[^:]+:[0-9]+:\s*//'; then
+            echo "bench-check: no #[inline], allow or generic pub fn (ADR-0056 decision 6 rule 4)"; exit 1
+          fi
+      # The grader is a release build: the contract tests, the wrapping-sum reproducer among
+      # them, must hold there too.
+      - run: cargo test --release -p onuri-interp --test contract
+      - run: cargo test --release -p bench-check --all-features
   native-x64:
     # Runs the cg-x64 tests that execute generated ELF binaries; they are
     # compiled only on Linux x86-64.

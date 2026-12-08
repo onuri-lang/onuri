@@ -1,19 +1,42 @@
-//! Contract checkers (ADR-0056 decisions 1 and 6), in a crate of their own so that they, and
-//! only they, are built with overflow checks in release builds too (the workspace's
-//! `[profile.release.package.bench-check]`): an overflow in a checker panics, which the grader
-//! turns into a harness fault of its case (the grade is held), never a wrapped pass (decision 6
-//! rule 4). The interpreter's own build, and so its step counts, are untouched.
+//! Contract checkers (ADR-0056 decisions 1 and 6). Every checker is compiled **in this crate**,
+//! so that ADR-0056 decision 6 rule 4 holds by construction: no checker can wrap.
 //!
-//! Every checker here is also held to checked arithmetic and no panicking index by the lints
-//! below (`cargo clippy -D warnings` in CI). A checker in another crate (the harness's hidden
-//! checkers) follows the same pattern: a crate of its own with the release-profile override in
-//! its workspace, these lints, and its own [`overflow_probe`] (the grader calls a contract's
-//! probe before every check and refuses to check if it does not panic).
+//! - **Only this crate builds a [`Contract`].** Its fields are private and its constructor is
+//!   `pub(crate)`, so a contract's `max_output` and `check` are always plain functions of this
+//!   crate, whose pointers are taken here: they are codegened here, under this crate's lints
+//!   and build settings, never inlined into or instantiated in the grader. A contract written
+//!   elsewhere does not compile:
 //!
-//! Public checkers of benchmark tasks go here, one module each. [`example`] is a test fixture,
-//! not a benchmark task.
+//!   ```compile_fail,E0451
+//!   fn wraps(i: &[u32], _: &[u32]) -> Result<(), bench_check::Violation> {
+//!       if i.iter().fold(0u32, |a, x| a.wrapping_add(*x)) == 1 { Ok(()) } else { Err(bench_check::Violation::new("sum", String::new())) }
+//!   }
+//!   static C: bench_check::Contract = bench_check::Contract { version: "x", max_output: |n| n, check: wraps };
+//!   ```
+//!
+//!   ```compile_fail,E0624
+//!   fn wraps(_: &[u32], _: &[u32]) -> Result<(), bench_check::Violation> { Ok(()) }
+//!   static C: bench_check::Contract = bench_check::Contract::new("x", |n| n, wraps);
+//!   ```
+//!
+//! - **No unchecked integer arithmetic at all.** The lints below are forbidden (no `allow` can
+//!   undo them): no `+ - * / %` and no shifts on integers (use `checked_*` or `saturating_*`
+//!   and handle `None`), no indexing that can panic, no `as` casts. CI runs clippy on this crate
+//!   with `-D warnings` and checks that the attribute is here and no `#[inline]`, `allow` or
+//!   generic `pub fn` is (`.github/workflows/ci.yml`).
+//! - **Overflow checks in release too** (`[profile.release.package.bench-check]` in the
+//!   workspace), as defence in depth for what the lints do not see (`Iterator::sum`, for
+//!   example): an overflow panics, which the grader makes a held grade, never a pass. The
+//!   release-mode tests in CI show it (`fixtures::SUM`).
+//!
+//! Public checkers of benchmark tasks go here, one module each, with a `pub static` contract.
+//! The harness's hidden checkers follow the same pattern in a crate of their own.
 
-#![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+#![forbid(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    clippy::as_conversions
+)]
 
 /// The first property of a contract an output violates.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,11 +50,8 @@ pub struct Violation {
 }
 
 impl Violation {
-    pub fn new(property: &'static str, detail: impl Into<String>) -> Violation {
-        Violation {
-            property,
-            detail: detail.into(),
-        }
+    pub fn new(property: &'static str, detail: String) -> Violation {
+        Violation { property, detail }
     }
 }
 
@@ -45,21 +65,62 @@ impl std::fmt::Display for Violation {
     }
 }
 
-/// `x + 1` with plain `+`, built as this crate's checkers are: it panics on `u32::MAX` exactly
-/// when this crate has overflow checks. A `Contract`'s `overflow_probe`; the grader calls it
-/// with `u32::MAX` and refuses to check if it returns.
-#[allow(clippy::arithmetic_side_effects)]
-pub fn overflow_probe(x: u32) -> u32 {
-    std::hint::black_box(x) + 1
+/// The checker of a contract-graded task (ADR-0056 decisions 1 and 6). Built only in this crate
+/// (see the crate's documentation); the grader only reads it.
+///
+/// A checker is deterministic and stateless (no clock, no randomness, no state between cases),
+/// sees only the case's input and the program's output, returns `Err` for every malformed
+/// output and never panics on purpose. The grader rejects an output longer than `max_output`
+/// before `check` sees it, and runs each check in a guarded thread: a panic (an overflow
+/// included) or a check over 1 s is a harness fault of its case, and the grade is held.
+pub struct Contract {
+    version: &'static str,
+    max_output: fn(usize) -> usize,
+    check: fn(&[u32], &[u32]) -> Result<(), Violation>,
 }
 
-/// A test fixture (not a benchmark task): the "order" contract. The input is `n` values; a
-/// valid output is the indices `0..n`, each once, in an order in which the values never
-/// decrease (ties in any order). At most `n` words.
-pub mod example {
-    use super::Violation;
+impl Contract {
+    /// A contract: its checker `version` (change it with every change to the other two), the
+    /// longest output the text allows for an input of `n` words, and the check.
+    pub(crate) const fn new(
+        version: &'static str,
+        max_output: fn(usize) -> usize,
+        check: fn(&[u32], &[u32]) -> Result<(), Violation>,
+    ) -> Contract {
+        Contract {
+            version,
+            max_output,
+            check,
+        }
+    }
 
-    /// The contract's maximum: one word per input word.
+    /// The checker's version: every grade records it, and a regrade names it (decision 6 rule 1).
+    pub fn version(&self) -> &'static str {
+        self.version
+    }
+
+    /// The longest output the contract allows for an input of `input_len` words.
+    pub fn max_output(&self, input_len: usize) -> usize {
+        (self.max_output)(input_len)
+    }
+
+    /// Whether `output` meets the contract for `input`; `Err` names the first violated property.
+    /// The grader calls it only with `output.len() <= max_output(input.len())`.
+    pub fn check(&self, input: &[u32], output: &[u32]) -> Result<(), Violation> {
+        (self.check)(input, output)
+    }
+}
+
+/// The "order" contract, a test fixture's (not a benchmark task's): the input is `n` values; a
+/// valid output is the indices `0..n`, each once, in an order in which the values never
+/// decrease (ties in any order); at most `n` words.
+pub mod example {
+    use super::{Contract, Violation};
+
+    /// The contract.
+    pub static CONTRACT: Contract = Contract::new("order-1", max_output, check);
+
+    /// One word per input word.
     pub fn max_output(n: usize) -> usize {
         n
     }
@@ -104,11 +165,57 @@ pub mod example {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn the_probe_panics_on_overflow() {
-        assert_eq!(super::overflow_probe(1), 2);
-        assert!(std::panic::catch_unwind(|| super::overflow_probe(u32::MAX)).is_err());
+/// Contracts the grader's tests use (feature `fixtures`; never in a benchmark grader).
+#[cfg(feature = "fixtures")]
+pub mod fixtures {
+    use super::{Contract, Violation, example};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    /// Until set, [`FAULTY`] panics on any output that starts with index 0 of an input of 3 or
+    /// more values (the "fixed" checker is the same version: a test stands in for a rebuild).
+    pub static FIXED: AtomicBool = AtomicBool::new(false);
+
+    /// The order contract with a bug: it panics (see [`FIXED`]).
+    pub static FAULTY: Contract = Contract::new("faulty-1", example::max_output, faulty);
+
+    fn faulty(input: &[u32], output: &[u32]) -> Result<(), Violation> {
+        if !FIXED.load(Ordering::SeqCst) && input.len() >= 3 && output.first() == Some(&0) {
+            panic!("the faulty checker's bug");
+        }
+        example::check(input, output)
+    }
+
+    /// Checks of [`SLOW`] started.
+    pub static SLOW_STARTED: AtomicUsize = AtomicUsize::new(0);
+
+    /// The order contract, 150 ms per check.
+    pub static SLOW: Contract = Contract::new("slow-1", example::max_output, slow);
+
+    fn slow(input: &[u32], output: &[u32]) -> Result<(), Violation> {
+        SLOW_STARTED.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(150));
+        example::check(input, output)
+    }
+
+    /// A contract whose check panics whenever it is called.
+    pub static PANICS: Contract = Contract::new("p", example::max_output, panics);
+
+    fn panics(_: &[u32], _: &[u32]) -> Result<(), Violation> {
+        panic!("called")
+    }
+
+    /// The security review's reproducer of a wrapping check (#267, V3): "the input sums to 1".
+    /// `[u32::MAX, 2]` sums to 1 only by wrapping; built in this crate, the sum overflows and
+    /// panics (a held grade), in debug and in release alike.
+    pub static SUM: Contract = Contract::new("sum-1", example::max_output, sums_to_one);
+
+    fn sums_to_one(input: &[u32], _: &[u32]) -> Result<(), Violation> {
+        let s: u32 = input.iter().sum();
+        if s == 1 {
+            Ok(())
+        } else {
+            Err(Violation::new("sum", format!("the input sums to {s}")))
+        }
     }
 }

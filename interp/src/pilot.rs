@@ -528,7 +528,7 @@ fn tally(
     let _net = NetClock::start();
     let visible = visible_count(task);
     let contract = contract_of(task);
-    let mut saved = contract.map(|c| Saved::new(task, c.version, cs.len() > visible, cs.len()));
+    let mut saved = contract.map(|c| Saved::new(task, c.version(), cs.len() > visible, cs.len()));
     let mut count = Count::default();
     let subset = SUBSET.with(|s| s.borrow().clone());
     let order: Vec<usize> = match &subset {
@@ -655,7 +655,7 @@ fn tally(
         count.case(k, visible, problem, kind, runtime);
     }
     let mut g = count.grade(ran);
-    g.checker = contract.map(|c| c.version);
+    g.checker = contract.map(|c| c.version());
     g.outputs = saved.map(Saved::finish);
     g
 }
@@ -856,15 +856,8 @@ pub fn check_output(
         .name(CHECKER_THREAD.into())
         .stack_size(CHECKER_STACK)
         .spawn(move || {
-            // The checker's crate must have overflow checks (ADR-0056 decision 6 rule 4).
-            let probed = std::panic::catch_unwind(|| (c.overflow_probe)(u32::MAX)).is_err();
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if !probed {
-                    return Checked::Fault(
-                        "not checked: the checker's crate was built without overflow checks".into(),
-                    );
-                }
-                let max = (c.max_output)(input.len());
+                let max = c.max_output(input.len());
                 let _ = tx.send(CheckMsg::Max(max));
                 if output.len() > max {
                     return Checked::TooLong {
@@ -872,7 +865,7 @@ pub fn check_output(
                         max,
                     };
                 }
-                match (c.check)(&input, &output) {
+                match c.check(&input, &output) {
                     Ok(()) => Checked::Accepted,
                     Err(v) => Checked::Violated(v),
                 }
@@ -1059,10 +1052,10 @@ impl Saved {
 pub fn regrade_outputs(task: &str, saved: &str, version: &str) -> Result<(Grade, bool), String> {
     let c = contract_of(task)
         .ok_or_else(|| format!("`{task}` is not a contract-graded task: nothing to regrade"))?;
-    if c.version != version {
+    if c.version() != version {
         return Err(format!(
             "this grader checks `{task}` with checker version `{}`, not `{version}`: regrade with a grader built at that version",
-            c.version
+            c.version()
         ));
     }
     let bad = |what: &str| format!("malformed saved outputs: {what}");
@@ -1188,7 +1181,7 @@ pub fn regrade_outputs(task: &str, saved: &str, version: &str) -> Result<(Grade,
         ));
     }
     let mut g = count.grade(ran);
-    g.checker = Some(c.version);
+    g.checker = Some(c.version());
     Ok((g, hidden))
 }
 

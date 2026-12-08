@@ -1,8 +1,12 @@
 [package]
 license = "MIT OR Apache-2.0"
-description = "Contract checkers of the Onuri benchmark's contract-graded tasks (ADR-0056), built with overflow checks in every profile"
+description = "Contract checkers of the Onuri benchmark's contract-graded tasks (ADR-0056)"
 name = "bench-check"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+
+[features]
+# Test fixtures (`fixtures`): contracts the grader's tests use, never in a benchmark grader.
+fixtures = []

@@ -225,44 +225,12 @@ pub struct Task {
     pub contract: Option<&'static Contract>,
 }
 
-/// The checker of a contract-graded task (ADR-0056 decisions 1 and 6). It is trusted code in
-/// the grader and must be:
-///
-/// - **deterministic and stateless:** no clock, no randomness, no state between cases; it sees
-///   only the case's input and the program's output, never the language or the attempt;
-/// - **bounded:** the grader rejects an output longer than `max_output(input.len())` before
-///   `check` sees it (decision 6 rule 2), so `check` runs on at most that many words, and it
-///   must finish each case well within [`CHECK_LIMIT_SECS`];
-/// - **panic-free, with checked arithmetic, in a checker crate:** `check` returns `Err` for every
-///   malformed output and never wraps. Checkers live in a crate of their own built with
-///   overflow checks in release too (`bench-check`; the harness's hidden checkers in a crate
-///   of the same pattern), under `clippy::arithmetic_side_effects`, so an overflow panics
-///   (decision 6 rule 4). The grader calls `overflow_probe(u32::MAX)` before every check and
-///   refuses to check (a fault, the grade held) unless it panics. A panic,
-///   or a case over [`CHECK_LIMIT_SECS`], is a harness fault of that case only: the grade goes
-///   on, and the grade is **held**, neither a pass nor a failure, until the attempt is graded
-///   again from its saved outputs under a fixed checker version (`pilot::regrade_outcome`).
-///
-/// Hidden tasks' checkers live only in `onuri-lang/harness` (ADR-0008 decision 2).
-pub struct Contract {
-    /// The checker's version. A regrade names the version it grades under, and every grade
-    /// records it (decision 6 rule 1: one checker version per task in a tally). Change it with
-    /// every change to `max_output` or `check`.
-    pub version: &'static str,
-    /// The longest output the contract allows for an input of this many words, as the text
-    /// states it (decision 6 rule 2). Checked arithmetic here too.
-    pub max_output: fn(input_len: usize) -> usize,
-    /// Whether `output` meets the contract for `input`; `Err` names the first violated
-    /// property. Only called with `output.len() <= max_output(input.len())`.
-    pub check: fn(input: &[u32], output: &[u32]) -> Result<(), Violation>,
-    /// `x + 1` with plain `+`, defined in the checker's crate (`bench_check::overflow_probe`
-    /// for checkers there): it shows that crate was built with overflow checks.
-    pub overflow_probe: fn(u32) -> u32,
-}
-
-/// The first property of a contract an output violates (defined with the checkers, in
-/// `bench-check`).
-pub use bench_check::Violation;
+/// The checker of a contract-graded task (ADR-0056 decisions 1 and 6), and the first property
+/// an output violates. Both are defined with the checkers, in `bench-check`: only that crate
+/// can build a `Contract`, so every checker is compiled there, under its forbidden arithmetic
+/// lints and its overflow checks (decision 6 rule 4). Hidden tasks' checkers live in the
+/// harness, in a crate of the same pattern (ADR-0008 decision 2).
+pub use bench_check::{Contract, Violation};
 
 /// The longest one check of a contract-graded case may take, in seconds (ADR-0056 decisions 1
 /// and 6): past it the case is a harness fault and the grade is held.
@@ -388,13 +356,13 @@ pub fn check_text(t: &Task) -> Result<(), String> {
         }
         // A contract task's example output must be one its checker accepts.
         if let Some(c) = t.contract {
-            if shown.len() > (c.max_output)(input.len()) {
+            if shown.len() > c.max_output(input.len()) {
                 return Err(format!(
                     "{}: the example output of `{row}` is longer than the contract allows",
                     t.name
                 ));
             }
-            if let Err(v) = (c.check)(&input, &shown) {
+            if let Err(v) = c.check(&input, &shown) {
                 return Err(format!(
                     "{}: the checker rejects the example row `{row}`: {v}",
                     t.name
