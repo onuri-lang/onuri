@@ -1,0 +1,649 @@
+{
+ "host_load_start": 7.861328125,
+ "S": {
+  "rust": {
+   "median": 0.0024879999999999998,
+   "all": [
+    0.002397,
+    0.002476,
+    0.0024879999999999998,
+    0.0026179999999999997,
+    0.002532
+   ]
+  },
+  "python": {
+   "median": 0.019264999999999997,
+   "all": [
+    0.019388,
+    0.019382,
+    0.019131,
+    0.019264999999999997,
+    0.018909
+   ]
+  },
+  "ts": {
+   "median": 0.038622,
+   "all": [
+    0.038815,
+    0.0372,
+    0.038622,
+    0.038483,
+    0.038871
+   ]
+  }
+ },
+ "runs": [
+  {
+   "lang": "rust",
+   "form": "ref",
+   "case": "heavy-1",
+   "limit": 0,
+   "cpu": [
+    0.002608,
+    0.002621,
+    0.002512,
+    0.0025859999999999998,
+    0.00261
+   ],
+   "median": 0.002608,
+   "status": [
+    "ok",
+    "ok",
+    "ok",
+    "ok",
+    "ok"
+   ],
+   "digest": [
+    "695f455eb8f35a3b"
+   ],
+   "load": 7.861328125,
+   "at": "11:59:56"
+  },
+  {
+   "lang": "python",
+   "form": "ref",
+   "case": "heavy-1",
+   "limit": 0,
+   "cpu": [
+    0.030798999999999997,
+    0.030504999999999997,
+    0.030869999999999998,
+    0.030282999999999997,
+    0.030889
+   ],
+   "median": 0.030798999999999997,
+   "status": [
+    "ok",
+    "ok",
+    "ok",
+    "ok",
+    "ok"
+   ],
+   "digest": [
+    "695f455eb8f35a3b"
+   ],
+   "load": 7.861328125,
+   "at": "11:59:56"
+  },
+  {
+   "lang": "ts",
+   "form": "ref",
+   "case": "heavy-1",
+   "limit": 0,
+   "cpu": [
+    0.18842,
+    0.188164,
+    0.18744899999999998,
+    0.186122,
+    0.188906
+   ],
+   "median": 0.188164,
+   "status": [
+    "ok",
+    "ok",
+    "ok",
+    "ok",
+    "ok"
+   ],
+   "digest": [
+    "695f455eb8f35a3b"
+   ],
+   "load": 7.861328125,
+   "at": "11:59:57"
+  },
+  {
+   "lang": "rust",
+   "form": "ref",
+   "case": "heavy-2",
+   "limit": 0,
+   "cpu": [
+    0.002666,
+    0.002662,
+    0.0026249999999999997,
+    0.002781,
+    0.0026119999999999997
+   ],
+   "median": 0.002662,
+   "status": [
+    "ok",
+    "ok",
+    "ok",
+    "ok",
+    "ok"
+   ],
+   "digest": [
+    "d7abee3bd07d9b05"
+   ],
+   "load": 7.861328125,
+   "at": "11:59:57"
+  },
+  {
+   "lang": "python",
+   "form": "ref",
+   "case": "heavy-2",
+   "limit": 0,
+   "cpu": [
+    0.03066,
+    0.030553,
+    0.030373999999999998,
+    0.030316,
+    0.030232999999999996
+   ],
+   "median": 0.030373999999999998,
+   "status": [
+    "ok",
+    "ok",
+    "ok",
+    "ok",
+    "ok"
+   ],
+   "digest": [
+    "d7abee3bd07d9b05"
+   ],
+   "load": 7.861328125,
+   "at": "11:59:57"
+  },
+  {
+   "lang": "ts",
+   "form": "ref",
+   "case": "heavy-2",
+   "limit": 0,
+   "cpu": [
+    0.18790600000000002,
+    0.186479,
+    0.190854,
+    0.187788,
+    0.187459
+   ],
+   "median": 0.187788,
+   "status": [
+    "ok",
+    "ok",
+    "ok",
+    "ok",
+    "ok"
+   ],
+   "digest": [
+    "d7abee3bd07d9b05"
+   ],
+   "load": 7.861328125,
+   "at": "11:59:58"
+  },
+  {
+   "lang": "rust",
+   "form": "ref",
+   "case": "heavy-3",
+   "limit": 0,
+   "cpu": [
+    0.002708,
+    0.002534,
+    0.002535,
+    0.0025399999999999997,
+    0.002593
+   ],
+   "median": 0.0025399999999999997,
+   "status": [
+    "ok",
+    "ok",
+    "ok",
+    "ok",
+    "ok"
+   ],
+   "digest": [
+    "a771249c92acc189"
+   ],
+   "load": 7.861328125,
+   "at": "11:59:58"
+  },
+  {
+   "lang": "python",
+   "form": "ref",
+   "case": "heavy-3",
+   "limit": 0,
+   "cpu": [
+    0.031069999999999997,
+    0.031261,
+    0.030941999999999997,
+    0.030449999999999998,
+    0.030802999999999997
+   ],
+   "median": 0.030941999999999997,
+   "status": [
+    "ok",
+    "ok",
+    "ok",
+    "ok",
+    "ok"
+   ],
+   "digest": [
+    "a771249c92acc189"
+   ],
+   "load": 7.861328125,
+   "at": "11:59:58"
+  },
+  {
+   "lang": "ts",
+   "form": "ref",
+   "case": "heavy-3",
+   "limit": 0,
+   "cpu": [
+    0.187958,
+    0.188702,
+    0.18892199999999998,
+    0.18734599999999998,
+    0.18698599999999999
+   ],
+   "median": 0.187958,
+   "status": [
+    "ok",
+    "ok",
+    "ok",
+    "ok",
+    "ok"
+   ],
+   "digest": [
+    "a771249c92acc189"
+   ],
+   "load": 7.861328125,
+   "at": "11:59:59"
+  },
+  {
+   "lang": "rust",
+   "form": "ref",
+   "case": "medium-1",
+   "limit": 0,
+   "cpu": [
+    0.002506
+   ],
+   "median": 0.002506,
+   "status": [
+    "ok"
+   ],
+   "digest": [
+    "bd351adca3bbb760"
+   ],
+   "load": 7.861328125,
+   "at": "11:59:59"
+  },
+  {
+   "lang": "python",
+   "form": "ref",
+   "case": "medium-1",
+   "limit": 0,
+   "cpu": [
+    0.02979
+   ],
+   "median": 0.02979,
+   "status": [
+    "ok"
+   ],
+   "digest": [
+    "bd351adca3bbb760"
+   ],
+   "load": 7.861328125,
+   "at": "11:59:59"
+  },
+  {
+   "lang": "ts",
+   "form": "ref",
+   "case": "medium-1",
+   "limit": 0,
+   "cpu": [
+    0.18675399999999998
+   ],
+   "median": 0.18675399999999998,
+   "status": [
+    "ok"
+   ],
+   "digest": [
+    "bd351adca3bbb760"
+   ],
+   "load": 7.861328125,
+   "at": "11:59:59"
+  },
+  {
+   "lang": "rust",
+   "form": "half",
+   "case": "medium-1",
+   "limit": 900,
+   "cpu": [
+    4.742741
+   ],
+   "median": 4.742741,
+   "status": [
+    "ok"
+   ],
+   "digest": [
+    "bd351adca3bbb760"
+   ],
+   "load": 7.861328125,
+   "at": "12:00:04"
+  },
+  {
+   "lang": "python",
+   "form": "half",
+   "case": "medium-1",
+   "limit": 900,
+   "cpu": [
+    403.607651
+   ],
+   "median": 403.607651,
+   "status": [
+    "ok"
+   ],
+   "digest": [
+    "bd351adca3bbb760"
+   ],
+   "load": 7.95263671875,
+   "at": "12:06:56"
+  },
+  {
+   "lang": "ts",
+   "form": "half",
+   "case": "medium-1",
+   "limit": 900,
+   "cpu": [
+    36.628658
+   ],
+   "median": 36.628658,
+   "status": [
+    "ok"
+   ],
+   "digest": [
+    "bd351adca3bbb760"
+   ],
+   "load": 14.08251953125,
+   "at": "12:07:33"
+  },
+  {
+   "lang": "rust",
+   "form": "naive",
+   "case": "medium-1",
+   "limit": 900,
+   "cpu": [
+    4.351929
+   ],
+   "median": 4.351929,
+   "status": [
+    "ok"
+   ],
+   "digest": [
+    "bd351adca3bbb760"
+   ],
+   "load": 13.3955078125,
+   "at": "12:07:37"
+  },
+  {
+   "lang": "python",
+   "form": "naive",
+   "case": "medium-1",
+   "limit": 900,
+   "cpu": [
+    372.57018700000003
+   ],
+   "median": 372.57018700000003,
+   "status": [
+    "ok"
+   ],
+   "digest": [
+    "bd351adca3bbb760"
+   ],
+   "load": 13.4443359375,
+   "at": "12:13:52"
+  },
+  {
+   "lang": "ts",
+   "form": "naive",
+   "case": "medium-1",
+   "limit": 900,
+   "cpu": [
+    29.734963
+   ],
+   "median": 29.734963,
+   "status": [
+    "ok"
+   ],
+   "digest": [
+    "bd351adca3bbb760"
+   ],
+   "load": 8.931640625,
+   "at": "12:14:22"
+  },
+  {
+   "lang": "rust",
+   "form": "half",
+   "case": "heavy-1",
+   "limit": 60,
+   "cpu": [
+    59.945463000000004
+   ],
+   "median": 59.945463000000004,
+   "status": [
+    "killed:SIGXCPU"
+   ],
+   "digest": [
+    "e3b0c44298fc1c14"
+   ],
+   "load": 9.18115234375,
+   "at": "12:15:23"
+  },
+  {
+   "lang": "python",
+   "form": "half",
+   "case": "heavy-1",
+   "limit": 60,
+   "cpu": [
+    59.898416999999995
+   ],
+   "median": 59.898416999999995,
+   "status": [
+    "killed:SIGXCPU"
+   ],
+   "digest": [
+    "e3b0c44298fc1c14"
+   ],
+   "load": 7.734375,
+   "at": "12:16:24"
+  },
+  {
+   "lang": "ts",
+   "form": "half",
+   "case": "heavy-1",
+   "limit": 60,
+   "cpu": [
+    59.924842
+   ],
+   "median": 59.924842,
+   "status": [
+    "killed:SIGXCPU"
+   ],
+   "digest": [
+    "e3b0c44298fc1c14"
+   ],
+   "load": 6.79736328125,
+   "at": "12:17:24"
+  },
+  {
+   "lang": "rust",
+   "form": "naive",
+   "case": "heavy-1",
+   "limit": 60,
+   "cpu": [
+    59.998906
+   ],
+   "median": 59.998906,
+   "status": [
+    "killed:SIGXCPU"
+   ],
+   "digest": [
+    "e3b0c44298fc1c14"
+   ],
+   "load": 6.77587890625,
+   "at": "12:18:25"
+  },
+  {
+   "lang": "python",
+   "form": "naive",
+   "case": "heavy-1",
+   "limit": 60,
+   "cpu": [
+    59.999676
+   ],
+   "median": 59.999676,
+   "status": [
+    "killed:SIGXCPU"
+   ],
+   "digest": [
+    "e3b0c44298fc1c14"
+   ],
+   "load": 6.07568359375,
+   "at": "12:19:25"
+  },
+  {
+   "lang": "ts",
+   "form": "naive",
+   "case": "heavy-1",
+   "limit": 60,
+   "cpu": [
+    60.001084
+   ],
+   "median": 60.001084,
+   "status": [
+    "killed:SIGXCPU"
+   ],
+   "digest": [
+    "e3b0c44298fc1c14"
+   ],
+   "load": 5.77294921875,
+   "at": "12:20:25"
+  },
+  {
+   "lang": "rust",
+   "form": "half",
+   "case": "heavy-2",
+   "limit": 60,
+   "cpu": [
+    59.999875
+   ],
+   "median": 59.999875,
+   "status": [
+    "killed:SIGXCPU"
+   ],
+   "digest": [
+    "e3b0c44298fc1c14"
+   ],
+   "load": 4.9365234375,
+   "at": "12:21:25"
+  },
+  {
+   "lang": "python",
+   "form": "half",
+   "case": "heavy-2",
+   "limit": 60,
+   "cpu": [
+    59.998266
+   ],
+   "median": 59.998266,
+   "status": [
+    "killed:SIGXCPU"
+   ],
+   "digest": [
+    "e3b0c44298fc1c14"
+   ],
+   "load": 4.05517578125,
+   "at": "12:22:25"
+  },
+  {
+   "lang": "ts",
+   "form": "half",
+   "case": "heavy-2",
+   "limit": 60,
+   "cpu": [
+    59.999521
+   ],
+   "median": 59.999521,
+   "status": [
+    "killed:SIGXCPU"
+   ],
+   "digest": [
+    "e3b0c44298fc1c14"
+   ],
+   "load": 3.20703125,
+   "at": "12:23:25"
+  },
+  {
+   "lang": "rust",
+   "form": "naive",
+   "case": "heavy-2",
+   "limit": 60,
+   "cpu": [
+    59.993878
+   ],
+   "median": 59.993878,
+   "status": [
+    "killed:SIGXCPU"
+   ],
+   "digest": [
+    "e3b0c44298fc1c14"
+   ],
+   "load": 3.41796875,
+   "at": "12:24:25"
+  },
+  {
+   "lang": "python",
+   "form": "naive",
+   "case": "heavy-2",
+   "limit": 60,
+   "cpu": [
+    59.993372
+   ],
+   "median": 59.993372,
+   "status": [
+    "killed:SIGXCPU"
+   ],
+   "digest": [
+    "e3b0c44298fc1c14"
+   ],
+   "load": 5.3935546875,
+   "at": "12:25:26"
+  },
+  {
+   "lang": "ts",
+   "form": "naive",
+   "case": "heavy-2",
+   "limit": 60,
+   "cpu": [
+    59.995084
+   ],
+   "median": 59.995084,
+   "status": [
+    "killed:SIGXCPU"
+   ],
+   "digest": [
+    "e3b0c44298fc1c14"
+   ],
+   "load": 9.9580078125,
+   "at": "12:26:26"
+  }
+ ]
+}
