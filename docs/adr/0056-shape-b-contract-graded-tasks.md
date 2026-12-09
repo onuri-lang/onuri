@@ -270,3 +270,57 @@ Decided by: the decision agent (for Lumina), on the coordinator's brief, from th
 - **Items 3 and 4:** authoring follows the first gate's result, with no re-gate, and a later Haiku pass counts under amendment 1 as written.
 - **Item 5:** the references' design is left to the authors, and the 500-line rule is checked at review.
 - **Item 6:** the wording points stay as the review left them.
+
+## Amendment 3 (2026-12-09): the mini guard stands; the six further tasks, a two-solve gate, the 4b outlook and the cost
+
+Decided by: the decision agent (for Lumina), on the coordinator's brief. The public candidate is `nandkv`. Everything about the hidden candidate is in the harness.
+
+### The mini guard
+
+- **The run:** 2026-12-09, about 10:30–14:10, the smaller model, Python, 3 attempts on each of the two candidates (`onuri@f158b4f`, `harness@f1979d6`).
+  - Cost: USD 2.09. Attempts ran about an hour each, with many rounds.
+- **Verdict: the shape stands.**
+- **The public candidate:** `nandkv` passed 2 of 3.
+- The rest of the record is in the harness (ADR-0008 decision 2).
+
+### Decision
+
+1. **The six further shape-B tasks**, so that the set is 4 maintenance + 8 shape-B, 5 public and 3 hidden. With `nandkv` (public) and the hidden candidate in place, four more public tasks and two more hidden ones are needed.
+   - **The pipeline, as proven on the first two, unchanged except for item 2:**
+     - a design draft;
+     - the gate: a cold Opus solve must pass; the Haiku solves follow item 2;
+     - authoring under decisions 2 and 6: two designs, the checker rules, an independent checker written from the text alone, the fuzz, mutations, a 6.6 security review of each checker, and the middle forms measured by faithful Onuri ports of the gate programs at least 10× under the pool;
+     - independent review.
+   - **No mini guard per task.** The new set's probe decides (decision 5).
+   - **Parallelism:** at most three tasks at once, in two waves, so that reviews and the 6.6 reviewer keep up. Each of the first two took about one day of agent work with several review rounds, so the six take about two to four days.
+   - Builders on Opus or the smaller tier; no Fable.
+2. **The gate uses two Haiku solves** (this changes decision 2).
+   - **A draft passes the gate** if Opus passes and at least one of two independent Haiku solves fails. It is rejected as too easy only if both pass.
+   - **Why.** One solve proved a noisy forecast: `nandkv`'s gate Haiku failed, and then 2 of its 3 mini-guard attempts passed. The harness record holds a second example. Rejecting on one pass can throw away tasks that separate. The probe, not the gate, is the test.
+   - The second solve costs one more cold run per draft.
+3. **The 4b outlook, honestly.**
+   - **The test** is ADR-0010's exact two-sided sign flip over 12 tasks. With the 4 maintenance tasks at no difference:
+     - 8 shape-B tasks all favouring the primary model give p = 0.008;
+     - 7 favouring and 1 tied give 0.016;
+     - 6 favouring and 2 tied give 0.031;
+     - but 7 favouring and 1 against, with equal differences, give 0.070. One task going the wrong way, maintenance included, can fail 4b.
+   - **The odds.** Assume, for illustration, that the smaller model passes about half of shape-B attempts. With 12 attempts per model per task (4 languages × 3 runs), the chance that all 8 shape-B tasks favour the primary model is:
+
+     | The primary model's rate per attempt | 0.70 | 0.80 | 0.85 | 0.90 |
+     |---|---|---|---|---|
+     | All 8 shape-B tasks favour it | about 16% | 50% | 70% | 87% |
+
+   - **So 4b is likely only if the primary model passes about 85–90% of shape-B attempts**, and gives up no maintenance task. The gate's Opus solves do not measure a rate. The pilot will.
+   - Nothing changes in the criterion. This is a forecast.
+4. **The cost line.**
+   - **Mini guards cost about USD 2 now:** shape-B attempts are long.
+   - **The new set's probe:** 48 smaller-model attempts, about USD 15.
+   - **The pilot:** 16 attempts, 8 of them with the primary model, whose cost per attempt is unmeasured and much higher.
+   - **The full run:** 288 attempts. Its cost in Max usage is extrapolated from the pilot under ADR-0010's 25%-of-a-week rule, with 2 runs per cell if it does not fit.
+   - The USD figures are the API-equivalent cost the harness reports. The plan's real budget is Max usage (ADR-0007 principle 5).
+
+### To revert
+
+- **Item 2:** one Haiku solve at the gate again, rejected on a single pass.
+- **Item 1:** at most two tasks at once.
+- **Items 3 and 4:** they record only, and need no revert.
