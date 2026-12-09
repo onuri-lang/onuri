@@ -346,52 +346,74 @@ Decided by: the decision agent (for Lumina), on the coordinator's brief.
   - the exhausted slot's 3-of-3 rule is dropped, and its mini guard goes back to amendment 1's path.
 - **Items 3 and 4:** they record only, and need no revert. Decision 6's USD 3 estimate returns.
 
-## Amendment 4 (2026-12-10): the gate's Haiku side moves to the benchmark's runner; the wave-1 drafts are gated again; the redesign direction
+## Amendment 4 (2026-12-09): the gate's Haiku side moves to the benchmark's runner; the wave-1 drafts are gated again; the last redesign waits
 
-Decided by: the decision agent (for Lumina), on the coordinator's brief. The public drafts are `singleline` and `clearing`. Everything about the hidden slot is in the harness (ADR-0008 decision 2).
+Decided by: the decision agent (for Lumina), on the coordinator's brief.
+- Revised once after the judge's refutation (`debates/decisions/ADR-0056/amendment-4/judge.md@d3c9240`).
+- The public drafts are `singleline` and `clearing`. Everything about the hidden slot is in the harness (ADR-0008 decision 2).
+- **The wave-1 gate record** is the coordinator's until it is committed to the harness. Once committed, it is cited there as `document-id@commit`.
 
 ### What happened
 
 **The wave-1 gate rejected both public drafts as too easy.**
 - **`singleline` and `clearing`:** both Haiku solves and the Opus solve passed every case.
-- **The hidden slot:** everything about it is in the harness.
 - **How the public Haiku solves went:** each took 1–2 minutes and 1–2 grade rounds. Each wrote an exhaustive search with memoised failures, which is literally correct on cases small enough to fit Onuri's step pool.
 
-**The contrast.** In the shape-B mini guard, the benchmark's own Haiku agent (run by `guard.py` in the sandbox) failed one of three attempts on the public `nandkv`, with many rounds.
+**The contrast.** In the shape-B mini guard, the benchmark's own Haiku agent (`guard.py --mini-guard`, `bench/stage2/guard.py@f158b4f`, in the sandbox) failed one of three attempts on the public `nandkv`, with many rounds.
 
 **Two hypotheses, not yet separable:**
 - **H1, the instrument:** the gate's Haiku, a Claude Code subagent with its own tool surface and free iteration, is stronger than the benchmark's agent. Then the gate rejects drafts that would separate in the benchmark.
-- **H2, the drafts:** cases small enough for the pool make exhaustive search trivially correct.
+- **H2, the drafts:** small cases make exhaustive search correct, and the rules themselves are within the smaller model's reach.
 
 Evidence points both ways. On `nandkv`, the gate's Haiku failed where the benchmark's passed 2 of 3, which goes against H1.
+
+**One finding already weighs for H2.** The judge built 10 mutants of Haiku's passing `clearing` program, each misreading one rule. 9 of them fail 4–33 hidden cases. So `clearing`'s cases already punish one misread rule, and Haiku still read every rule right, twice.
 
 ### Decision
 
 1. **The gate's Haiku side runs through the benchmark's own runner.**
-   - **The gate mode:** `guard.py` runs a single attempt in the benchmark sandbox, with the benchmark prompt, Python, and up to 5 fix rounds, at about USD 0.3–0.6 per attempt.
-   - **Grading:** with the draft's prototype Python checker. The checker sits only in the grading view, outside the agent's view.
-   - **Records:** outputs are saved. A checker fault is a harness fault, and the attempt is run again.
-   - **Gate results are never tallied** and never count toward any ceiling.
-   - **The build:** a builder writes the mode, and the 6.6 security reviewer sees it before it merges, because it places a checker in the grading view. Until it exists, the gate keeps the current subagent solves.
-   - **Why:** the gate should measure what the benchmark measures. The mode answers H1 directly, at a cost below one redesign. The sequential rule of amendment 3 item 2 is unchanged: a second attempt runs only if the first passes.
-2. **The wave-1 drafts go through the gate mode once it exists, and this does not use a redesign.**
-   - **The public drafts:** their Opus solves passed. If a runner attempt fails, the draft passes the gate and goes to authoring under decisions 2 and 6.
-   - **The hidden slot** follows the same rule. Its record is in the harness.
-   - **The result settles H1 for this wave:**
-     - the public drafts still pass under the runner: H2 holds, and the redesigns follow item 3;
-     - a draft fails under the runner: the gate's instrument was the problem, and gating with the runner from now on is confirmed.
-3. **The redesign direction, if H2 holds.** Each slot has one redesign left. Case size cannot carry the difficulty: Onuri's step pool keeps cases small, and small cases make exhaustive search correct.
-   - **So the burden moves into the validity predicate.** The contract's rules are many and interacting, and a candidate solution is valid only if every rule is implemented exactly. Then search of any kind helps only if the predicate it tests is right.
-   - **The hidden cases must exercise every rule interaction.** The visible cases exercise only part of them, as in wave 1.
-   - **The design agent shows, before the gate,** that a brute-force solver built on a predicate with any one rule left out or misread fails at least one hidden case.
-   - **This is the last redesign of each slot** (amendment 1 item 2). A slot that the runner's Haiku still passes follows amendment 3's exhausted-slot path.
-4. **The wave plan pauses at wave 1** until item 2's result is in. That keeps more drafts from being written against an unsettled gate. Wave 2 then starts under the confirmed instrument and item 3's direction.
+   - **The gate mode:** `guard.py` runs single attempts in the benchmark sandbox, Python only.
+   - **How it differs from a benchmark grade:**
+     - grading uses the draft's prototype Python checker and a Python runner, not an authored Rust checker under `pilot`;
+     - the prompt is built from the draft's text by the benchmark's template.
+   - **Results** are never tallied and never count toward any ceiling.
+   - **Security,** carried into the builder's brief and the 6.6 review:
+     - the checker and the cases are unreadable from every case's view;
+     - the checker runs in a step where no program runs, as `guard.py recheck` does;
+     - `test_the_oracle_never_passes` is extended to the gate mode.
+   - **Until the mode is merged,** the gate keeps the current subagent solves.
+2. **The rule of the re-gate, the same for every slot.**
+   - **Fixed settings.** Before any re-gate, the merged mode fixes its settings in code: the prompt template and its SHA-256, the maximum turns, the reply format, and the limits. They are the same for every slot. Any later change to them runs every slot again.
+   - **A slot passes the gate** if its Opus solve passes (the floor) and the runner's first Haiku attempt fails. If that attempt passes, a second runs, and the slot passes if the second fails (amendment 3 item 2). A slot whose draft passes the gate goes to authoring under decisions 2 and 6.
+   - **The wave-1 drafts go through this once, without using a redesign.** The old subagent results are kept and reported beside the new ones.
+   - **On a checker fault,** the saved outputs are graded again. The attempt is run again only if a visible round that the agent saw was affected.
+   - **The outcome is indicative, not proof.** A draft that fails under the runner, where the subagent passed, points to H1. Drafts that pass under both point to H2.
+3. **The last redesign of each slot waits.** No direction is decided now.
+   - **Why.** The direction first proposed was to move the burden into the validity predicate, with many interacting rules. Three things count against it:
+     - the rule-dense ceilings of ADR-0053;
+     - decision 1's own "not a list of rules to transcribe";
+     - the `clearing` finding above.
+
+     No evidence shows that the smaller model misimplements predicates of that kind.
+   - **What happens instead.** After item 2's results are in, an idea round decides the last redesign's direction for any slot still rejected, with item 2's results as evidence. If the runner shows H1, the question may not arise.
+   - **A necessary condition only,** if the round keeps any rule-based direction:
+     - before the gate, a committed script lists each rule and its plausible misreadings;
+     - it enumerates them in a fixed order;
+     - it shows that a brute force built on each misreading fails at least one hidden case.
+
+     It is not by itself a reason to expect separation.
+4. **The wave plan pauses at wave 1** until item 2's result is in. Wave 2 then starts under the confirmed instrument and the idea round's direction.
 5. **The 4b outlook is unchanged.** There are no new rate data, and amendment 3's table stands.
-   - **The risk now named:** shape B may not yield eight tasks. If fewer than eight survive their last redesigns and guards, the set's probe or a decision of the decision agent ends the shape under decision 4 as amended.
+   - **The risk now named:** shape B may not yield eight tasks. If fewer than eight survive, the set's probe or a decision of the decision agent ends the shape under decision 4 as amended.
+
+**Cost:**
+- The gate mode: one builder PR and its 6.6 review.
+- The re-gate: about USD 2–4 for the wave-1 drafts. Each attempt costs USD 0.3–0.6, and a second attempt runs only where the first passes.
 
 ### To revert
 
-- **Item 1:** the gate's Haiku side stays on Claude Code subagents.
-- **Item 2:** the wave-1 rejections stand, and the redesigns follow at once.
-- **Item 3:** amendment 1's direction alone.
+- **Item 1:** the gate mode is removed or left unused, and the gate keeps subagent solves.
+- **Item 2:** the wave-1 subagent rejections stand. A draft already sent to authoring under item 2 finishes authoring and enters the set's probe like any gated draft.
+- **Item 3:** amendment 1's redesign direction applies at once.
 - **Item 4:** wave 2 proceeds without waiting.
+- **Item 5:** it records only, and needs no revert.
