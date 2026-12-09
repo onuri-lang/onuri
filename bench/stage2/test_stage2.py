@@ -2143,7 +2143,104 @@ class AgentEnvironment(unittest.TestCase):
                 os.environ[k] = v
 
     def allowed(self, k):
-        return k in sandbox.HOST_ENV_ALLOW or k.startswith(sandbox.HOST_ENV_ALLOW_PREFIX)
+        return k in sandbox.HOST_ENV_ALLOW
+
+    def test_every_launch_starts_with_env_i_and_the_allowlist(self):
+        # #281, N1: the allowlist is in the command lines themselves, not in each caller's `env=`.
+        os.environ["LC_CANARY"] = "canary-lc"
+        self.addCleanup(os.environ.pop, "LC_CANARY", None)
+        prefix = sandbox.launch_prefix()
+        self.assertEqual(prefix[:2], ["/usr/bin/env", "-i"])
+        self.assertEqual(sorted(a.split("=", 1)[0] for a in prefix[2:]), sorted(sandbox.host_env()))
+        self.assertTrue(set(sandbox.host_env()) <= set(sandbox.HOST_ENV_ALLOW))
+        self.assertNotIn("LC_CANARY", sandbox.host_env())  # N2: exact names only
+        self.assertEqual(sandbox.scoped(["x"], "/r", 1, 1)[:len(prefix)], prefix)
+        try:
+            view = sandbox.agent_view(tempfile.mkdtemp(prefix="stage2-envp-"))
+        except SystemExit:
+            self.skipTest("no bwrap or toolchains here")
+        self.assertEqual(view[:len(prefix) + 1], prefix + ["bwrap"])
+        work = tempfile.mkdtemp(prefix="stage2-envg-")
+        self.addCleanup(shutil.rmtree, work)
+        g = sandbox.grading_command("/bin/true", work, ["x"], work)
+        self.assertEqual(g[:len(prefix)], prefix)
+        at = g.index("bwrap")
+        self.assertEqual(g[at - len(prefix):at], prefix)
+        self.assertEqual(g[at + 1:at + 5], ["--uid", str(os.getuid()), "--gid", str(os.getgid())])
+
+    @unittest.skipUnless(shutil.which("bwrap") and os.environ.get("ONURI_SANDBOX_TESTS"),
+                         "set ONURI_SANDBOX_TESTS=1 (needs bwrap; runs the stand-in for Claude Code, no model)")
+    def test_the_real_agent_path_carries_no_canary(self):
+        # #281, N1: through `sandbox.py agent` itself, its runner started with canaries in its
+        # environment: the stand-in Claude Code reads every /proc/*/environ it can (PID 1 is bwrap).
+        tmp = tempfile.mkdtemp(prefix="stage2-env-agent-", dir=os.environ.get("ONURI_SANDBOX_TMP"))
+        self.addCleanup(shutil.rmtree, tmp)
+        tok = os.path.join(tmp, "tok")
+        with open(tok, "w") as f:
+            f.write("not-a-token-0123456789\n")
+        prompt = os.path.join(tmp, "p.md")
+        with open(prompt, "w") as f:
+            f.write("Task. MODE: environ\n")
+        att = os.path.join(tmp, "att")
+        sb = os.path.join(os.path.dirname(HostStream.FAKE), "..", "sandbox.py")
+        subprocess.run([sys.executable, sb, "new", att, "--task", "t", "--lang", "python", "--grader", "/bin/true",
+                        "--prompt", prompt], check=True, capture_output=True)
+        env = dict(os.environ, ONURI_CLAUDE=HostStream.FAKE, LC_CANARY="canary-lc", TERM_CANARY="canary-term")
+        p = subprocess.run([sys.executable, sb, "agent", att, "--model", "fake", "--token-file", tok],
+                           env=env, capture_output=True, text=True, timeout=300)
+        with open(os.path.join(att, "work", "environ.json")) as f:
+            got = json.load(f)
+        self.assertEqual(got["canary"], [], got)
+        self.assertIn("1", got["seen"], "bwrap's /proc/1/environ was read")
+        bad = [k for k in got["seen"]["1"] if not self.allowed(k)]
+        self.assertEqual(bad, [], f"bwrap (PID 1) has {bad}")
+        for pid, keys in got["seen"].items():
+            self.assertFalse(set(keys) & (set(self.CANARIES) - {"CLAUDE_CODE_OAUTH_TOKEN"}) - {"HOME"}, pid)
+
+    @unittest.skipUnless(shutil.which("bwrap") and os.environ.get("ONURI_SCOPE_TESTS"),
+                         "set ONURI_SCOPE_TESTS=1 (bwrap, systemd user scope)")
+    def test_a_real_grade_carries_no_canary(self):
+        # #281, N1: through `run_grader_as` itself. The grader is a probe compiled here (the
+        # grading view runs it from an exec-only copy, so it must be a binary): it prints what
+        # every /proc/*/environ it can read holds.
+        tmp = tempfile.mkdtemp(prefix="stage2-env-grade-", dir=sandbox.short_tmp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        src = os.path.join(tmp, "probe.rs")
+        with open(src, "w") as f:
+            f.write(r"""
+fn main() {
+    let mut out = String::new();
+    for e in std::fs::read_dir("/proc").unwrap().flatten() {
+        let n = e.file_name().into_string().unwrap_or_default();
+        if n.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(d) = std::fs::read(e.path().join("environ")) {
+                for v in d.split(|b| *b == 0).filter(|v| !v.is_empty()) {
+                    let s = String::from_utf8_lossy(v);
+                    out.push_str(&format!("{n} {}
+", s.split('=').next().unwrap_or("")));
+                    if s.contains("canary-") { out.push_str(&format!("{n} CANARY
+")); }
+                }
+            }
+        }
+    }
+    print!("{out}");
+}
+""")
+        rustc = os.path.join(sandbox.rust_dir(), "bin", "rustc")
+        subprocess.run([rustc, "-O", "-o", os.path.join(tmp, "probe"), src], check=True, capture_output=True)
+        sub = os.path.join(tmp, "sub")
+        os.makedirs(sub)
+        os.environ.update(LC_CANARY="canary-lc", GH_TOKEN="canary-gh")
+        self.addCleanup(os.environ.pop, "LC_CANARY", None)
+        out, err, code = sandbox.run_grader_as(os.path.join(tmp, "probe"), "t", "python", sub, False)
+        self.assertEqual(code, 0, err)
+        lines = [line.split(" ", 1) for line in out.splitlines()]
+        self.assertTrue(lines and any(p == "1" for p, _ in lines), out)
+        self.assertNotIn("CANARY", [k for _, k in lines])
+        inside = {"PATH", "HOME", "LANG", "TMPDIR", "PWD"}
+        bad = sorted({f"{p}:{k}" for p, k in lines if not (k in inside or self.allowed(k))})
+        self.assertEqual(bad, [])
 
     def test_host_env_is_an_allowlist(self):
         env = sandbox.host_env()
@@ -2176,9 +2273,10 @@ class AgentEnvironment(unittest.TestCase):
                 bad = [k for k in keys if not (k in inside or self.allowed(k))]
                 self.assertEqual(bad, [], f"process {pid} sees {bad}")
             self.assertEqual(seen["self"], sorted(inside))
-            # The control: the same probe given the runner's whole environment sees the canaries,
-            # so the probe reads what it should.
-            p = subprocess.run(sandbox.agent_view(attempt) + ["/usr/bin/python3", "-I", "-c", ENV_PROBE],
+            # The control: the same view without its `env -i` prefix, given the runner's whole
+            # environment, sees the canaries, so the probe reads what it should.
+            n = len(sandbox.launch_prefix())
+            p = subprocess.run(sandbox.agent_view(attempt)[n:] + ["/usr/bin/python3", "-I", "-c", ENV_PROBE],
                                capture_output=True, text=True, env=dict(os.environ))
             self.assertIn("GH_TOKEN", json.loads(p.stdout.strip().splitlines()[-1])["1"])
 

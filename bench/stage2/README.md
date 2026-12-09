@@ -124,15 +124,25 @@ sub-agents, no slash commands).
   with `--clearenv` and sets its own `PATH`, `HOME`, `LANG` and `TMPDIR`. But bwrap itself is the
   sandbox's PID 1, and the agent can read its `/proc/1/environ`; so can `systemd-run`'s scope
   wrapper around it.
-  - So bwrap, `systemd-run` and `unshare` get only an allowlist (`sandbox.HOST_ENV_ALLOW`):
-    `PATH`, `LANG`, `LANGUAGE`, `LC_*`, `TERM`, and the `XDG_RUNTIME_DIR` and
-    `DBUS_SESSION_BUS_ADDRESS` that `systemd-run --user` needs.
+  - So bwrap, `systemd-run` and `unshare` get only an allowlist (`sandbox.HOST_ENV_ALLOW`) of
+    exact names, no prefixes: `PATH`, and the `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`
+    that `systemd-run --user` needs (#281, N2).
+  - The allowlist is in the command lines themselves (#281, N1). Every sandbox's bwrap
+    (`base_args`) and every cgroup scope (`scoped`) starts with `env -i` and the allowlist
+    (`launch_prefix`). So it does not depend on each caller's `env=`: whatever environment the
+    runner starts a line with, those processes get only this.
   - The scope wrapper also drops systemd's own unit variables.
   - Before this, only the token was removed: an API key, `GH_TOKEN` or a session token in the
     operator's shell was readable from the agent view.
   - `test_stage2.AgentEnvironment` checks this. A probe in the agent view, through the agent's
     scope too, and in the grading view reads every `/proc/*/environ` it can and finds no variable
-    outside the allowlist. Its control finds the canaries when bwrap gets the whole environment.
+    outside the allowlist. Its control finds the canaries when bwrap gets the whole environment
+    without the prefix. Two more tests go through the real paths:
+    - `sandbox.py agent`, its runner started with canaries: the stand-in Claude Code
+      (`fake_claude.py`, `MODE: environ`) reads every `/proc/*/environ`;
+    - a `run_grader_as` grade whose grader is a compiled probe.
+
+    With the prefix and `run_streamed`'s `env=` both removed, the first of them fails.
   `agent.json` is written with the token replaced by `<token>` wherever it appears.
   **The agent can still read its own token** (the file, or its process's environment): the
   isolation keeps it from sending it anywhere but the API, but a run's token must be treated as
