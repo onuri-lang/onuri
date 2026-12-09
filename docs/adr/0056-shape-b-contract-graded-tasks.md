@@ -345,3 +345,53 @@ Decided by: the decision agent (for Lumina), on the coordinator's brief.
   - the fifth ceiling is again the shape-level mini guard's "too easy" (decision 4 and amendment 1 decision 4 as written);
   - the exhausted slot's 3-of-3 rule is dropped, and its mini guard goes back to amendment 1's path.
 - **Items 3 and 4:** they record only, and need no revert. Decision 6's USD 3 estimate returns.
+
+## Amendment 4 (2026-12-10): the gate's Haiku side moves to the benchmark's runner; the wave-1 drafts are gated again; the redesign direction
+
+Decided by: the decision agent (for Lumina), on the coordinator's brief. The public drafts are `singleline` and `clearing`. Everything about the hidden slot is in the harness (ADR-0008 decision 2).
+
+### What happened
+
+**The wave-1 gate rejected both public drafts as too easy.**
+- **`singleline` and `clearing`:** both Haiku solves and the Opus solve passed every case.
+- **The hidden slot:** everything about it is in the harness.
+- **How the public Haiku solves went:** each took 1–2 minutes and 1–2 grade rounds. Each wrote an exhaustive search with memoised failures, which is literally correct on cases small enough to fit Onuri's step pool.
+
+**The contrast.** In the shape-B mini guard, the benchmark's own Haiku agent (run by `guard.py` in the sandbox) failed one of three attempts on the public `nandkv`, with many rounds.
+
+**Two hypotheses, not yet separable:**
+- **H1, the instrument:** the gate's Haiku, a Claude Code subagent with its own tool surface and free iteration, is stronger than the benchmark's agent. Then the gate rejects drafts that would separate in the benchmark.
+- **H2, the drafts:** cases small enough for the pool make exhaustive search trivially correct.
+
+Evidence points both ways. On `nandkv`, the gate's Haiku failed where the benchmark's passed 2 of 3, which goes against H1.
+
+### Decision
+
+1. **The gate's Haiku side runs through the benchmark's own runner.**
+   - **The gate mode:** `guard.py` runs a single attempt in the benchmark sandbox, with the benchmark prompt, Python, and up to 5 fix rounds, at about USD 0.3–0.6 per attempt.
+   - **Grading:** with the draft's prototype Python checker. The checker sits only in the grading view, outside the agent's view.
+   - **Records:** outputs are saved. A checker fault is a harness fault, and the attempt is run again.
+   - **Gate results are never tallied** and never count toward any ceiling.
+   - **The build:** a builder writes the mode, and the 6.6 security reviewer sees it before it merges, because it places a checker in the grading view. Until it exists, the gate keeps the current subagent solves.
+   - **Why:** the gate should measure what the benchmark measures. The mode answers H1 directly, at a cost below one redesign. The sequential rule of amendment 3 item 2 is unchanged: a second attempt runs only if the first passes.
+2. **The wave-1 drafts go through the gate mode once it exists, and this does not use a redesign.**
+   - **The public drafts:** their Opus solves passed. If a runner attempt fails, the draft passes the gate and goes to authoring under decisions 2 and 6.
+   - **The hidden slot** follows the same rule. Its record is in the harness.
+   - **The result settles H1 for this wave:**
+     - the public drafts still pass under the runner: H2 holds, and the redesigns follow item 3;
+     - a draft fails under the runner: the gate's instrument was the problem, and gating with the runner from now on is confirmed.
+3. **The redesign direction, if H2 holds.** Each slot has one redesign left. Case size cannot carry the difficulty: Onuri's step pool keeps cases small, and small cases make exhaustive search correct.
+   - **So the burden moves into the validity predicate.** The contract's rules are many and interacting, and a candidate solution is valid only if every rule is implemented exactly. Then search of any kind helps only if the predicate it tests is right.
+   - **The hidden cases must exercise every rule interaction.** The visible cases exercise only part of them, as in wave 1.
+   - **The design agent shows, before the gate,** that a brute-force solver built on a predicate with any one rule left out or misread fails at least one hidden case.
+   - **This is the last redesign of each slot** (amendment 1 item 2). A slot that the runner's Haiku still passes follows amendment 3's exhausted-slot path.
+4. **The wave plan pauses at wave 1** until item 2's result is in. That keeps more drafts from being written against an unsettled gate. Wave 2 then starts under the confirmed instrument and item 3's direction.
+5. **The 4b outlook is unchanged.** There are no new rate data, and amendment 3's table stands.
+   - **The risk now named:** shape B may not yield eight tasks. If fewer than eight survive their last redesigns and guards, the set's probe or a decision of the decision agent ends the shape under decision 4 as amended.
+
+### To revert
+
+- **Item 1:** the gate's Haiku side stays on Claude Code subagents.
+- **Item 2:** the wave-1 rejections stand, and the redesigns follow at once.
+- **Item 3:** amendment 1's direction alone.
+- **Item 4:** wave 2 proceeds without waiting.
