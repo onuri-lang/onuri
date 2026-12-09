@@ -27,7 +27,7 @@ CI on #286 at `dc3aa55`: `native-x64`, `qemu-thumb`, `a64-native`, `wasm-node`, 
 3. **Item 2.** The 10% measure is gone. A stated perturbation procedure, alternatives confirmed by the independent checker or the brute force, and acceptance by the authored checker: this is the first judge's preferred cure, with no threshold.
 4. **Item 3's wording point.** Wave-2 first redesigns are now named.
 5. **Item 4 (advice).** Only timeouts and stated memory, heap or stack limits count; the reference must be correct where it finishes; Python's default recursion limit is excluded. The stated stack matches ADR-0054 amendment 2 (8 MiB for every case child; V8's own limit for TypeScript) and the gate's stated limits (`guard.py`: "2 GiB (RLIMIT_DATA), 8 MiB stack").
-6. **The provenance sentence** is gone from the ADR, the LOG row, the PR body and the revising commit. The leak cures are not complete; see "Leak check".
+6. [withheld under ADR-0008 decision 2] The leak cures are not complete; see "Leak check".
 
 ## Grounds tried
 
@@ -75,8 +75,8 @@ Checked: the ADR text, the LOG row, the PR body, the three commit messages, the 
 **Explicit content: none.** No hidden name, text, case, method, size, limit or per-task result appears in the amendment, the LOG row or the PR body.
 
 **Must change before #286 merges:**
-1. **Item 1, "Why (a) and not (b)":** [withheld under ADR-0008 decision 2] Word it prospectively.
-2. **`judge.md@9ffebef`, "Leak check", its "Inference" bullet and the cure under it:** they quote the sentence the revision removed and spell out what it allowed. Merged, they put that back on `main`. Replace that text with "[withheld under ADR-0008 decision 2]", as `amendment-5/judge-1.md` did. The cure line itself ("drop the provenance…") may stay.
+1. **Item 1, "Why (a) and not (b)":** [withheld under ADR-0008 decision 2]
+2. **`judge.md@9ffebef`, "Leak check", its "Inference" bullet and the cure under it:** [withheld under ADR-0008 decision 2] Replace that text with "[withheld under ADR-0008 decision 2]", as `amendment-5/judge-1.md` did.
 3. **The secondary 4c figure.** A subset that holds some hidden tasks and not others splits the hidden set, which ADR-0008 decision 2 does not allow in public. [withheld under ADR-0008 decision 2]
    - **The cure:** the full figure is kept in the harness, and the public record gives it over public tasks only. Or the public figure pools the hidden tasks only when the subset holds all of them or none.
 4. **Hidden reference sizes.** [withheld under ADR-0008 decision 2]

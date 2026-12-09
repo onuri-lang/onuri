@@ -527,7 +527,7 @@ Decided by: the decision agent (for Lumina), on the coordinator's brief. Revised
    - **The tests:**
      - `interp/tests/stage2.rs` gets an exemption list that names **public** tasks only, and the doc comment on `SHAPE_B` is updated to match;
      - hidden tasks are exempted in the harness's own test.
-   - **Why (a) and not (b), a floor from an independent benchmark.** No such benchmark exists for this class, and any floor chosen now would be tuned to the sizes of the first candidates. (a) is the most revertible: one rule, plus records that cost nothing to keep.
+   - **Why (a) and not (b), a floor from an independent benchmark.** No such benchmark exists for this class. A floor taken from the class's own references would be tuned to them; ADR-0055 amendment 1 avoided that with an independent anchor, and this class has none. (a) is the most revertible: one rule, plus records that cost nothing to keep.
 2. **Designs: a direct check of the checker against valid alternatives.** This replaces decision 6's two-design rule for the class.
    - **Who writes it, and how it runs.** The independent checker's author or the reviewer writes the procedure, as a committed script with fixtures. It is part of decision 6 rule 1's rerun suite.
    - **Before authoring is accepted,** the task's record states a perturbation procedure: the changes to a valid output that the contract allows, such as another tie-break, another order among equal items, or a symmetry of the instance.
