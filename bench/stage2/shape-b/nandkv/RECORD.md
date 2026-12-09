@@ -10,31 +10,49 @@ The reference authors' record for the public shape-B candidate `nandkv`, after i
 | Part | Where |
 |---|---|
 | The text: the re-gated text, with the limits paragraph filled and the examples explained | `pilot/tasks/nandkv.md` |
-| The checker (`check`, `max_output`, `VERSION`), self-contained for the checker crate | `interp/src/stage2/nandkv/check.rs` |
+| The checker (`check`, `max_output`, `VERSION`, `CONTRACT`), in the checker crate | `bench-check/src/nandkv.rs` (re-exported as `stage2::nandkv::check`) |
 | The cases, the text's example outputs, `within`, the mistakes | `interp/src/stage2/nandkv/mod.rs` |
 | References in Onuri, Rust (design O), Python, TypeScript (design G) | `pilot/reference/nandkv/{a,rust,python,ts}/` |
 | The gate's programs, and Onuri ports of both Opus programs | `pilot/variants/nandkv/gate/` (its README) |
 | The brute force (a port of `nand_brute.py`), the fuzz, the reference and mistake runs | `interp/tests/stage2_nandkv.rs`, `interp/tests/stage2_nandkv/brute.rs` |
 | The CI fuzz corpus and its generator (also the authoring fuzz's inputs) | `interp/tests/data/nandkv-corpus.txt`, `corpus.py` (this directory) |
 | `measure.py` for a contract task (cases from the task's test, outputs checked by the checker, gate programs run whole) | `pilot/variants/measure.py` |
-| Registration: a shape-B candidate | `stage2::SHAPE_B` (`interp/src/stage2/mod.rs`) |
+| Registration: a contract-graded `bench::Task`, candidate, harder set, shape B | `stage2::{NAMES, TASKS, CANDIDATES, HARDER, SHAPE_B}` (`interp/src/stage2/mod.rs`), `interp/tests/stage2.rs` |
 
-**Registration before the contract-grader mode.** `bench::Task` has no `contract` field until
-#267 lands, so `nandkv` is not in `stage2::NAMES` or `TASKS`: a byte-match task cannot carry it.
-It is registered in `stage2::SHAPE_B`, and `interp/tests/stage2_nandkv.rs` runs the four
-references itself, as the grader runs them (Onuri as a candidate-A package on the interpreter
-under the grade's pool, Rust with the grader's `rustc` command and prelude, Python and TypeScript
-through their preludes), and grades every output with the checker. When #267 lands: `TASK =
-Task { cases, expected: example, contract: Some(&Contract { version: check::VERSION, max_output:
-check::max_output, check: check::check }), .. }`, `nandkv` joins `NAMES`, `TASKS` and
-`CANDIDATES`, and `check.rs` moves into the checker crate (#267's `bench-check`) with its own
-`Violation` dropped for the grader's (same two fields; `new` takes a `String`). It already keeps
-that crate's rules: checked under #267's `clippy.toml` and full `#![forbid(unsafe_code,
-clippy::arithmetic_side_effects, clippy::indexing_slicing, clippy::as_conversions,
-clippy::float_arithmetic, clippy::disallowed_methods, clippy::disallowed_types)]` in a scratch
-crate (`cargo clippy --all-targets -- -D warnings`: clean), and CI's source grep (`#[inline`,
-`allow(`, generic `pub fn`, `impl<`, `: impl `, `unsafe`, `wrapping_`, `overflowing_`,
-`saturating_`, `unchecked_`, `Wrapping`, `Saturating`) finds nothing.
+**Registration (after #267).** `nandkv` is a `bench::Task` with `contract:
+Some(&bench_check::nandkv::CONTRACT)`; `expected` gives only the three visible examples, which
+`check_text` requires the checker to accept. It is in `stage2::NAMES` and `TASKS`, a candidate
+(`CANDIDATES`, until its mini guard), in the harder set (6 files) and in `SHAPE_B` (500 code
+lines). `interp/tests/stage2.rs` grades its references and its 12 mistakes through the grader
+(`nandkv::references_and_mutations`), and `pilot grade nandkv <lang> pilot/reference/nandkv/<dir>`
+passes 26/26 in all four languages under checker `nandkv-4` (the Onuri reference: 1,250,299
+steps). `interp/tests/stage2_nandkv.rs` still runs the references with its own runner, and
+`the_grader_agrees_with_this_harness` requires the grader's saved outputs to be word for word its
+own, and the grader's count of passed cases to be the count the checker accepts. `measure.py`'s
+contract path grades the three native references 26/26, and round 3 Haiku fails at case 10, as
+before.
+
+**The checker in `bench-check`** (`bench-check/src/nandkv.rs`, a module of the crate, with `pub
+static CONTRACT: Contract = Contract::new(VERSION, max_output, check)` built there). It is under
+the crate's `#![forbid(...)]` list and `clippy.toml` (`cargo clippy -p bench-check --all-targets
+--all-features -- -D warnings`: clean), `source-rules.sh` passes, and `lint-canary.sh` passes with
+it in the crate. Authoring rules, checked by hand for the 6.6 review:
+- **(a)** every `checked_*` result goes through `?` or `ok_or_else` into an `Err`; there is no
+  `unwrap_or`, `map_or`, `min` or `clamp` on a checked result. `max_output` has no arithmetic (a
+  table lookup whose fallback, 256, is the text's cap for long inputs). Since `nandkv-4`, the wear
+  gap's `max`/`min` over the erase counts go through `ok_or_else` too, where `nandkv-3` had
+  `unwrap_or(0)` on them (not arithmetic, but a default that rule (a)'s reading should not need;
+  the chip always has at least 3 pages, so no verdict changes).
+- **(b)** `extreme_outputs_are_rejected`: on every case, outputs of `u32::MAX` words at every
+  length up to the bound, action counts of 2^31, `u32::MAX − 1` and `u32::MAX`, and each example
+  word replaced by `u32::MAX`, `u32::MAX − 1`, `u32::MAX − w` (a pair summing past 2^32 − 1) and
+  `w` with bit 31 set, each against the brute force; `corrupt` also draws `u32::MAX − 1` and bit
+  31. The checker sums no output words, so no total can pass 2^64 (256 words sum under 2^40);
+  `max_output` is pinned at `usize::MAX`.
+- **(c)** no `HashMap` or `HashSet` (lists and sorted lists only).
+- **Version `nandkv-4`:** the logic is the same as `nandkv-3` but for the wear gap's
+  `ok_or_else` above and `Violation` now being the crate's own type, so the version moves
+  (decision 6 rule 1). Verdicts are unchanged on every test and fuzz input.
 
 ## The text
 
@@ -51,7 +69,7 @@ changed:
 No method hint was added; the notes describe the shown outputs only, and say other outputs may be
 valid.
 
-## The checker (`check.rs`, version `nandkv-3`)
+## The checker (`bench-check/src/nandkv.rs`, version `nandkv-4`)
 
 - **Version `nandkv-2`** (review of #268): `max_output` now uses `checked_*` only (no
   `saturating_*`, which #267's rules forbid), and the two `impl Into<String>` parameters take a
@@ -153,10 +171,12 @@ every query, every rule rescanned after every action. There is no certificate in
 
 ## Mutation testing of the checker: every non-equivalent mutant killed
 
-`cargo-mutants` 27.1.0 on `check.rs`, in a scratch crate holding an identical copy of `check.rs`
-(same SHA-256), the cases, the brute force and the checker's tests from `stage2_nandkv.rs` (all
-but the reference runs, which do not test the checker). 141 mutants: **97 caught, 43 unviable, 1
-missed and equivalent**: `n > m` → `n >= m` where rule 1 picks the newest record of a key. Two
+`cargo-mutants` 27.1.0 on the checker. Since the move into `bench-check`: on
+`bench-check/src/nandkv.rs`, in a scratch copy of the whole `bench-check` crate (same sources and
+`clippy.toml`) with the cases, the brute force and the checker's tests from `stage2_nandkv.rs`
+(all but the reference runs, which do not test the checker), the rule-(b) extremes included. 140
+mutants: **96 caught, 43 unviable, 1 missed and equivalent** (before the move, on `check.rs`
+`nandkv-3`: 141, 97 caught, the same survivor): `n > m` → `n >= m` where rule 1 picks the newest record of a key. Two
 slots with the same number hold copies of the same record, so the choice cannot differ.
 
 Earlier rounds missed 4 (the `Display` format, and `&&` → `||` in the header's range check);

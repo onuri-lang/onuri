@@ -234,6 +234,8 @@ pub mod example {
     }
 }
 
+pub mod nandkv;
+
 /// Whether this build has `external-checkers` ([`Contract::external`]). The public grader
 /// refuses to build with it (`interp/src/bin/pilot.rs`).
 pub const EXTERNAL_CHECKERS: bool = cfg!(feature = "external-checkers");

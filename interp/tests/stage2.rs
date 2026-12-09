@@ -49,7 +49,8 @@ fn code_lines(files: &[(String, String)], comment: &str) -> usize {
 
 /// The size rule of ADR-0010 decision 5, for the Onuri and Rust references of build tasks.
 const MIN_LINES: usize = 600;
-/// ADR-0055 amendment 1: shape-A tasks (`stage2::SHAPE_A`) need at least 500 code lines.
+/// ADR-0055 amendment 1: shape-A tasks (`stage2::SHAPE_A`) need at least 500 code lines; so do
+/// shape-B tasks (`stage2::SHAPE_B`, ADR-0056 decision 6).
 const MIN_LINES_SHAPE_A: usize = 500;
 const MIN_FILES: usize = 4;
 /// ADR-0020: the harder set (`stage2::HARDER`) needs at least 6 files.
@@ -157,7 +158,7 @@ macro_rules! per_task {
 }
 
 per_task!(
-    minidb, linker, regex, billing, router, transport, sched, kvlog, fairshare
+    minidb, linker, regex, billing, router, transport, sched, kvlog, fairshare, nandkv
 );
 
 fn is_maintenance(task: &str) -> bool {
@@ -179,7 +180,7 @@ fn references_are_packages_and_long_enough() {
             let n = code_lines(&files, comment);
             // Build tasks only: a maintenance task's size rule is on its starting program.
             if (key == "A" || key == "rust") && !is_maintenance(task) {
-                let min = if stage2::SHAPE_A.contains(&task) {
+                let min = if stage2::SHAPE_A.contains(&task) || stage2::SHAPE_B.contains(&task) {
                     MIN_LINES_SHAPE_A
                 } else {
                     MIN_LINES
@@ -310,7 +311,13 @@ fn every_case_is_within_the_limits_of_its_text() {
 fn hidden_cases_are_not_all_alike() {
     for task in STAGE2 {
         let t = find(task).unwrap();
-        let mut outs: Vec<Vec<u32>> = cases(task, true).iter().map(|c| (t.expected)(c)).collect();
+        // A contract task has no expected output (only the visible examples): its cases must
+        // differ themselves (ADR-0056 decision 1).
+        let mut outs: Vec<Vec<u32>> = if t.contract.is_some() {
+            cases(task, true)
+        } else {
+            cases(task, true).iter().map(|c| (t.expected)(c)).collect()
+        };
         outs.sort();
         outs.dedup();
         assert!(

@@ -2,19 +2,19 @@
 //! `pilot/tasks/nandkv.md`): [`check`] decides whether an output meets every rule of the text for
 //! an input, and [`max_output`] bounds the output's length before `check` sees it.
 //!
-//! **Self-contained on purpose.** This module uses only `std` and nothing else of this crate, so
-//! it moves as it is into the checker crate of the contract-grader mode (#267, revised): there
-//! [`Violation`] becomes the grader's own type, which has the same two fields.
+//! It is compiled in `bench-check` under the crate's rules (its `forbid` list, `clippy.toml`,
+//! `source-rules.sh` and the authoring rules (a)–(c)); the grader reaches it only through
+//! [`CONTRACT`].
 //!
 //! **The checker's own rules** (ADR-0056 decision 6):
 //! - deterministic and stateless: no clock, no randomness, nothing kept between calls;
 //! - the length first: an output longer than the bound is rejected before any word is read;
 //! - no panics and no wrapped arithmetic: no indexing (only `get`), no plain arithmetic (only
-//!   `checked_*`, never wrapping or saturating), no `unwrap`; the lints below hold it to that,
-//!   and it keeps the checker crate's rules (#267: its `clippy.toml`, `forbid` list and source
-//!   grep). A bound that
-//!   checked arithmetic reports as broken cannot happen under the input's limits; it rejects the
-//!   output with the property `checker` (never a pass);
+//!   `checked_*`, never wrapping or saturating), no `unwrap`; the crate's lints and the ones
+//!   below hold it to that. Rule (a): every `checked_*` result goes through `?`/`ok_or_else`
+//!   into an `Err`, never a sentinel. A bound that checked arithmetic reports as broken cannot
+//!   happen under the input's limits; it rejects the output with the property `checker` (never
+//!   a pass). `max_output` has no arithmetic at all (a table);
 //! - bounded: the input has at most 128 words and the output at most 256, so a check replays at
 //!   most 128 actions over at most 20 slots.
 //!
@@ -22,8 +22,6 @@
 //! and at the end of every command, exactly as the text states them; it never decides what a
 //! program should have done.
 #![deny(
-    clippy::arithmetic_side_effects,
-    clippy::indexing_slicing,
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
@@ -32,11 +30,14 @@
     clippy::unimplemented
 )]
 
-use std::fmt;
+use super::{Contract, Violation};
 
 /// The version of this checker (ADR-0056 decision 6 rule 1): change it with every change to
 /// [`check`] or [`max_output`].
-pub const VERSION: &str = "nandkv-3";
+pub const VERSION: &str = "nandkv-4";
+
+/// The contract of `nandkv` (`pilot/tasks/nandkv.md`), as the grader uses it.
+pub static CONTRACT: Contract = Contract::new(VERSION, max_output, check);
 
 /// The word for "no slot" (`4294967295`).
 pub const NONE: u32 = u32::MAX;
@@ -51,32 +52,6 @@ const WEAR: (u32, u32) = (1, 3);
 const BUDGET: (u32, u32) = (1, 8);
 /// At most this many snapshots are live at once (the text's promise on inputs).
 const MAX_LIVE: usize = 4;
-
-/// The first rule of the contract an output breaks. Same shape as the grader's
-/// `bench::Violation` of the contract-grader mode.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Violation {
-    /// The rule's name, as the text names it: a fixed string, so it carries no case data.
-    pub property: &'static str,
-    /// What is wrong, for this case.
-    pub detail: String,
-}
-
-impl Violation {
-    pub fn new(property: &'static str, detail: String) -> Violation {
-        Violation { property, detail }
-    }
-}
-
-impl fmt::Display for Violation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.detail.is_empty() {
-            write!(f, "{}", self.property)
-        } else {
-            write!(f, "{}: {}", self.property, self.detail)
-        }
-    }
-}
 
 type Checked<T> = Result<T, Violation>;
 
@@ -302,8 +277,19 @@ impl Chip {
     }
 
     fn wear_gap(&self) -> Checked<u32> {
-        let hi = self.erases.iter().copied().max().unwrap_or(0);
-        let lo = self.erases.iter().copied().min().unwrap_or(0);
+        // The chip has at least 3 pages (the header's range), so both exist.
+        let hi = self
+            .erases
+            .iter()
+            .copied()
+            .max()
+            .ok_or_else(|| bound("no page"))?;
+        let lo = self
+            .erases
+            .iter()
+            .copied()
+            .min()
+            .ok_or_else(|| bound("no page"))?;
         hi.checked_sub(lo).ok_or_else(|| bound("wear gap"))
     }
 }
