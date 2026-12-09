@@ -70,9 +70,8 @@ Item 3's table and judge-1 both treat a task with the smaller model at 0.7–0.8
 
 **(e) Leak check: the ADR, the LOG row, the PR body, the commit message and `sim-4b.py` state no hidden name, text, method or per-task figure, with two exceptions.**
 - **judge-1.md re-publishes the dropped sentence.** Its "Leak check" quotes the sentence its cure ordered dropped and kept out of `main`'s history, and its ground (a) says [withheld under ADR-0008 decision 2].
-  - The revised ADR keeps the rationale line that, read with that sentence, formed the inference channel ("A forecast that noisy can as easily reject a task that would separate").
-  - So this PR, once merged, carries into `main` exactly the pair judge-1 flagged.
-  - I checked it against the harness gate and mini-guard records. It still tells a public reader something about the hidden candidate beyond the verdict. I do not say what.
+  - [withheld under ADR-0008 decision 2]
+  - I checked it against the harness gate and mini-guard records. I do not say what it tells.
 - [withheld under ADR-0008 decision 2]
   - It is a pooled per-attempt claim that the public cannot check and that touches the hidden attempts. Drop it, or give only `nandkv`'s own figures.
   - The end time "14:10" also differs from #274's public record ("about 10:30 to 13:45").
