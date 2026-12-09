@@ -750,6 +750,25 @@ bench/stage2/guard.py --mini-guard --out RUN/mini-guard --model haiku \
     public:nandkv hidden:<the hidden shape-B candidate>
 ```
 
+### Shape-B mini guard of 2026-12-09
+
+The mini guard ran on 2026-12-09, about 10:30 to 13:45: the smaller model (`haiku`), Python, 3
+attempts for each of the two shape-B candidates, up to 5 rounds. Graders built from onuri
+`f158b4fc5baedb9c5cd4be9b90858b6c531ebfe5` (`f158b4f`) and harness
+`f1979d6ea85fb8f5fe287abab01ee91d338e99d4` (`f1979d6`).
+
+**Verdict: `stands`** (`too_easy` needs 5 or 6 of 6; ADR-0056 decision 2 item 4). The public task
+`nandkv` passed 2/3 (checker `nandkv-4`; the one failure is `wrong_output`). The hidden
+candidate's results are in the harness. 0 held attempts, 0 harness failures, 0 reruns; every
+attempt isolated. Hygiene: the proxy logs show 33 allowed `api.anthropic.com:443` connections and
+6 refused `example.com:443` (the isolation probe), nothing else; a search of 2,920 files of the run
+for the full token and for each of its 24-byte pieces found 0 hits; the local token file was kept,
+by the maintainer's decision, until the benchmark phase ends. Cost: USD 2.09 in total, against
+USD 0.1 to 0.4 expected (contract tasks take many more tokens than shape A's).
+
+Next step per ADR-0056: author the remaining shape-B tasks (pending the decision agent's
+decision).
+
 ### Authoring a task (from the `minidb` template)
 
 1. The text: `pilot/tasks/<task>.md`. It requires the package (at least 4 files; 6 for the
