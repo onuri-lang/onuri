@@ -723,6 +723,30 @@ Next step: shape B, per ADR-0053 decision 3 and ADR-0055 (pending the decision a
 
 The hidden slot's drafts and the gate's round-1 record are in the harness.
 
+**The shape-B mini guard** (ADR-0056 decision 2 item 4) is the same `guard.py --mini-guard` as
+shape A's (above): 3 Python attempts for each of the two shape-B candidates, too easy at 5 or 6
+of 6. Differences from the shape-A run:
+
+- **Candidates.** The guard takes the tasks of `SHAPE_B` instead of `SHAPE_A`. Each must still be
+  in `CANDIDATES`, and all tasks must be of one shape, recorded as `guard.json` `shape`. A
+  registry entry may be a literal or `<module>::NAME`. Any other entry stops the guard, so a list
+  is never read as shorter than it is.
+- **Verdict.** `too_easy` is the fifth ceiling: a new ADR revisits 4b (ADR-0056 decision 4).
+  `stands`: six more shape-B tasks go through the gate.
+- **Held grades.** An attempt whose grade a checker fault holds (ADR-0056 decision 6) is
+  untallied and listed in `held`. The verdict is then `incomplete`, and `verdict_if_complete`
+  says when the other attempts already decide it. `public_summary` counts `held_attempts` and
+  carries the checker versions of public tasks only.
+
+```
+bench/stage2/guard.py --mini-guard --out RUN/mini-guard --model haiku \
+    --onuri ONURI --pilot RUN/bin/pilot --oir RUN/bin/oir \
+    --harness HARNESS --bench-hidden RUN/bin/bench-hidden \
+    --built-from-onuri <ONURI revision> --built-from-harness <HARNESS revision> \
+    --token-file ~/.onuri-bench-token \
+    public:nandkv hidden:<the hidden shape-B candidate>
+```
+
 ### Authoring a task (from the `minidb` template)
 
 1. The text: `pilot/tasks/<task>.md`. It requires the package (at least 4 files; 6 for the
