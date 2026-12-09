@@ -558,7 +558,7 @@ Decided by: the decision agent (for Lumina), on the coordinator's brief.
 
 ### Why
 
-**The public slots `singleline` and `clearing` have used up their last redesigns under amendment 5's screen.** The public screen record is `bench/stage2/README.md` (PR #291), cited as `document-id@commit` once merged.
+**The public slots `singleline` and `clearing` have used up their last redesigns under amendment 5's screen.** The public screen record is `bench/stage2/README.md@a931071` (PR #291).
 - **Every variant of both slots met its blind naive bar.**
 - **In every variant, the runner's smaller model passed both of its attempts.**
 - **Opus solves:** v1 of each slot was solved 2 of 2. v2 and v3 were not run.
