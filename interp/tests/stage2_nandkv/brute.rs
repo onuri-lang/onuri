@@ -1,5 +1,5 @@
 //! A brute-force decider for `nandkv`, a port of the design's `nand_brute.py`, written apart
-//! from the checker (`interp/src/stage2/nandkv/check.rs`) and sharing nothing with it: its own
+//! from the checker (`bench-check/src/nandkv.rs`) and sharing nothing with it: its own
 //! decoding, the chip kept as per-page lists, the store kept as the full history of every key
 //! (a version is recomputed from the history at every query, never cached), and every rule
 //! re-derived by scanning all records after every action. `nandkv` has no certificate; the

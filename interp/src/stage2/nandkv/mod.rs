@@ -4,17 +4,34 @@
 //! flash chip. A program chooses its own chip actions; any output that meets every rule of the
 //! text passes, so there is no expected output. [`check`] decides it.
 //!
-//! **Not yet a [`crate::bench::Task`].** The contract-grader mode (#267) adds
-//! `Task::contract`; until it lands, `nandkv` is registered in [`super::SHAPE_B`] only, and
-//! `interp/tests/stage2_nandkv.rs` runs the references and grades them with [`check::check`].
-//! Once the mode lands, `TASK` is `Task { cases, expected: example, contract:
-//! Some(&CONTRACT), .. }` with `CONTRACT = Contract { version: check::VERSION, max_output:
-//! check::max_output, check: check::check }`, and the checker module moves into the checker
-//! crate.
+//! **Contract-graded** (ADR-0056 decision 1; #267): [`TASK`]'s `contract` is the checker
+//! `bench_check::nandkv::CONTRACT`, compiled in the `bench-check` crate under its rules (decision
+//! 6 rule 4); `expected` gives only the visible examples the text shows. [`check`] re-exports the
+//! checker module for tests. `nandkv` stays in [`super::SHAPE_B`] and is a candidate
+//! ([`super::CANDIDATES`]) until its mini guard.
+
+use crate::bench::Task;
 
 use super::Mutation;
 
-pub mod check;
+/// The checker, in `bench-check`.
+pub use bench_check::nandkv as check;
+
+pub static TASK: Task = Task {
+    name: NAME,
+    text: TEXT,
+    cases,
+    expected,
+    trace: None,
+    no_heap: false,
+    contract: Some(&check::CONTRACT),
+};
+
+/// The example output the text shows for a visible case (`check_text` requires the checker to
+/// accept it); never compared against, and empty for any other input.
+fn expected(input: &[u32]) -> Vec<u32> {
+    example(input).map(<[u32]>::to_vec).unwrap_or_default()
+}
 
 pub const NAME: &str = "nandkv";
 pub const TEXT: &str = include_str!("../../../../pilot/tasks/nandkv.md");

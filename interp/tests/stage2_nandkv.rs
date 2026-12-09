@@ -2,8 +2,9 @@
 //! cases and examples, the checker against a brute force that shares nothing with it, the four
 //! references graded by the checker on every case, their sizes, and their plausible mistakes.
 //!
-//! Until the contract-grader mode (#267) lands, `nandkv` is not a `bench::Task`, so this file
-//! runs the references itself, as the grader runs them: Onuri compiled as a package (candidate
+//! `nandkv` is a contract-graded `bench::Task` (#267); `interp/tests/stage2.rs` grades its
+//! references and mistakes through the grader. This file also runs them itself, as the grader
+//! does, and `the_grader_agrees_with_this_harness` requires the two to agree word for word: Onuri compiled as a package (candidate
 //! A) on the interpreter with the grade's step pool, Rust with the grader's `rustc` command and
 //! prelude, Python as `python3 -I pilot_rt.py`, TypeScript as `node pilot_rt.ts`.
 //!
@@ -20,11 +21,12 @@ mod brute;
 
 use std::path::{Path, PathBuf};
 
+use onuri_interp::bench::Violation;
 use onuri_interp::front::Candidate;
 use onuri_interp::host::TaskHost;
 use onuri_interp::interp::{Machine, with_stack};
 use onuri_interp::pilot::Lcg;
-use onuri_interp::stage2::nandkv::check::{MAX_INPUT, NONE, Violation, check, max_output};
+use onuri_interp::stage2::nandkv::check::{MAX_INPUT, NONE, check, max_output};
 use onuri_interp::stage2::nandkv::{self, MUTATIONS, cases, example, within};
 use onuri_interp::stage2::{LANG_DIRS, SHAPE_B};
 
@@ -247,6 +249,54 @@ fn the_checker_never_panics_on_odd_inputs_and_outputs() {
     }
 }
 
+/// `bench-check`'s authoring rule (b): extreme outputs are rejected, never accepted. `nandkv`'s
+/// checker sums no output words (it only compares them), so "totals" here are words whose sum
+/// passes 2^32 (a count and an address that would wrap to a small valid one) and the largest
+/// sums 256 words can reach (under 2^40, so no output can total past 2^64; the cases at the
+/// edge of `u32` and `usize` stand for it).
+#[test]
+fn extreme_outputs_are_rejected() {
+    let big = u32::MAX;
+    for (k, c) in cases(true).iter().enumerate() {
+        let cap = max_output(c.len());
+        // Every word u32::MAX, at every length up to the bound.
+        for n in [1, 2, 3, cap / 2, cap] {
+            let o = vec![big; n];
+            assert!(check(c, &o).is_err(), "case {k}: {n} words of u32::MAX");
+            assert!(
+                !brute::valid(c, &o),
+                "case {k}: brute force accepts {n} × u32::MAX"
+            );
+        }
+        // A valid output with one word replaced by an extreme one (u32::MAX, u32::MAX − 1,
+        // u32::MAX − w, whose sum with w is u32::MAX, and w with bit 31 set): the checker and the
+        // brute force agree on each (a DEL's result may validly become 4294967295).
+        if let Some(good) = example(c) {
+            for at in 0..good.len() {
+                for v in [big, big - 1, big - good[at], good[at] | 0x8000_0000] {
+                    if v == good[at] {
+                        continue;
+                    }
+                    let mut o = good.to_vec();
+                    o[at] = v;
+                    assert_eq!(
+                        check(c, &o).is_ok(),
+                        brute::valid(c, &o),
+                        "case {k}: word {at} = {v}"
+                    );
+                }
+            }
+        }
+        // Action counts past 2^31 and at u32::MAX, with no actions following.
+        for a in [1 << 31, big - 1, big] {
+            assert!(check(c, &[a]).is_err(), "case {k}: count {a}");
+        }
+    }
+    // The bounds themselves at the edges of usize.
+    assert_eq!(max_output(usize::MAX), 256);
+    assert_eq!(max_output(usize::MAX - 1), 256);
+}
+
 // ---------------------------------------------------------------------------------------------
 // The fuzz: the checker against the brute force
 
@@ -424,10 +474,13 @@ fn corrupt(inp: &[u32], out: &[u32], rng: &mut Lcg) -> Vec<u32> {
         0 => (0..rng.next(n as u32 + 3)).map(|_| rng.next(22)).collect(),
         1 | 2 if n > 0 => {
             let k = rng.next(n as u32) as usize;
-            o[k] = match rng.next(5) {
+            o[k] = match rng.next(7) {
                 0 => o[k].wrapping_add(1),
                 1 => o[k].wrapping_sub(1),
                 2 => NONE,
+                // Rule (b)'s extremes: u32::MAX − 1, and bit 31 set.
+                3 => u32::MAX - 1,
+                4 => o[k] | 0x8000_0000,
                 _ => addr(rng),
             };
             o
@@ -1031,4 +1084,41 @@ fn onuri_steps() {
         println!("case {k}: {s} steps, {v}");
     }
     println!("total: {total} steps");
+}
+
+/// The grader (`pilot::grade_files`, the contract path of #267) and this file's own runs agree:
+/// for each reference, the grader's saved outputs are word for word the outputs this file gets,
+/// and its count of passed cases is the number of outputs the checker accepts.
+#[test]
+fn the_grader_agrees_with_this_harness() {
+    use onuri_interp::pilot::{Lang, grade_files};
+    let inputs = cases(true);
+    for key in langs() {
+        let files = load(&reference_dir(key), ext(key));
+        let g = grade_files("nandkv", Lang::parse(key).unwrap(), &files, true);
+        assert!(g.ok(), "nandkv {key} through the grader: {g:?}");
+        assert_eq!(
+            g.checker,
+            Some(onuri_interp::stage2::nandkv::check::VERSION)
+        );
+        let saved = g.outputs.as_deref().expect("saved outputs");
+        let mut by_case = std::collections::BTreeMap::new();
+        for l in saved.lines().filter(|l| l.starts_with("case ")) {
+            let f: Vec<&str> = l.split(' ').collect();
+            assert_eq!(f[3], "ok", "nandkv {key}: {l}");
+            let words: Vec<u32> = f[5..].iter().map(|w| w.parse().unwrap()).collect();
+            assert_eq!(words.len(), f[4].parse::<usize>().unwrap());
+            by_case.insert(f[1].parse::<usize>().unwrap(), words);
+        }
+        let mine = run_all(key, &files, &inputs);
+        let accepted = inputs
+            .iter()
+            .zip(&mine)
+            .filter(|(i, (r, _))| r.as_ref().is_ok_and(|o| check(i, o).is_ok()))
+            .count();
+        assert_eq!(g.passed, accepted, "nandkv {key}");
+        for (k, (r, _)) in mine.iter().enumerate() {
+            assert_eq!(by_case.get(&k), r.as_ref().ok(), "nandkv {key} case {k}");
+        }
+    }
 }

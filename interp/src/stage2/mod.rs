@@ -20,7 +20,7 @@ pub mod router;
 pub mod sched;
 pub mod transport;
 
-pub const NAMES: [&str; 9] = [
+pub const NAMES: [&str; 10] = [
     "minidb",
     "linker",
     "regex",
@@ -30,6 +30,7 @@ pub const NAMES: [&str; 9] = [
     "sched",
     "kvlog",
     "fairshare",
+    "nandkv",
 ];
 
 /// Candidate tasks of the harder set (ADR-0020): registered, tested and gradable, but not part
@@ -38,7 +39,8 @@ pub const NAMES: [&str; 9] = [
 /// when the guard rejects it.
 /// - `kvlog`: the first public candidate (2026-12-03).
 /// - `fairshare`: the public shape-A candidate (ADR-0055 decision 2), until its mini guard.
-pub const CANDIDATES: [&str; 2] = ["kvlog", "fairshare"];
+/// - `nandkv`: the public shape-B candidate (ADR-0056), until its mini guard.
+pub const CANDIDATES: [&str; 3] = ["kvlog", "fairshare", "nandkv"];
 
 /// Whether `name` is a candidate stage-2 task, not yet part of a run.
 pub fn is_candidate(name: &str) -> bool {
@@ -50,7 +52,7 @@ pub fn active() -> impl Iterator<Item = &'static str> {
     NAMES.into_iter().filter(|n| !is_candidate(n))
 }
 
-pub static TASKS: [&Task; 9] = [
+pub static TASKS: [&Task; 10] = [
     &minidb::TASK,
     &linker::TASK,
     &regex::TASK,
@@ -60,19 +62,18 @@ pub static TASKS: [&Task; 9] = [
     &sched::TASK,
     &kvlog::TASK,
     &fairshare::TASK,
+    &nandkv::TASK,
 ];
 
 /// Tasks of the harder set (ADR-0020): their references have at least 6 files, not 4.
-pub const HARDER: [&str; 2] = ["kvlog", "fairshare"];
+pub const HARDER: [&str; 3] = ["kvlog", "fairshare", "nandkv"];
 
 /// Shape-A tasks (ADR-0055): their Onuri and Rust references need at least 500 code lines, not
 /// 600 (ADR-0055 amendment 1).
 pub const SHAPE_A: [&str; 1] = ["fairshare"];
 
-/// Shape-B tasks (ADR-0056): contract-graded candidates, each with a checker
-/// (`<task>::check::check`) instead of an expected output. Registered here, outside [`NAMES`]
-/// and [`TASKS`], until the contract-grader mode (#267) gives `bench::Task` its `contract`;
-/// `interp/tests/stage2_nandkv.rs` tests them meanwhile. Their Onuri and Rust references need at
+/// Shape-B tasks (ADR-0056): contract-graded tasks of [`NAMES`], each a `bench::Task` whose
+/// `contract` is a checker of the `bench-check` crate. Their Onuri and Rust references need at
 /// least 500 code lines and 6 files (ADR-0056 decision 6, "Size").
 /// - `nandkv`: the public shape-B candidate (ADR-0056 amendment 2), until its mini guard.
 pub const SHAPE_B: [&str; 1] = [nandkv::NAME];
@@ -108,6 +109,7 @@ pub fn within(name: &str, c: &[u32]) -> bool {
         "sched" => sched::within(c),
         "kvlog" => kvlog::within(c),
         "fairshare" => fairshare::within(c),
+        "nandkv" => nandkv::within(c),
         _ => panic!("`{name}` is not a stage-2 task"),
     }
 }
@@ -151,6 +153,7 @@ pub fn mutations(name: &str) -> &'static [Mutation] {
         "sched" => sched::MUTATIONS,
         "kvlog" => kvlog::MUTATIONS,
         "fairshare" => fairshare::MUTATIONS,
+        "nandkv" => nandkv::MUTATIONS,
         _ => panic!("`{name}` is not a stage-2 task"),
     }
 }
