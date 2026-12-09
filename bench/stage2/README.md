@@ -896,15 +896,23 @@ every graded attempt ran 39 cases (3 visible, 36 hidden).
 | singleline | v1 `sidings` | push each arriving car into one of two dead-end sidings so that cars leave in number order, or prove it impossible | 66.7% / 66.7% / 66.7% (bar met) | 2 of 2 passed, 39/39 | 2 of 2 passed, 39/39 | fails the screen: the smaller model solves it |
 | singleline | v2 `couplers` | pick wagons and their order behind the locomotive within each coupler's pull, revenue at least a target | 66.7% / 69.4% / 77.8% (bar met) | 2 of 2 passed, 39/39 | not run | fails the screen: the smaller model solves it |
 | singleline | v3 `twinning` | couple wagons on one dead-end track into twin units, revenue at least a target | 66.7% / 66.7% / 69.4% (bar met) | 2 of 2 passed, 39/39 | not run | fails the screen: the smaller model solves it |
-| clearing | v1 `liquidity` | settle payment bundles through one account in an order of the program's choice so that at least K settle | 63.9% / 63.9% / 63.9% (bar met) | 2 of 2 passed, 39/39 | 1 of 1 passed, 39/39 | fails the screen: the smaller model solves it |
+| clearing | v1 `liquidity` | settle payment bundles through one account in an order of the program's choice so that at least K settle | 63.9% / 63.9% / 63.9% (bar met) | 2 of 2 passed, 39/39 | 2 of 2 passed, 39/39 | fails the screen: the smaller model solves it |
 | clearing | v2 `batches` | group payments into settlement batches (set-up plus longest member), total completion time at most T | 63.9% / 63.9% / 75.0% (bar met) | 2 of 2 passed, 39/39 | not run | fails the screen: the smaller model solves it |
-| clearing | v3 `hierarchy` | open a parent-closed set of accounts within a budget, value at least V | 33.3% / 50.0% / 69.4% (bar met) | screen running | not run | pending (naive bar met; screen running) |
+| clearing | v3 `hierarchy` | open a parent-closed set of accounts within a budget, value at least V | 33.3% / 50.0% / 69.4% (bar met) | 2 of 2 passed, 39/39 | not run | fails the screen: the smaller model solves it |
 
 The `sidings`/`liquidity` Opus solves came from the fixed Opus scaffold and were graded by the
 gate with the runner's agent step replaced (cost 0 in `gate.json`). Every attempt passed on the first grade (1 round).
 
-**Cost, public variants only:** USD 0.0763 for the 10 smaller-model attempts (singleline USD
-0.0508 over 6, clearing USD 0.0255 over 4). The Opus solves are not metered by the runner.
+**Cost, public variants only:** USD 0.0901 for the 12 smaller-model attempts (singleline USD
+0.0508 over 6, clearing USD 0.0393 over 6). The Opus solves are not metered by the runner.
+
+**singleline:** All three registered variants failed the screen; the slot is exhausted. The first
+variant in order meeting the Opus side is v1 (Opus 2/2). Next step: amendment 7 (PR #290, under
+judgement).
+
+**clearing:** All three registered variants failed the screen; the slot is exhausted. The first
+variant in order meeting the Opus side is v1 (Opus 2/2). Next step: amendment 7 (PR #290, under
+judgement).
 
 The full private record, with every attempt's files, is in `onuri-lang/harness`
 (`bench-hidden/stage2/shape-b/screen-w1/`).
