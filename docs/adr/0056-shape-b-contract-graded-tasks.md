@@ -549,3 +549,33 @@ Decided by: the decision agent (for Lumina), on the coordinator's brief. Revised
 - **Item 2:** the earlier rule of two materially different designs.
 - **Item 3:** amendment 1's approach-report rule applies to wave-2 first redesigns again.
 - **Item 4:** only wrong outputs and timeouts of the naive reference count.
+
+## Amendment 7 (2026-12-10): the screen's smaller-model attempts count toward an exhausted slot's guard; a retired public slot moves to wave 2
+
+Decided by: the decision agent (for Lumina), on the coordinator's brief.
+
+### Why
+
+**The public slot `singleline` has used up its last redesign under amendment 5's screen.**
+- In every variant, the runner's smaller model passed both of its attempts.
+- Each variant had first met its blind naive bar.
+
+**The trouble with the rule as written.** Under amendment 3 item 1 (third version), the first variant in order that meets the Opus side is now authored in full, about a day of work plus a 6.6 review. Only then does it get its own guard of 3 attempts, where 3 of 3 passes retires it. With two passes already recorded under the same runner and model, that guard will very likely retire it after the authoring is spent.
+
+### Decision
+
+1. **The screen's attempts count toward the exhausted slot's guard.**
+   - **What counts:** the attempts the screen already made on that variant. Each is a smaller-model attempt under the benchmark's runner (`guard.py` gate mode, amendment 4's fixed settings).
+   - **Before any authoring,** one more attempt runs, so that the guard has 3 attempts.
+     - **3 of 3 pass:** the slot is retired to the candidates without authoring.
+     - **2 or fewer pass:** the variant is authored in full and stays in the set, as amendment 3 item 1 says.
+   - **The checker.** The screen grades with the draft's prototype checker, not an authored Rust checker. A lenient prototype could then retire a slot that would separate. That error costs one replacement slot. It never ends the shape, because only a probe ceiling is the fifth ceiling (amendment 3 item 1).
+   - **This changes** amendment 3 item 1's exhausted-slot path, which authored first and guarded after.
+2. **A retired public slot moves to wave 2.** Wave 2 then gets one more public slot, a fresh one with two redesigns under amendment 5's direction and screen. The set's split stays 5 public and 3 hidden.
+
+**Why this option.** It saves a day of authoring and a review on a task its own evidence already points to retiring, and the guard still decides on 3 attempts. It is one rule, easy to revert.
+
+### To revert
+
+- An exhausted slot is authored first and guarded after, as amendment 3 item 1 says.
+- Wave 2 keeps its planned size.
