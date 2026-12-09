@@ -4,7 +4,7 @@ ground: 3
 model: claude-opus-5-5
 prompt: onuri-lang/harness agents/judge/AGENT.md@85e6d60
 ADR: ADR-0056 amendment 6@351a9a4
-security: hidden-set confidentiality (ADR-0008 decision 2): the amendment's provenance sentence, read with the public record, lets a reader attribute its four questions to a hidden slot; state the readings prospectively, without provenance (see "Leak check")
+security: hidden-set confidentiality (ADR-0008 decision 2): [withheld under ADR-0008 decision 2] (see "Leak check")
 re-check of: none
 ```
 
@@ -94,9 +94,7 @@ The brief asks whether the minimum was a proxy for task substance or for the siz
 
 Checked: the ADR text, the LOG row, the PR body and the commit message.
 - **Explicit content: none.** No hidden name, domain, text, case, method, size, limit or per-task result appears. The hidden slots appear only as "in the harness".
-- **Inference: a concern.** The amendment says it comes "from questions raised while authoring under amendment 5", and the PR body says the same. The public record shows no registration, screen or authoring of a public amendment-5 slot. Together, these let a reader attribute the four questions to a hidden slot, and read each item as a fact about it. I do not say here which of them hold.
-  - **The cure:** in the revision, drop the provenance from the ADR, the LOG row, the PR body and the commit message. State the four readings as prospective rules for the class, justified from public sources only, as above.
-  - Since nothing explicit leaked, a fresh branch is not required, unlike #263 and #284. A squash merge keeps only the revised text on `main`.
+- [withheld under ADR-0008 decision 2]
 - **The test's exemption list.** It must name public tasks only in `interp/tests/stage2.rs`. A hidden task's exemption belongs only in the harness's own test.
 - **This file** names no hidden task, and quotes nothing from the harness.
 

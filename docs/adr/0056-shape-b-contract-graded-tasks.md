@@ -518,15 +518,18 @@ Decided by: the decision agent (for Lumina), on the coordinator's brief. Revised
    - **The direction of the risk:** shorter tasks carry less volume, the load on which a new language is most likely to lose. So the risk runs in Onuri's favour for 4c.
    - **The costs, recorded:**
      - an entry on ADR-0054's published bias list: "amendment-5 tasks are exempt from the reference size rule; the risk is in Onuri's favour";
-     - the run's record gives each public task's reference sizes, and an aggregate (the median and the range) for the hidden ones;
-     - a secondary 4c figure, fixed now: 4c computed over the tasks whose references meet the size rule they would otherwise have (500 code lines). It gates nothing and is reported beside 4c.
+     - the run's record gives each public task's reference sizes, counted with `code_lines`. For the hidden tasks, it gives only how many are under 500 code lines;
+     - a secondary 4c figure, fixed now, that gates nothing:
+       - in public, it is 4c computed over the **public** build tasks whose Onuri and Rust references both have at least 500 code lines (`code_lines`), plus all 4 maintenance tasks. The task count is reported;
+       - the full figure, with hidden tasks, is kept only in the harness, so the hidden set is never split in public (ADR-0008 decision 2).
    - **Files:** the class follows ADR-0010's package rule (at least 4 files), not ADR-0020's 6. No further file count applies.
    - **What stays:** the ban on padding. Reviewers check that the references are written naturally.
    - **The tests:**
-     - `interp/tests/stage2.rs` gets an exemption list that names **public** tasks only;
+     - `interp/tests/stage2.rs` gets an exemption list that names **public** tasks only, and the doc comment on `SHAPE_B` is updated to match;
      - hidden tasks are exempted in the harness's own test.
-   - **Why (a) and not (b), a floor from an independent benchmark.** No such benchmark exists for this class, and any floor chosen now would be tuned to sizes already seen. (a) is the most revertible: one rule, plus records that cost nothing to keep.
-2. **Designs: a direct check of the checker against valid alternatives.** This replaces the reading of "materially different designs".
+   - **Why (a) and not (b), a floor from an independent benchmark.** No such benchmark exists for this class, and any floor chosen now would be tuned to the sizes of the first candidates. (a) is the most revertible: one rule, plus records that cost nothing to keep.
+2. **Designs: a direct check of the checker against valid alternatives.** This replaces decision 6's two-design rule for the class.
+   - **Who writes it, and how it runs.** The independent checker's author or the reviewer writes the procedure, as a committed script with fixtures. It is part of decision 6 rule 1's rerun suite.
    - **Before authoring is accepted,** the task's record states a perturbation procedure: the changes to a valid output that the contract allows, such as another tie-break, another order among equal items, or a symmetry of the instance.
    - **For every hidden case where the procedure yields a different output,** it is applied to a reference output. Each alternative is confirmed valid by the independent checker or the brute force, and the authored checker must accept every confirmed one.
    - **A case where it yields none** needs no alternative.
