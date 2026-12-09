@@ -8,6 +8,7 @@ deadline: `grade_timed_out`) is never a failure of the language (ADR-0042 decisi
 import contextlib
 import io
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -1745,6 +1746,73 @@ class MiniGuard(unittest.TestCase):
                 guard.registry_list(tmp, rev, "interp/src/stage2/mod.rs", "SHAPE_A")
         finally:
             shutil.rmtree(tmp)
+
+    def registry_repo(self, files):
+        """A git repo with `files` {path under interp/src/stage2: text}; (root, rev)."""
+        tmp = tempfile.mkdtemp(prefix="stage2-reg-")
+        self.addCleanup(shutil.rmtree, tmp)
+        for rel, text in files.items():
+            path = os.path.join(tmp, "interp/src/stage2", rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+        subprocess.run(["git", "init", "-q", tmp], check=True)
+        git(tmp, "add", ".")
+        return tmp, git(tmp, "commit", "-qm", "r")
+
+    def cands(self, files, *names):
+        root, rev = self.registry_repo(files)
+        return guard.mini_candidates([("public", n) for n in names], {"onuri": root}, {"onuri": rev})
+
+    MOD = "interp/src/stage2/mod.rs"
+
+    def test_only_the_sole_top_level_definition_is_read(self):
+        """Security review of #272: the guard reads a list or a NAME only where it is the file's
+        sole, top-level, unconditional definition, so it cannot read a decoy the compiler drops."""
+        good = ('pub const CANDIDATES: [&str; 1] = ["nandkv"];\n'
+                'pub const SHAPE_B: [&str; 1] = [nandkv::NAME];\n')
+        name = {"nandkv/mod.rs": 'pub const NAME: &str = "nandkv";\n'}
+        self.assertEqual(self.cands(dict(name, **{"mod.rs": good}), "nandkv"), ([], "B"))
+        stops = {
+            # (A) `#[cfg(test)]` decoys before the real lists: defined twice.
+            "defined 2 times": {"mod.rs": '#[cfg(test)]\npub const CANDIDATES: [&str; 2] = ["minidb", "nandkv"];\n'
+                                          '#[cfg(test)]\npub const SHAPE_B: [&str; 1] = ["minidb"];\n' + good},
+            # A sole definition under `#[cfg(...)]`, other attributes around it.
+            "#[cfg": {"mod.rs": '#[cfg(not(test))]\n#[allow(dead_code)]\npub const CANDIDATES: [&str; 1] = ["nandkv"];\n'
+                               'pub const SHAPE_B: [&str; 1] = [nandkv::NAME];\n'},
+            # A sole definition inside a nested `mod` block.
+            "inside a block": {"mod.rs": 'pub const CANDIDATES: [&str; 1] = ["nandkv"];\n'
+                                         'mod t { pub const SHAPE_B: [&str; 1] = ["minidb"]; }\n'},
+            "not a plain `pub const`": {"mod.rs": 'pub(crate) const CANDIDATES: [&str; 1] = ["nandkv"];\n'},
+        }
+        for why, files in stops.items():
+            with self.assertRaisesRegex(RuntimeError, re.escape(why)):
+                self.cands(dict(name, **files), "nandkv")
+        # (B) a module whose NAME has a decoy in a nested `mod`, before or after the real one.
+        for text in ('mod t { pub const NAME: &str = "minidb"; }\npub const NAME: &str = "nandkv";\n',
+                     'pub const NAME: &str = "nandkv";\nmod t { pub const NAME: &str = "minidb"; }\n'):
+            with self.assertRaisesRegex(RuntimeError, "defined 2 times"):
+                self.cands({"mod.rs": good, "nandkv/mod.rs": text}, "nandkv")
+        # A sole NAME in a nested block, or under `#[cfg]`.
+        for text, why in (('mod t { pub const NAME: &str = "nandkv"; }\n', "inside a block"),
+                          ('#[cfg(test)]\npub const NAME: &str = "nandkv";\n', "#[cfg")):
+            with self.assertRaisesRegex(RuntimeError, re.escape(why)):
+                self.cands({"mod.rs": good, "nandkv/mod.rs": text}, "nandkv")
+
+    def test_literals_are_not_comments_nor_code(self):
+        # `//` in a string is no comment: the list after it on that line is read.
+        root, rev = self.registry_repo({"mod.rs": 'pub const CANDIDATES: [&str; 1] = ["nandkv"];\n'
+                                                  'pub const URL: &str = "http://x"; pub const SHAPE_A: [&str; 1] = ["m"];\n'
+                                                  'pub const SHAPE_B: [&str; 1] = ["nandkv"];\n'})
+        self.assertEqual(guard.registry_list(root, rev, self.MOD, "SHAPE_A"), ["m"])
+        # `const SHAPE_B` inside a string or a comment is no definition; comments, nested ones
+        # included, still hide a name.
+        root, rev = self.registry_repo({"mod.rs": 'pub const DOC: &str = "pub const SHAPE_B: [&str; 1] = [\\"x\\"];";\n'
+                                                  '/* a /* pub const SHAPE_B: [&str; 0] = []; */ b */\n'
+                                                  'pub const SHAPE_B: [&str; 2] = ["nandkv", // "old",\n "b2"];\n'
+                                                  "pub const Q: char = '\"'; pub const SHAPE_A: [&str; 1] = [\"a\"];\n"})
+        self.assertEqual(guard.registry_list(root, rev, self.MOD, "SHAPE_B"), ["nandkv", "b2"])
+        self.assertEqual(guard.registry_list(root, rev, self.MOD, "SHAPE_A"), ["a"])
 
     def test_shape_b_texts_and_held_attempts(self):
         T, F = self.T, self.F

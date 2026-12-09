@@ -730,7 +730,10 @@ of 6. Differences from the shape-A run:
 - **Candidates.** The guard takes the tasks of `SHAPE_B` instead of `SHAPE_A`. Each must still be
   in `CANDIDATES`, and all tasks must be of one shape, recorded as `guard.json` `shape`. A
   registry entry may be a literal or `<module>::NAME`. Any other entry stops the guard, so a list
-  is never read as shorter than it is.
+  is never read as shorter than it is. So does a list or a module's `NAME` that is not the file's
+  sole top-level `pub const` of that name: one defined twice, under `#[cfg...]`, or inside a
+  `mod`, `fn` or `impl` block. Comments are stripped with string and char literals kept whole, so
+  `//` in `"http://"` hides nothing.
 - **Verdict.** `too_easy` is the fifth ceiling: a new ADR revisits 4b (ADR-0056 decision 4).
   `stands`: six more shape-B tasks go through the gate.
 - **Held grades.** An attempt whose grade a checker fault holds (ADR-0056 decision 6) is

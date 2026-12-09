@@ -1208,35 +1208,123 @@ def material_mismatches(prompts):
 # ---------------------------------------------------------------- the active tasks
 
 
+RAW_STRING = re.compile(r'b?r(#*)"')
+CHAR_LITERAL = re.compile(r"b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|.)|[^\\'\n])'")
+
+
+def rust_lex(src):
+    """(code, mask) of Rust source `src`, both of its length: `code` has every comment (`//`, and
+    `/* */` nested) blanked, string and char literals kept whole, so `//` in `"http://"` is no
+    comment; `mask` also blanks the literals' contents, so nothing inside a literal reads as code."""
+    code, mask, i, n = list(src), list(src), 0, len(src)
+
+    def blank(buf, j, k, keep_ends=False):
+        for x in range(j + (1 if keep_ends else 0), k - (1 if keep_ends else 0)):
+            if buf[x] != "\n":
+                buf[x] = " "
+    while i < n:
+        ident_before = i > 0 and (src[i - 1].isalnum() or src[i - 1] == "_")
+        if src.startswith("//", i):
+            j = src.find("\n", i)
+            j = n if j < 0 else j
+            blank(code, i, j), blank(mask, i, j)
+            i = j
+        elif src.startswith("/*", i):
+            j, depth = i + 2, 1
+            while j < n and depth:
+                if src.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif src.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            blank(code, i, j), blank(mask, i, j)
+            i = j
+        elif not ident_before and RAW_STRING.match(src, i):
+            m = RAW_STRING.match(src, i)
+            end = src.find('"' + m.group(1), m.end())
+            j = n if end < 0 else end + 1 + len(m.group(1))
+            blank(mask, m.end(), max(m.end(), j - 1 - len(m.group(1))))
+            i = j
+        elif src[i] == '"' or (src.startswith('b"', i) and not ident_before):
+            j = i + (2 if src[i] == "b" else 1)
+            while j < n and src[j] != '"':
+                j += 2 if src[j] == "\\" else 1
+            blank(mask, i, min(j + 1, n), keep_ends=True)
+            i = j + 1
+        elif not ident_before and CHAR_LITERAL.match(src, i):
+            m = CHAR_LITERAL.match(src, i)
+            blank(mask, i, m.end(), keep_ends=True)
+            i = m.end()
+        else:
+            i += 1
+    return "".join(code), "".join(mask)
+
+
 def rust_source(root, rev, path):
-    """The Rust file `path` at `rev` with its comments out: a name commented out of a list is not
-    in it."""
-    src = re.sub(r"/\*.*?\*/", "", git(root, "show", f"{rev}:{path}"), flags=re.S)
-    return re.sub(r"//[^\n]*", "", src)
+    """`rust_lex` of the Rust file `path` at `rev`: a name commented out of a list is not in it."""
+    return rust_lex(git(root, "show", f"{rev}:{path}"))
+
+
+def sole_definition(lexed, path, rev, name):
+    """Where `const <name>` is defined in `lexed` (`rust_lex`), or None if nowhere. It must be the
+    only definition of that name in the file, `pub`, at the file's top level (not in a `mod`, `fn`
+    or `impl` block), and under no `#[cfg...]` attribute: else the guard stops, because the
+    compiled registry might be another definition than the one read here (security review of
+    #272)."""
+    code, mask = lexed
+    hits = list(re.finditer(rf"\bconst\s+{name}\b", mask))
+    if not hits:
+        return None
+    where = f"{path} at {rev}: `{name}`"
+    if len(hits) > 1:
+        raise RuntimeError(f"{where} is defined {len(hits)} times; the guard reads only a sole definition")
+    at = hits[0].start()
+    if mask[:at].count("{") != mask[:at].count("}"):
+        raise RuntimeError(f"{where} is defined inside a block (a nested `mod`, `fn` or `impl`), not at the top level")
+    rest = mask[:at].rstrip()
+    if not re.search(r"(?<![A-Za-z0-9_])pub$", rest):
+        raise RuntimeError(f"{where} is not a plain `pub const`")
+    rest = rest[:-3].rstrip()
+    while rest.endswith("]"):
+        k = rest.rfind("#[")
+        if k < 0:
+            break
+        if re.match(r"#\[\s*cfg", rest[k:]):
+            raise RuntimeError(f"{where} is under a `#[cfg...]` attribute")
+        rest = rest[:k].rstrip()
+    return at
 
 
 def module_name(root, rev, path, module):
-    """`<module>::NAME` of the registry `path` at `rev`: the `pub const NAME: &str` of its module
-    (`<dir>/<module>/mod.rs` or `<dir>/<module>.rs`)."""
+    """`<module>::NAME` of the registry `path` at `rev`: the sole `pub const NAME: &str` of its
+    module (`<dir>/<module>/mod.rs`, else `<dir>/<module>.rs`)."""
     d = os.path.dirname(path)
     for p in (f"{d}/{module}/mod.rs", f"{d}/{module}.rs"):
         try:
-            src = rust_source(root, rev, p)
+            lexed = rust_source(root, rev, p)
         except RuntimeError:
             continue
-        m = re.search(r'pub const NAME\s*:\s*&(?:\'static\s+)?str\s*=\s*"([^"]+)"\s*;', src)
+        at = sole_definition(lexed, p, rev, "NAME")
+        m = at is not None and re.match(r'const NAME\s*:\s*&(?:\'static\s+)?str\s*=\s*"([^"]+)"\s*;', lexed[0][at:])
         if m:
             return m.group(1)
+        break
     raise RuntimeError(f"{path} at {rev}: `{module}::NAME` names no `pub const NAME` of a module")
 
 
 def registry_list(root, rev, path, name):
     """The names of the list `pub const <name>` of a registry at `rev`, or None if it has none.
-    An entry is a string literal or `<module>::NAME`; any other entry stops the guard (a list it
-    cannot read is never read as shorter)."""
-    m = re.search(rf"pub const {name}\b[^=]*=\s*&?\[(.*?)\];", rust_source(root, rev, path), re.S)
-    if not m:
+    An entry is a string literal or `<module>::NAME`; any other entry, and a list that is not the
+    file's sole top-level definition of that name (`sole_definition`), stops the guard (a list it
+    cannot read is never read as shorter, nor another than the compiled one)."""
+    lexed = rust_source(root, rev, path)
+    at = sole_definition(lexed, path, rev, name)
+    if at is None:
         return None
+    m = re.match(rf"const {name}\b[^=]*=\s*&?\[(.*?)\];", lexed[0][at:], re.S)
+    if not m:
+        raise RuntimeError(f"{path} at {rev}: `{name}` is not a list the guard can read")
     out = []
     for item in (x.strip() for x in m.group(1).split(",")):
         if not item:
