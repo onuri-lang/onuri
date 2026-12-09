@@ -3,6 +3,8 @@
 //!   pilot prompt <task> <lang> [--agentic]             the agent's first prompt
 //!   pilot grade <task> <lang> <file|dir> [--visible-only]   grade a submission
 //!   pilot regrade <task> <outputs> --checker-version <v>   check saved outputs again
+//!   pilot draft prompt <text> python --agentic             a draft task's prompt
+//!   pilot draft run <text> python <file|dir> <cases>       run a draft's cases, check nothing
 //!
 //! `<lang>` is one of `A`, `B`, `C`, `rust`, `python`, `ts`. `<task>.start` is a maintenance
 //! task's starting behaviour (for checking a starting program by hand). A directory is a program of
@@ -30,13 +32,25 @@
 //! version `<v>`, without running any program. It prints the same two lines as `grade` (the
 //! stderr one with `"regraded": true` and `"checker_version"`), with the same exit statuses;
 //! 2 if the outputs cannot be checked again (another version, other cases, malformed).
+//!
+//! `draft` (ADR-0056 amendment 4 item 1, `guard.py gate`) takes a draft task that has no
+//! registered task: `<text>` is its task text, registered for the command as a task's text, so
+//! `prompt` gives exactly the prompt a registered task with that text gets, and `run` runs the
+//! program on every case of the cases file (`pilot::DRAFT_CASES_MAGIC`) exactly as `grade` runs
+//! a Python program's cases, under the limits the text states. `run` checks no output: it prints
+//! one JSON line with every case's output or error (`pilot::draft_report`), for
+//! `bench/stage2/sandbox.py`, which has the draft's checker check them in a view without the
+//! program. Exit status of `run`: 0 the cases ran (or the program did not compile); 2 usage, an
+//! unreadable submission or cases file, or no isolation; 3 the run passed its deadline or the
+//! grader met a fault of its own.
 
 use std::process::ExitCode;
 
 use onuri_interp::bench::STAGE1;
 use onuri_interp::pilot::{
-    BENCH, Lang, TASKS, TASKS2, grade_outcome, is_task, isolate_native_runs_checked,
-    isolate_onuri_runs_checked, prompt, prompt_agentic, regrade_outcome, run_case_if_child,
+    BENCH, DRAFT_TASK, Lang, TASKS, TASKS2, draft_report, grade_outcome, is_task,
+    isolate_native_runs_checked, isolate_onuri_runs_checked, load_submission, parse_draft_cases,
+    prompt, prompt_agentic, register_draft, regrade_outcome, run_case_if_child, run_draft,
 };
 
 // The public grader never has `bench-check`'s `external-checkers` (security re-review of #267):
@@ -63,6 +77,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("regrade") {
         return regrade(&args[2..]);
+    }
+    if args.get(1).map(String::as_str) == Some("draft") {
+        return draft(&args[2..]);
     }
     let usage = || {
         eprintln!(
@@ -174,5 +191,92 @@ fn regrade(args: &[String]) -> ExitCode {
             eprintln!("{e}");
             ExitCode::from(2)
         }
+    }
+}
+
+/// `pilot draft prompt <text> python --agentic` and `pilot draft run <text> python <file|dir>
+/// <cases>`.
+fn draft(args: &[String]) -> ExitCode {
+    let usage = || {
+        eprintln!(
+            "usage: pilot draft prompt <text> python --agentic | pilot draft run <text> python <file|dir> <cases>"
+        );
+        ExitCode::from(2)
+    };
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (cmd, text, lang, rest) = match a.as_slice() {
+        [cmd, text, lang, rest @ ..] => (*cmd, *text, *lang, rest),
+        _ => return usage(),
+    };
+    let Some(lang @ Lang::Python) = Lang::parse(lang) else {
+        return usage();
+    };
+    let text = match std::fs::read_to_string(text) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{text}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(e) = register_draft(text) {
+        eprintln!("{e}");
+        return ExitCode::from(2);
+    }
+    match (cmd, rest) {
+        ("prompt", ["--agentic"]) => {
+            match prompt_agentic(DRAFT_TASK, lang, std::path::Path::new("."), ROUNDS) {
+                Ok(p) => {
+                    print!("{p}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e} (run from the repository root)");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        ("run", [file, cases]) => {
+            // Fail closed, as `grade` does: no case runs without isolation.
+            if let Err(e) = isolate_onuri_runs_checked(std::env::current_exe()) {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+            if let Err(e) = isolate_native_runs_checked() {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+            let cs = match std::fs::read_to_string(cases)
+                .map_err(|e| format!("{cases}: {e}"))
+                .and_then(|t| parse_draft_cases(&t))
+            {
+                Ok(cs) => cs,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let files = match load_submission(std::path::Path::new(file), lang) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(2);
+                }
+            };
+            match run_draft(lang, &files, &cs) {
+                Ok(r) => {
+                    println!("{}", draft_report(&r));
+                    if r.over_time || r.harness_error {
+                        ExitCode::from(3)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        _ => usage(),
     }
 }

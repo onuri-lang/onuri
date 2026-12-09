@@ -7,7 +7,8 @@ The 5 hidden tasks (3 build, 2 maintenance) are specified only in `onuri-lang/ha
 | File | What it does |
 |---|---|
 | `sandbox.py` | Lays out an attempt, proves it isolated, runs commands or one Claude Code agent inside it, answers `grade` requests on the visible cases, grades first try and final state on all cases. |
-| `guard.py` | The 4b feasibility probe (ADR-0053, `--probe`): the smaller model on the 12 active tasks in all four languages, then the verdict (ceiling, floor, stands, or incomplete). Without `--probe`, ADR-0010's ceiling and floor guard (Python, the 8 build tasks), kept for ADR-0053's "To revert". |
+| `gate_check.py` | The gate mode's checker step: a draft's prototype Python checker on saved outputs, in a view of its own (`guard.py gate`). |
+| `guard.py` | The 4b feasibility probe (ADR-0053, `--probe`): the smaller model on the 12 active tasks in all four languages, then the verdict (ceiling, floor, stands, or incomplete). Without `--probe`, ADR-0010's ceiling and floor guard (Python, the 8 build tasks), kept for ADR-0053's "To revert". `guard.py gate`: one untallied attempt on a draft task (ADR-0056 amendment 4 item 1, "The gate mode" below). |
 
 ## Isolation (ADR-0010 decision 5, "The isolation is real")
 
@@ -493,6 +494,90 @@ the verdict and the count only.
 `DIR/<task>/`) into `solution/` and running `grade` once, to test the pipeline without tokens.
 `pilot/reference` has that layout: `--probe --allow-partial --fake-agent pilot/reference
 public:router public:minidb` gave 8/8 isolated passes in all four languages (2026-12-07).
+
+## The gate mode (ADR-0056 amendment 4 item 1)
+
+`guard.py gate` runs the gate's Haiku side through the benchmark's own runner: **one attempt**
+(`--sequential`: a second, only if the first passed; amendment 3 item 2) on a **draft task** that
+has no registered task. The attempt is an ordinary one: `sandbox.py new`, `agent`, `final`, the
+same sandbox, egress proxy, token file and hygiene, and 5 fix rounds. No network or credential
+path is new. **Its results are never tallied.**
+
+```
+bench/stage2/guard.py gate --out RUN/gate-<draft> --draft DRAFT \
+    --onuri ONURI --pilot RUN/bin/pilot --built-from-onuri <ONURI revision> \
+    --token-file RUN/token [--sequential]
+```
+
+**The draft** (`--draft`, outside every public clone; the wave-1 drafts are private) is a
+directory of exactly three files:
+
+| File | What it is |
+|---|---|
+| `TASK.md` | the task text only. `pilot draft prompt` puts the benchmark's prompt around it exactly as for a registered task: the language notes, the text between rules, and the agentic ending. The text states ADR-0054's shared limits paragraph with the gate's limits, Rust 5 s, Python 100 s and TypeScript 200 s (`shape-b/design/gate/limits-para.md`); `pilot` checks it word for word |
+| `cases.json` | `{"visible": [[u32, ...], ...], "hidden": [...]}`, each input at most 256 words |
+| `checker.pyz` | the prototype checker: a zip with a top-level module `checker` (`checker.py` or `checker.pyc`) defining `check(case_input, output)`. Both arguments are lists of u32 words. It returns `None`, `True` or `(True, _)` for a valid output, and a reason `str`, `False` or `(False, reason)` for an invalid one. Anything else it returns, any exception, and a check past 10 s are **checker faults** (`gate_check.py`) |
+
+**Fixed settings, the same for every draft** (`guard.gate_settings`, recorded in `gate.json`
+`settings`): model `haiku`, Python, 200 max turns, 5 fix rounds, the agent's reply format
+(`sandbox.AGENT_NOTE`), the limits above, and the checker's limits. `gate.json` also records the
+prompt template (the prompt with the task text replaced by `{TASK_TEXT}`) and its SHA-256, the
+prompt's SHA-256, the draft files' digests, the grader's digest and revision, and both preflights.
+
+**Grading, in two steps that never meet** (`sandbox.draft_grade`):
+1. **The cases.** `pilot draft run` runs the program in the grading view, under the grade's host
+   nets. It runs every case as `pilot grade` runs a registered Python task's: the same prelude,
+   limits, PID namespace, case shim, deadline and wall-clock net. It checks nothing. The draft's
+   text and the grade's cases file are bound under `/opt/grader/`, which `CASE_SHIM` covers before
+   any case runs, so no case can read them, hidden cases included. A fix round binds only the
+   visible cases' file. The checker is not in this view.
+2. **The check.** `gate_check.py` runs with `python3 -I` in a view of its own (`checker_view`)
+   and checks the saved outputs with `checker.pyz`. That view has no network, a read-only `/`, and
+   the grade's cgroup scope and sized `/tmp` and `/home`. It holds only the bundle, the runner and
+   the outputs. No program runs there. `sandbox.checker_preflight` proves it before any token is
+   spent: a probe checker there finds no protected path, no grader, no program, no writable `/`,
+   and no route out.
+
+**The agent's view never holds the checker or a case.** The attempt's copy of the draft is in
+`ATTEMPT/draft/` (mode 0700). Only the runner reads it, and the agent view mounts only `work/`,
+`tools/` and `replies/`, with a cleared environment. A fix round's reply carries visible-case
+results only. Every output and verdict goes to runner-only files: `final/outputs.txt`,
+`rounds/<n>/outputs.visible.txt`, and the first try's `rounds/<n>/outputs.txt`. The tests check
+all of this: `SecurityReview.test_the_gate_oracle_never_passes` runs a program that looks for the
+checker and the cases from the agent's view and from a case's view. Both fail, and their controls
+(the draft leaked into the agent view; the case shim taken away) pass.
+
+**A checker fault** holds the grade. A held grade is a fault of the harness, never the program's.
+- **The agent never saw the fault** (it is in the final or first-try grade only): the saved
+  outputs are checked again (`sandbox.py draft-recheck`). No program runs. A grade that is still
+  held stays untallied.
+- **The fault reached a fix round the agent saw:** the attempt is run again once. If it happens
+  again, the attempt has no result (`held_round_twice`).
+
+A runner error is run again once, as in every guard.
+
+**Never tallied.**
+- The summary goes only to `--out/gate.json`, marked `"gate": true, "tallied": false`, as is every
+  attempt in it.
+- `--out` must be new or empty, and no directory at or above it may hold a `guard.json` or a
+  `gate.json`.
+- `summarize` refuses gate records, `untallied` counts every one as no result, and `guard.py
+  recheck` refuses a gate directory. So no gate attempt reaches a verdict, a probe or a ceiling
+  (`test_stage2.GateRuns`).
+- `outcome` is what the attempts show, for the decision agent: `a_failure` (amendment 4 item 2:
+  the draft passes the gate's Haiku side), `all_passed`, or `incomplete`.
+
+**How the gate's grade differs from a registered task's.** The checker is the draft's Python
+prototype, run once over the saved outputs after the cases, in its own view (10 s per case). A
+registered shape-B task's checker is an authored Rust checker built in `bench-check` under its
+arithmetic rules. `pilot` runs that one case by case inside the grade, under ADR-0054's limits and
+`bench::CHECK_LIMIT_SECS` (1 s). The cases come from the draft's `cases.json`, not from the
+grader. Everything else, including the program's runs and their limits, is the benchmark's.
+
+**Testing without a model.** `--fake-agent DIR` copies `DIR/draft/` into `solution/` and runs
+`grade` once. `ONURI_PILOT=<pilot built from this revision> ONURI_SCOPE_TESTS=1 python3 -m unittest
+bench/stage2/test_stage2.py` runs a whole fake gate run (`GateRuns.test_a_fake_gate_run`) and the
+gate oracle.
 
 ## Grader changes for stage 2
 

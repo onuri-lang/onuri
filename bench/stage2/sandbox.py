@@ -53,7 +53,8 @@ Commands:
   sandbox.py check  ATTEMPT [--agent]          prove the view isolated (exit 1 if not)
   sandbox.py selftest ATTEMPT                  show that the check and the runner hold
   sandbox.py new    ATTEMPT --task T --lang L --grader BIN [--prompt FILE] [--files DIR]
-                    [--tool BIN]               lay out a fresh attempt directory
+                    [--tool BIN] [--draft DIR] lay out a fresh attempt directory (`--draft`: a
+                                               draft task, the gate mode; see "drafts" below)
   sandbox.py exec   ATTEMPT -- CMD...          run CMD in the agent view (no network)
   sandbox.py agent  ATTEMPT --model M [--max-turns N] [--token-file F]
                                                run one Claude Code agent in the agent view
@@ -63,6 +64,8 @@ Commands:
                                                a contract-graded task (ADR-0056 decision 6): check
                                                the saved outputs of the final and first-try
                                                grades again under checker V, without the program
+  sandbox.py draft-recheck ATTEMPT              a draft attempt (the gate mode): check the saved
+                                               outputs of its held grades again, no program run
   sandbox.py preflight --grader BIN --task T [--lang L]...
                                                the grader's isolation works in the grading
                                                view, and it fails closed (exit 1 if not)
@@ -292,12 +295,16 @@ def agent_view(attempt, claude=False, leaks=(), share_net=False):
     return a
 
 
-def grading_view(grader, sub, mounts=None, shim=None):
+def grading_view(grader, sub, mounts=None, shim=None, binds=()):
     """The bwrap prefix of the grading view: the submission copy and the grader, no network.
     `mounts`: see `base_args` (`grading_command` gives them); `shim`: the host file bound as
-    `/opt/bin/unshare` (`CASE_SHIM`). With `mounts`, `/` is read-only too (the last mount)."""
+    `/opt/bin/unshare` (`CASE_SHIM`). With `mounts`, `/` is read-only too (the last mount).
+    `binds`: more (host file, path) pairs, read-only; a draft's text and cases go under
+    `/opt/grader/`, which `CASE_SHIM` hides from every case (the gate mode, `draft_grade`)."""
     a = base_args(grading=mounts)
     a += ["--ro-bind", grader, "/opt/grader/grader", "--ro-bind", sub, "/sub"]
+    for host, inside in binds:
+        a += ["--ro-bind", host, inside]
     if shim:
         a += ["--ro-bind", shim, "/opt/bin/unshare"]
     if mounts:
@@ -403,23 +410,35 @@ def scoped(cmd, report, memory, tasks):
     return scope + ["--", "/usr/bin/python3", "-I", "-c", SCOPE_WRAPPER, report] + list(cmd)
 
 
-def grading_command(grader, sub, args, workdir, extra=()):
+def grading_command(grader, sub, args, workdir, extra=(), binds=()):
     """The command that runs `args` (inside the grading view) under the grade's host nets; the
-    scope's report goes to `workdir`/scope.json."""
-    tmpd, homed = os.path.join(workdir, "tmp"), os.path.join(workdir, "home")
-    os.makedirs(tmpd)
-    os.makedirs(homed)
+    scope's report goes to `workdir`/scope.json. `binds`: see `grading_view`."""
+    tmpd, homed = sized_dirs(workdir)
     shim = os.path.join(workdir, "unshare")
     with open(shim, "w") as f:
         f.write(CASE_SHIM)
     os.chmod(shim, 0o555)
+    view = grading_view(exec_only(grader, workdir), sub, (tmpd, homed), shim, binds)
+    return under_nets(view, list(extra) + list(args), workdir, tmpd, homed)
+
+
+def sized_dirs(workdir):
+    """The host directories of a grade's sized `/tmp` and `/home` (`SIZED_MOUNTS`)."""
+    tmpd, homed = os.path.join(workdir, "tmp"), os.path.join(workdir, "home")
+    os.makedirs(tmpd)
+    os.makedirs(homed)
+    return tmpd, homed
+
+
+def under_nets(view, args, workdir, tmpd, homed):
+    """`view` + `args` under the grade's host nets: the sized mounts, then a cgroup scope."""
     uid, gid = str(os.getuid()), str(os.getgid())
-    view = grading_view(exec_only(grader, workdir), sub, (tmpd, homed), shim)
     # bwrap runs as root of the mount namespace below: give the sandbox the user's ids again.
+    # After `launch_prefix()` (#282): bwrap is found by name, not at index 0.
     at = view.index("bwrap") + 1
-    view[at:at] = ["--uid", uid, "--gid", gid]
+    view = view[:at] + ["--uid", uid, "--gid", gid] + view[at:]
     inner = ["unshare", "--user", "--map-root-user", "--mount", "/bin/sh", "-c", SIZED_MOUNTS, tmpd, homed]
-    inner += view + list(extra) + list(args)
+    inner += view + list(args)
     return scoped(inner, os.path.join(workdir, "scope.json"), SCOPE_MEMORY, SCOPE_TASKS)
 
 
@@ -859,6 +878,13 @@ def new(args):
     if args.files:
         copy_tree(args.files, os.path.join(attempt, "work", "solution"))
     m = {"task": args.task, "lang": args.lang, "grader": grader, "rounds": args.rounds}
+    if getattr(args, "draft", None):
+        if args.lang != "python":
+            die("a draft runs in Python only (ADR-0056 amendment 4 item 1)")
+        try:
+            m["draft"] = draft_new(attempt, args.draft)
+        except ValueError as e:
+            die(f"draft {args.draft}: {e}")
     with open(os.path.join(attempt, "meta.json"), "w") as f:
         json.dump(m, f, indent=1)
     print(attempt)
@@ -939,6 +965,9 @@ def copy_tree(src, dst, budget=None, depth=0):
 
 def run_grader(attempt, sub, visible_only):
     m = meta(attempt)
+    if m.get("draft"):
+        # The gate mode (ADR-0056 amendment 4 item 1): a draft with no registered task.
+        return draft_grade(attempt, sub, visible_only)
     return run_grader_as(m["grader"], m["task"], m["lang"], sub, visible_only)
 
 
@@ -953,10 +982,16 @@ def run_grader_as(grader, task, lang, sub, visible_only, extra=(), timeout=GRADE
     the sized file systems and the grader fit under the scope's 7 GiB, so only a program that
     escapes its stated limits can make the scope kill (ADR-0054 decision 2, net 2)."""
     args = ["/opt/grader/grader", "grade", task, lang, "/sub"] + (["--visible-only"] if visible_only else [])
+    return run_in_grading_view(grader, sub, args, visible_only, extra, timeout=timeout)
+
+
+def run_in_grading_view(grader, sub, args, visible_only, extra=(), binds=(), timeout=GRADER_TIMEOUT):
+    """Run `args` in the grading view of `grader` and `sub` under the grade's host nets, as
+    `run_grader_as` describes. (stdout, stderr, exit status)."""
     load = os.getloadavg()[0]
     workdir = tempfile.mkdtemp(prefix="onuri-grade-", dir=short_tmp())
     try:
-        cmd = grading_command(grader, sub, args, workdir, extra)
+        cmd = grading_command(grader, sub, args, workdir, extra, binds)
         try:
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=host_env(),
                                errors="replace")
@@ -1717,6 +1752,8 @@ def recheck_attempt(attempt, version, grader=None, run=None):
     with open(os.path.join(attempt, "final.json")) as f:
         res = json.load(f)
     m = meta(attempt)
+    if m.get("draft"):
+        die("a draft attempt has no registered checker: use `draft-recheck`")
     grader = grader or m["grader"]
     rechecked, skipped, cache = [], [], {}
     for key in ("final", "first_try"):
@@ -1764,6 +1801,386 @@ def recheck_attempt(attempt, version, grader=None, run=None):
         json.dump(res, f, indent=1)
     print(json.dumps({k: res[k] for k in ("final_ok", "first_try_ok", "held", "checker_version",
                                            "harness_failure")}))
+    return 0
+
+
+# ---------------------------------------------------------------- drafts (the gate mode)
+#
+# ADR-0056 amendment 4 item 1: `guard.py gate` runs one benchmark attempt on a draft task that has
+# no registered task. The attempt itself is an ordinary one (`new`, `agent`, `final`); only its
+# grades differ, in two steps that never meet:
+#
+# 1. **The cases** (`run_draft_cases`): `pilot draft run` in the grading view runs the program on
+#    the cases of the grade, as `pilot grade` runs a registered Python task's, and checks nothing.
+#    The draft's text and cases file are bound under `/opt/grader/`, which `CASE_SHIM` covers
+#    before any case runs: no case can read them, hidden cases included (security review of #230,
+#    V1). The checker is not in this view at all.
+# 2. **The check** (`run_checker`): the draft's prototype checker (`checker.pyz`) checks the saved
+#    outputs in a view of its own (`checker_view`) with `python3 -I` (`gate_check.py`): no network,
+#    `/` read-only, the grade's cgroup scope and sized `/tmp` and `/home`, and no program.
+#
+# A checker fault (an exception, a wrong return type, a check past `gate_check.CASE_LIMIT_S`, the
+# step dying) holds the grade (`held`, as a contract grade): a fault of the harness, never the
+# program's. `draft-recheck` checks the saved outputs again, with no program run.
+#
+# What differs from a registered task's grade: the checker is the draft's prototype in Python, run
+# after the cases, not an authored Rust checker that `pilot` runs case by case (`bench-check`,
+# `CHECK_LIMIT_SECS`); the cases come from the draft's `cases.json`, not from the grader.
+
+DRAFT_DIR = "draft"
+DRAFT_CASES_MAGIC = "onuri-draft-cases 1"
+DRAFT_OUTPUTS_MAGIC = "onuri-draft-outputs 1"
+GATE_CHECK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gate_check.py")
+# The runtimes' limit on input words (the agent note's 256).
+DRAFT_INPUT_MAX = 256
+# Seconds the whole check step may take: this plus `gate_check.CASE_LIMIT_S` per case.
+CHECK_STEP_BASE_S = 120
+CHECK_CASE_S = 10
+
+
+def load_draft(path):
+    """The draft at `path` ({"text", "visible", "hidden", "checker"}), or ValueError. A draft is a
+    directory of exactly: `TASK.md` (the task text only: `pilot` adds the benchmark's prompt
+    around it), `cases.json` (`{"visible": [[u32, ...], ...], "hidden": [...]}`) and
+    `checker.pyz` (a zip with a top-level module `checker`; `gate_check.py` gives its interface)."""
+    import zipfile
+    try:
+        with open(os.path.join(path, "TASK.md"), "rb") as f:
+            text = f.read().decode("utf-8")
+        with open(os.path.join(path, "cases.json")) as f:
+            cases = json.load(f)
+        with open(os.path.join(path, "checker.pyz"), "rb") as f:
+            checker = f.read()
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        raise ValueError(f"{type(e).__name__}: {e}") from None
+    if not text.strip():
+        raise ValueError("TASK.md is empty")
+    if not isinstance(cases, dict) or set(cases) != {"visible", "hidden"}:
+        raise ValueError('cases.json must be {"visible": [...], "hidden": [...]}')
+    for key in ("visible", "hidden"):
+        cs = cases[key]
+        if not isinstance(cs, list) or (key == "visible" and not cs):
+            raise ValueError(f"cases.json: `{key}` must be a list" + (" of at least one case" if key == "visible" else ""))
+        for k, c in enumerate(cs):
+            if (not isinstance(c, list) or len(c) > DRAFT_INPUT_MAX
+                    or not all(type(w) is int and 0 <= w < 2 ** 32 for w in c)):
+                raise ValueError(f"cases.json: {key} case {k} is not a list of at most {DRAFT_INPUT_MAX} u32 words")
+    try:
+        import io
+        with zipfile.ZipFile(io.BytesIO(checker)) as z:
+            names = set(z.namelist())
+    except zipfile.BadZipFile:
+        raise ValueError("checker.pyz is not a zip") from None
+    if not names & {"checker.py", "checker.pyc"}:
+        raise ValueError("checker.pyz has no top-level module `checker` (checker.py or checker.pyc)")
+    return {"text": text, "visible": cases["visible"], "hidden": cases["hidden"], "checker": checker}
+
+
+def cases_text(cases):
+    """`pilot draft run`'s cases file (`pilot::DRAFT_CASES_MAGIC`)."""
+    return DRAFT_CASES_MAGIC + "\n" + "".join(" ".join(map(str, c)) + "\n" for c in cases)
+
+
+def draft_new(attempt, src):
+    """Copy the draft at `src` into the attempt's `draft/`, which only the runner reads: it is
+    never mounted in the agent view (only `work/`, `tools/` and `replies/` are), and in a grading
+    view only the cases file of the grade and the text are, under the covered `/opt/grader/`.
+    The record for meta.json."""
+    import hashlib
+    d = load_draft(src)
+    ddir = os.path.join(attempt, DRAFT_DIR)
+    os.makedirs(ddir, mode=0o700)
+    files = {"TASK.md": d["text"].encode(), "checker.pyz": d["checker"],
+             "cases.json": json.dumps({"visible": d["visible"], "hidden": d["hidden"]}).encode(),
+             "cases.visible.txt": cases_text(d["visible"]).encode(),
+             "cases.all.txt": cases_text(d["visible"] + d["hidden"]).encode()}
+    for name, data in files.items():
+        fd = os.open(os.path.join(ddir, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+    sha = {k: hashlib.sha256(files[k]).hexdigest() for k in ("TASK.md", "cases.json", "checker.pyz")}
+    return {"visible": len(d["visible"]), "hidden": len(d["hidden"]), "text_sha256": sha["TASK.md"],
+            "cases_sha256": sha["cases.json"], "checker_sha256": sha["checker.pyz"]}
+
+
+def draft_cases(attempt):
+    with open(os.path.join(attempt, DRAFT_DIR, "cases.json")) as f:
+        c = json.load(f)
+    return c["visible"], c["hidden"]
+
+
+def checker_version(attempt):
+    return "draft-checker-sha256:" + meta(attempt)["draft"]["checker_sha256"][:16]
+
+
+def run_draft_cases(grader, ddir, sub, visible_only):
+    """Step 1: `pilot draft run` on the grade's cases in the grading view (the text and cases file
+    under the covered `/opt/grader/`). (stdout, stderr, exit status), as `run_in_grading_view`."""
+    cases = os.path.join(ddir, "cases.visible.txt" if visible_only else "cases.all.txt")
+    binds = [(os.path.join(ddir, "TASK.md"), "/opt/grader/TASK.md"), (cases, "/opt/grader/cases.txt")]
+    args = ["/opt/grader/grader", "draft", "run", "/opt/grader/TASK.md", "python", "/sub", "/opt/grader/cases.txt"]
+    return run_in_grading_view(grader, sub, args, visible_only, binds=binds)
+
+
+def checker_view(binds, mounts):
+    """The bwrap prefix of the check step's view: the system, the toolchains, `binds` read-only,
+    no network, `/` read-only, sized `/tmp` and `/home` (`mounts`). No program, no grader."""
+    a = base_args(grading=mounts)
+    for host, inside in binds:
+        a += ["--ro-bind", host, inside]
+    return a + ["--remount-ro", "/", "--chdir", "/tmp"]
+
+
+def check_command(attempt, outputs, workdir):
+    """The command of the check step on the outputs file `outputs`, under the grade's host nets."""
+    tmpd, homed = sized_dirs(workdir)
+    binds = [(GATE_CHECK, "/opt/check/run.py"),
+             (os.path.join(attempt, DRAFT_DIR, "checker.pyz"), "/opt/check/checker.pyz"),
+             (outputs, "/opt/check/outputs.json")]
+    args = ["/usr/bin/python3", "-I", "/opt/check/run.py", "/opt/check/checker.pyz", "/opt/check/outputs.json"]
+    return under_nets(checker_view(binds, (tmpd, homed)), args, workdir, tmpd, homed)
+
+
+def run_checker(attempt, todo, command=None):
+    """Step 2: the draft's checker on `todo` ([{"case", "input", "output"}]) in the check view.
+    {case: {"ok": True} | {"ok": False, "reason"} | {"fault"}}; a step that fails as a whole
+    (killed, OOM, no result line) faults every case. `command(attempt, outputs, workdir)` builds
+    the command (tests run `gate_check.py` without the view)."""
+    if not todo:
+        return {}
+    workdir = tempfile.mkdtemp(prefix="onuri-check-", dir=short_tmp())
+    try:
+        outputs = os.path.join(workdir, "outputs.json")
+        with open(outputs, "w") as f:
+            json.dump({"cases": todo}, f)
+        cmd = (command or check_command)(attempt, outputs, workdir)
+        why = None
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, env=host_env(), errors="replace",
+                               timeout=CHECK_STEP_BASE_S + CHECK_CASE_S * len(todo))
+        except subprocess.TimeoutExpired:
+            p, why = None, "the check step was killed at its time limit"
+        rep = scope_report(workdir) if os.path.exists(os.path.join(workdir, "scope.json.start")) else {}
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    res = None
+    if p is not None:
+        if oom_kills(rep):
+            why = f"the check step was killed by an OOM kill (memory.events {rep.get('memory_events')})"
+        elif p.returncode != 0 or "\n" in p.stdout.strip():
+            why = f"the check step ended with status {p.returncode}: {p.stderr.strip()[-300:]}"
+        else:
+            try:
+                res = {r["case"]: r for r in json.loads(p.stdout)["results"]}
+            except (ValueError, KeyError, TypeError):
+                why = "the check step gave no result line"
+    out = {}
+    for c in todo:
+        r = (res or {}).get(c["case"]) or {"fault": why or "the check step gave no result for this case"}
+        out[c["case"]] = {k: v for k, v in r.items() if k != "case"}
+    return out
+
+
+# The check view's preflight (`checker_preflight`): a checker that looks for what must not be
+# there. `PATHS`: the protected paths, the grader's and the program's places.
+CHECK_VIEW_PROBE = r"""
+import os, socket
+PATHS = %r
+def check(inp, out):
+    seen = []
+    for p in PATHS:
+        try:
+            os.lstat(p)
+            seen.append("sees " + p)
+        except OSError:
+            pass
+    for d in ("/", "/opt", "/opt/check"):
+        try:
+            open(os.path.join(d, ".w"), "w").close()
+            seen.append("writes " + d)
+        except OSError:
+            pass
+    try:
+        socket.create_connection(("1.1.1.1", 443), timeout=3).close()
+        seen.append("reaches 1.1.1.1:443")
+    except OSError:
+        pass
+    return "; ".join(seen) or None
+"""
+
+
+def checker_preflight(command=None):
+    """The check view is what `checker_view` says: a probe checker run there finds no protected
+    path, no grader or program, no writable `/` or `/opt`, and no route out (fails closed: a fault
+    is a failure too)."""
+    import zipfile
+    tmp = tempfile.mkdtemp(prefix="onuri-checkpf-", dir=short_tmp())
+    try:
+        os.makedirs(os.path.join(tmp, DRAFT_DIR))
+        with zipfile.ZipFile(os.path.join(tmp, DRAFT_DIR, "checker.pyz"), "w") as z:
+            z.writestr("checker.py", CHECK_VIEW_PROBE % (protected() + ["/opt/grader", "/sub", "/work", tmp],))
+        v = run_checker(tmp, [{"case": 0, "input": [], "output": []}], command)[0]
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return {"ok": v.get("ok") is True, "result": v}
+
+
+def draft_grade(attempt, sub, visible_only, run=None, check=None):
+    """A draft's grade of `sub`, in the lines and exit statuses of `pilot grade` (so `classify`,
+    `graded`, `grade_round` and `final` treat it as any grade): step 1 runs the cases, step 2
+    checks the outputs. `run`, `check`: see `run_draft_cases`, `run_checker` (tests)."""
+    m = meta(attempt)
+    out, err, code = (run or run_draft_cases)(m["grader"], os.path.join(attempt, DRAFT_DIR), sub, visible_only)
+    g = parse_grade(out)
+    if isinstance(g, dict) and "ok" in g and "draft_run" not in g:
+        # `with_oom`'s grade: the scope killed a process (`memory_limit`), whoever it was.
+        return out, err, code
+    if not isinstance(g, dict) or g.get("draft_run") != 1 or code not in (0, 3):
+        # No run (exit 2: no isolation, unreadable; a crash or a kill): `classify` makes it the
+        # harness's, as for `pilot grade`.
+        return out, err, code
+    head = {"cases": "visible"} if visible_only else {}
+    if "\n" in out or (code == 3) != bool(g.get("grade_timed_out") or g.get("harness_error")):
+        # More than the grader's one line (a program reached its stdout), or a line that does not
+        # agree with the exit status: the program's failure, as `classify` treats a grade's.
+        line = dict(head, compiled=True, ok=False, error="the grade's run is not one line agreeing with its exit status",
+                    grade_mismatch="the draft run's stdout is not one line agreeing with its exit status")
+        return json.dumps(line), json.dumps({"detail": line["error"]}), 1
+    if code == 3:
+        key = "grade_timed_out" if g.get("grade_timed_out") else "harness_error"
+        line = dict(head, compiled=bool(g.get("compiled")), ok=False, error=g.get("error"), **{key: True})
+        return json.dumps(line), json.dumps({"detail": g.get("error"), key: True}), 3
+    if not g.get("compiled"):
+        line = dict(head, compiled=False, ok=False, error=g.get("error"))
+        if visible_only:
+            line.update(passed=0, total=len(draft_cases(attempt)[0]))
+        return json.dumps(line), json.dumps({"detail": g.get("error"), "failure": "compile_error",
+                                             "flags": g.get("flags") or []}), 1
+    visible, hidden = draft_cases(attempt)
+    n = len(visible) + (0 if visible_only else len(hidden))
+    runs = g.get("cases")
+    if not isinstance(runs, list) or len(runs) != n or not all(
+            isinstance(r, dict) and (isinstance(r.get("output"), list) or isinstance(r.get("error"), str)) for r in runs):
+        why = f"the draft run gave {len(runs) if isinstance(runs, list) else 'no'} case results for {n} cases"
+        line = dict(head, compiled=True, ok=False, error=f"the grader failed: {why}", harness_error=True)
+        return json.dumps(line), json.dumps({"detail": why, "harness_error": True}), 3
+    return draft_lines(attempt, runs, visible_only, g.get("flags") or [], check)
+
+
+def draft_lines(attempt, runs, visible_only, flags, check=None):
+    """The grade lines of the cases' results `runs` (as `pilot draft run` gives them), their
+    outputs checked by the draft's checker (`run_checker`). As `pilot::tally` words a contract
+    grade: a visible case's failure in full, a hidden one's without its data; a checker fault
+    holds the grade (exit status 3). The stderr line carries every case's output and verdict
+    (`outputs`, saved to a file by `save_outputs`)."""
+    visible, hidden = draft_cases(attempt)
+    cs = visible + ([] if visible_only else hidden)
+    nvis = len(visible)
+    todo = [{"case": k, "input": cs[k], "output": r["output"]} for k, r in enumerate(runs) if "output" in r]
+    verdicts = (check or run_checker)(attempt, todo)
+    passed, first, held, held_first, wall = 0, None, [], None, False
+    for k, r in enumerate(runs):
+        if "output" in r:
+            v = verdicts.get(k) or {"fault": "no result from the checker"}
+            if "fault" in v:
+                held.append(k)
+                if held_first is None:
+                    held_first = ((f"case {k}: the grader's checker failed on this case ({v['fault']}); a fault of the "
+                                   "harness, not a result of the program: the grade is held for a regrade") if k < nvis else
+                                  "a hidden test case could not be checked (a fault of the harness, not a result of the "
+                                  "program): the grade is held for a regrade", f"checker fault: case {k}: {v['fault']}")
+                continue
+            if v.get("ok") is True:
+                passed += 1
+                continue
+            reason = v.get("reason") or "rejected"
+            problem, kind, runtime = f"case {k}: output {r['output']} breaks the contract: {reason}", "wrong_output", False
+        else:
+            problem, kind, runtime = r["error"], r.get("failure") or "crashed", True
+        wall |= kind == "wall_net"
+        if first is None:
+            shown = problem if k < nvis else f"a hidden test case failed ({'runtime error' if runtime else 'wrong result'})"
+            first = (shown, problem, kind)
+    total = len(runs)
+    ok = passed == total
+    error = first[0] if first else held_first[0] if held_first else None
+    line = {"compiled": True, "ok": ok, "error": error}
+    if visible_only:
+        line = {"cases": "visible", "compiled": True, "ok": ok, "passed": passed, "total": total, "error": error}
+    detail = {"passed": passed, "total": total, "detail": first[1] if first else held_first[1] if held_first else None}
+    if first:
+        detail["failure"] = first[2]
+    if wall:
+        detail["wall_net"] = True
+    if flags:
+        detail["flags"] = flags
+    detail["checker_version"] = checker_version(attempt)
+    if held:
+        detail["held_cases"] = held
+        line["held"] = True
+        detail["held"] = True
+    detail["outputs"] = json.dumps({"magic": DRAFT_OUTPUTS_MAGIC, "visible_only": visible_only, "flags": flags,
+                                    "cases": draft_records(runs, verdicts, nvis)})
+    return json.dumps(line), json.dumps(detail), 3 if held else 0 if ok else 1
+
+
+def draft_records(runs, verdicts, nvis):
+    """Every case's saved record: its output (or error) and the checker's verdict."""
+    out = []
+    for k, r in enumerate(runs):
+        rec = {"case": k, "hidden": k >= nvis}
+        if "output" in r:
+            v = verdicts.get(k) or {"fault": "no result from the checker"}
+            rec["output"] = r["output"]
+            rec["verdict"] = ("accepted" if v.get("ok") is True else f"fault: {v['fault']}" if "fault" in v
+                              else f"rejected: {v.get('reason') or 'rejected'}")
+        else:
+            rec.update(error=r["error"], failure=r.get("failure"))
+        out.append(rec)
+    return out
+
+
+def draft_recheck(attempt, check=None):
+    """ADR-0056 amendment 4 item 1, on a checker fault: check the saved outputs of the attempt's
+    held grades (`final`, `first_try`) again with the draft's checker, without running the
+    program, and make those the grades (each earlier one kept in `<key>_before_recheck`). A grade
+    still held stays held: untallied."""
+    attempt = os.path.abspath(attempt)
+    with open(os.path.join(attempt, "final.json")) as f:
+        res = json.load(f)
+    done = []
+    for key in ("final", "first_try"):
+        if not (isinstance(res.get(key), dict) and res[key].get("held") is True):
+            continue
+        rel = (res.get(f"{key}_detail") or {}).get("outputs_file")
+        if not rel:
+            continue
+        path = os.path.join(attempt, rel)
+        with open(path) as f:
+            saved = json.load(f)
+        if saved.get("magic") != DRAFT_OUTPUTS_MAGIC:
+            die(f"{rel}: not a draft's saved outputs")
+        runs = [{"output": c["output"]} if "output" in c else {"error": c["error"], "failure": c.get("failure")}
+                for c in saved["cases"]]
+        out, err, code = draft_lines(attempt, runs, saved["visible_only"], saved.get("flags") or [], check)
+        before = {k: res.get(k) for k in (key, f"{key}_detail", f"{key}_ok", f"{key}_failure_kind")}
+        g, why = classify(out, err, code)
+        detail = parse_detail(err)
+        detail = save_outputs(detail, path[:-len(".txt")] + ".recheck.txt" if path.endswith(".txt") else path + ".recheck",
+                              attempt)
+        res[key], res[f"{key}_detail"] = g, detail
+        res[f"{key}_ok"] = None if why else g.get("ok") is True
+        res[f"{key}_failure_kind"] = failure_kind(g, detail)
+        res[f"{key}_before_recheck"] = before
+        done.append(key)
+    failures = [f"{key}: {harness_failure(res[key])}" for key in ("final", "first_try")
+                if isinstance(res.get(key), dict) and harness_failure(res[key])]
+    res["harness_failure"] = "; ".join(failures) or None
+    res["held"] = held_grades(res)
+    res["draft_recheck"] = {"rechecked": done}
+    with open(os.path.join(attempt, "final.json"), "w") as f:
+        json.dump(res, f, indent=1)
+    print(json.dumps({k: res[k] for k in ("final_ok", "first_try_ok", "held", "harness_failure")}))
     return 0
 
 
@@ -2159,6 +2576,7 @@ def main():
     n.add_argument("--files")
     n.add_argument("--tool", action="append", help="a public binary to put on the agent's PATH (e.g. oir)")
     n.add_argument("--rounds", type=int, default=ROUNDS)
+    n.add_argument("--draft", help="a draft task's directory (TASK.md, cases.json, checker.pyz): the gate mode")
     e = sub.add_parser("exec")
     e.add_argument("attempt")
     e.add_argument("command", nargs=argparse.REMAINDER)
@@ -2175,6 +2593,8 @@ def main():
     rc.add_argument("attempt")
     rc.add_argument("--checker-version", required=True)
     rc.add_argument("--grader", help="the grader built at the fixed checker (default: the attempt's)")
+    dr = sub.add_parser("draft-recheck")
+    dr.add_argument("attempt")
     pf = sub.add_parser("preflight")
     pf.add_argument("--grader", required=True)
     pf.add_argument("--task", required=True)
@@ -2207,6 +2627,8 @@ def main():
         return final(a)
     if a.cmd == "regrade":
         return regrade_final(a.attempt)
+    if a.cmd == "draft-recheck":
+        return draft_recheck(a.attempt)
     if a.cmd == "recheck":
         return recheck_attempt(a.attempt, a.checker_version, a.grader and os.path.realpath(a.grader))
 

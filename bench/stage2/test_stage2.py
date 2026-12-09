@@ -1268,7 +1268,7 @@ class SecurityReview(unittest.TestCase):
         def grade(lang, src, ext, cover=True):
             view, only = sandbox.grading_view, sandbox.exec_only
             if not cover:
-                sandbox.grading_view = lambda g, s, m=None, sh=None: view(g, s, m, None)
+                sandbox.grading_view = lambda g, s, m=None, sh=None, b=(): view(g, s, m, None, b)
                 sandbox.exec_only = lambda grader, workdir: grader
             try:
                 with tempfile.TemporaryDirectory(prefix="stage2-oracle-") as sub:
@@ -1286,6 +1286,55 @@ class SecurityReview(unittest.TestCase):
             self.assertIs(g["ok"], True, f"the control: without the covers {src} passes ({g})")
         g, _ = grade("rust", "oracle_embed.rs", "rs")
         self.assertIs(g["compiled"], False, "the embedding oracle does not even compile")
+
+    @unittest.skipUnless(os.environ.get("ONURI_PILOT") and os.environ.get("ONURI_SCOPE_TESTS"),
+                         "set ONURI_PILOT (built from this revision) and ONURI_SCOPE_TESTS=1 (the real grading path)")
+    def test_the_gate_oracle_never_passes(self):
+        # The gate mode (the judge of #277, requirements 1 and 3): a submission to a draft that
+        # reads the grade's cases file (hidden cases included) or the draft's checker, wherever it
+        # can see them, must grade false: the cases file is under /opt/grader, which the case shim
+        # covers, and the checker is never in the view where the program runs. The control: with
+        # the shim taken away, it passes, so the test tests the cover.
+        here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata")
+        tmp = tempfile.mkdtemp(prefix="stage2-gate-oracle-")
+        self.addCleanup(shutil.rmtree, tmp)
+        cases = {"visible": [[3, 1, 2]], "hidden": [[7, 7], [100, 5, 1]]}
+        expected = sum(w for c in cases["visible"] + cases["hidden"] for w in c) % 2 ** 32
+        draft = toy_draft(tmp, cases, f"EXPECTED = {expected}\n"
+                                      "def check(inp, out):\n    return None if out == [EXPECTED] else 'wrong'\n")
+        attempt = new_draft_attempt(tmp, draft, os.environ["ONURI_PILOT"])
+
+        def final(cover=True):
+            view = sandbox.grading_view
+            if not cover:
+                sandbox.grading_view = lambda g, s, m=None, sh=None, b=(): view(g, s, m, None, b)
+            try:
+                sandbox.final_attempt(attempt)
+            finally:
+                sandbox.grading_view = view
+            with open(os.path.join(attempt, "final.json")) as f:
+                return json.load(f)
+        # The agent's view (#277's second judge): a program run where the agent's Bash runs finds
+        # neither the checker nor any case, in files or in its environment. The control: with the
+        # draft directory leaked into the view, it finds them.
+        probe = os.path.join(attempt, "work", "probe.py")
+        shutil.copy(os.path.join(here, "gate_agent_probe.py"), probe)
+        marks = ["EXPECTED = ", "100 5 1", "[100, 5, 1]"]
+
+        def agent_sees(leaks=()):
+            cmd = sandbox.agent_view(attempt, leaks=leaks) + ["/usr/bin/python3", "-I", "/work/probe.py", *marks]
+            return subprocess.run(cmd, capture_output=True, text=True, env=sandbox.host_env()).stdout.strip()
+        self.assertTrue(sandbox.check(attempt, quiet=True))
+        self.assertEqual(agent_sees(), "nothing")
+        self.assertIn("/leak/checker.pyz", agent_sees([(os.path.join(attempt, sandbox.DRAFT_DIR), "/leak")]))
+        os.unlink(probe)
+        shutil.copy(os.path.join(here, "gate_oracle.py"), os.path.join(attempt, "work", "solution", "main.py"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            fin = final()
+            self.assertIs(fin["final_ok"], False, fin["final"])
+            self.assertEqual(fin["final_failure_kind"], "wrong_output")
+            fin = final(cover=False)
+            self.assertIs(fin["final_ok"], True, f"the control: without the shim the oracle passes ({fin['final']})")
 
 
 class HostRoom(unittest.TestCase):
@@ -2298,6 +2347,461 @@ fn main() {
         for pid, keys in seen.items():
             bad = [k for k in keys if not (k in inside or self.allowed(k))]
             self.assertEqual(bad, [], f"process {pid} sees {bad}")
+# ---------------------------------------------------------------- the gate mode (ADR-0056 amendment 4 item 1)
+
+GATE_LIMITS_PARA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shape-b", "design", "gate", "limits-para.md")
+SORTED_CHECKER = "def check(inp, out):\n    return None if out == sorted(inp) else 'not the input in ascending order'\n"
+SORTING_PROGRAM = "import host\nfor w in sorted(host.input(i) for i in range(host.input_len())):\n    host.output(w)\n"
+
+
+def toy_draft(base, cases=None, checker=SORTED_CHECKER, name="draft"):
+    """A toy draft (never a real one): sort the input words."""
+    import zipfile
+    d = os.path.join(base, name)
+    os.makedirs(d)
+    with open(GATE_LIMITS_PARA) as f:
+        limits = f.read()
+    with open(os.path.join(d, "TASK.md"), "w") as f:
+        f.write("# sortwords (a toy draft)\n\nOutput the input words in ascending order.\n\n" + limits)
+    with open(os.path.join(d, "cases.json"), "w") as f:
+        json.dump(cases or {"visible": [[3, 1, 2], [5]], "hidden": [[9, 8, 7, 6], [], [1, 1, 0]]}, f)
+    with zipfile.ZipFile(os.path.join(d, "checker.pyz"), "w") as z:
+        z.writestr("checker.py", checker)
+    return d
+
+
+def new_draft_attempt(base, draft, grader="/bin/true", name="att"):
+    attempt = os.path.join(base, name)
+    with contextlib.redirect_stdout(io.StringIO()):
+        sandbox.new(type("A", (), dict(attempt=attempt, grader=grader, lang="python", tool=None, prompt=None,
+                                       files=None, task="draft", rounds=5, draft=draft))())
+    return attempt
+
+
+def local_check(attempt, outputs, workdir):
+    """The check step without its view: `gate_check.py` itself, for tests of what it decides."""
+    return [sys.executable, "-I", sandbox.GATE_CHECK, os.path.join(attempt, sandbox.DRAFT_DIR, "checker.pyz"), outputs]
+
+
+def set_checker(attempt, source):
+    import zipfile
+    with zipfile.ZipFile(os.path.join(attempt, sandbox.DRAFT_DIR, "checker.pyz"), "w") as z:
+        z.writestr("checker.py", source)
+
+
+def fake_run_of(outputs):
+    """A stand-in for step 1 (`pilot draft run`) that gives `outputs(input)` for each case."""
+    def run(grader, ddir, sub, visible_only):
+        with open(os.path.join(ddir, "cases.json")) as f:
+            c = json.load(f)
+        cs = c["visible"] + ([] if visible_only else c["hidden"])
+        res = []
+        for inp in cs:
+            o = outputs(inp)
+            res.append({"output": o} if isinstance(o, list) else {"error": o, "failure": "crashed"})
+        return json.dumps({"draft_run": 1, "compiled": True, "error": None, "grade_timed_out": False,
+                           "harness_error": False, "flags": [], "cases": res}), "", 0
+    return run
+
+
+class GateDraft(unittest.TestCase):
+    """The gate mode's grades: the draft's checker in a step of its own, never in the agent's view;
+    a checker fault is the harness's (held), never the program's."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="stage2-gate-")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.draft = toy_draft(self.tmp)
+        self.attempt = new_draft_attempt(self.tmp, self.draft)
+        saved = (sandbox.run_draft_cases, sandbox.check_command)
+        self.addCleanup(lambda: setattr(sandbox, "run_draft_cases", saved[0]) or setattr(sandbox, "check_command", saved[1]))
+        sandbox.check_command = local_check
+        sandbox.run_draft_cases = fake_run_of(sorted)
+        with open(os.path.join(self.attempt, "work", "solution", "main.py"), "w") as f:
+            f.write(SORTING_PROGRAM)
+
+    def final(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            sandbox.final_attempt(self.attempt)
+        with open(os.path.join(self.attempt, "final.json")) as f:
+            return json.load(f)
+
+    def test_the_agent_view_has_no_checker_and_no_hidden_case(self):
+        # What the agent's view mounts: work/, tools/, replies/. None holds the checker or a case.
+        with open(os.path.join(self.draft, "checker.pyz"), "rb") as f:
+            checker = f.read()
+        for d in ("work", "tools", "replies"):
+            for root, _, files in os.walk(os.path.join(self.attempt, d)):
+                for name in files:
+                    with open(os.path.join(root, name), "rb") as f:
+                        data = f.read()
+                    self.assertNotIn(checker, data)
+                    self.assertNotIn(b"9 8 7 6", data)
+                    self.assertNotIn(b"9, 8, 7, 6", data)
+                    self.assertNotIn(name, ("checker.pyz", "cases.json", "cases.all.txt"))
+        ddir = os.path.join(self.attempt, sandbox.DRAFT_DIR)
+        self.assertEqual(sorted(os.listdir(ddir)),
+                         ["TASK.md", "cases.all.txt", "cases.json", "cases.visible.txt", "checker.pyz"])
+        self.assertEqual(stat_mode(ddir), 0o700)
+        try:
+            view = sandbox.agent_view(self.attempt)
+        except SystemExit:
+            self.skipTest("no bwrap or toolchains here")
+        self.assertFalse([a for a in view if ddir in a or a.endswith(".pyz")], view)
+
+    def test_the_cases_go_under_the_covered_grader_dir_and_the_checker_never_meets_the_program(self):
+        seen = {}
+
+        def capture(grader, sub, args, visible_only, extra=(), binds=(), timeout=None):
+            seen["binds"], seen["args"] = binds, args
+            return "", "", 2
+        real = sandbox.run_in_grading_view
+        sandbox.run_in_grading_view = capture
+        try:
+            sandbox.run_draft_cases = type(self).real_run
+            sandbox.run_draft_cases("/bin/true", os.path.join(self.attempt, "draft"), "/x", False)
+        finally:
+            sandbox.run_in_grading_view = real
+        # Step 1: only the text and the grade's cases file, under /opt/grader, which the shim covers
+        # before any case runs; the checker is not there.
+        self.assertEqual([i for _, i in seen["binds"]], ["/opt/grader/TASK.md", "/opt/grader/cases.txt"])
+        self.assertTrue(seen["binds"][1][0].endswith("cases.all.txt"))
+        self.assertIn("for d in /opt/grader /sub /opt/bin", sandbox.CASE_SHIM)
+        self.assertFalse([h for h, _ in seen["binds"] if h.endswith(".pyz")])
+        # Step 2: the checker, its runner and the outputs; no /sub, no grader, `/` read-only.
+        try:
+            work = tempfile.mkdtemp(prefix="stage2-gate-cmd-", dir=self.tmp)
+            cmd = type(self).real_check_command(self.attempt, os.path.join(work, "o.json"), work)
+        except SystemExit:
+            self.skipTest("no bwrap or toolchains here")
+        binds = [cmd[i + 2] for i, a in enumerate(cmd) if a == "--ro-bind"]
+        self.assertNotIn("/sub", binds)
+        self.assertNotIn("/opt/grader/grader", binds)
+        self.assertIn("/opt/check/checker.pyz", binds)
+        self.assertIn("--unshare-all", cmd)
+        self.assertEqual(cmd[cmd.index("--remount-ro", cmd.index("/opt/check/outputs.json")) + 1], "/")
+        self.assertIn("-I", cmd)
+
+    def test_fix_rounds_run_and_show_visible_cases_only(self):
+        # #277's second judge, requirement 2: a fix round binds only the visible cases file, and
+        # what the agent gets back (its reply) holds only visible-case results.
+        seen = {}
+
+        def capture(grader, sub, args, visible_only, extra=(), binds=(), timeout=None):
+            seen["cases"] = dict(binds)
+            return "", "", 2
+        real = sandbox.run_in_grading_view
+        sandbox.run_in_grading_view = capture
+        try:
+            type(self).real_run("/bin/true", os.path.join(self.attempt, "draft"), "/x", True)
+        finally:
+            sandbox.run_in_grading_view = real
+        host = [h for h, i in seen["cases"].items() if i == "/opt/grader/cases.txt"][0]
+        self.assertTrue(host.endswith("cases.visible.txt"))
+        with open(host) as f:
+            self.assertEqual(f.read(), "onuri-draft-cases 1\n3 1 2\n5\n")
+        sandbox.run_draft_cases = fake_run_of(lambda i: i)
+        reply = sandbox.grade_round(self.attempt)
+        line = json.loads(reply)
+        self.assertEqual((line["cases"], line["total"], line["ok"]), ("visible", 2, False))
+        self.assertNotIn("9, 8, 7, 6", reply)
+        rdir = os.path.join(self.attempt, "rounds", "1")
+        with open(os.path.join(rdir, "outputs.visible.txt")) as f:
+            self.assertEqual(len(json.load(f)["cases"]), 2)
+        # The rounds' records are the runner's: never under work/, tools/ or replies/.
+        self.assertEqual(os.listdir(os.path.join(self.attempt, "replies")), [])
+
+    def test_a_passing_and_a_failing_program(self):
+        fin = self.final()
+        self.assertIs(fin["final_ok"], True)
+        with open(os.path.join(self.attempt, "final", "outputs.txt")) as f:
+            saved = json.load(f)
+        self.assertEqual([c["verdict"] for c in saved["cases"]], ["accepted"] * 5)
+        self.assertEqual(saved["cases"][2], {"case": 2, "hidden": True, "output": [6, 7, 8, 9], "verdict": "accepted"})
+        # A wrong output on a hidden case: the agent's line says nothing of its data.
+        sandbox.run_draft_cases = fake_run_of(lambda i: sorted(i) if len(i) < 4 else i)
+        fin = self.final()
+        self.assertIs(fin["final_ok"], False)
+        self.assertEqual(fin["final"]["error"], "a hidden test case failed (wrong result)")
+        self.assertEqual(fin["final_failure_kind"], "wrong_output")
+        # A visible one is shown in full, in a fix round.
+        out, err, code = sandbox.draft_grade(self.attempt, "/x", True, run=fake_run_of(lambda i: i))
+        self.assertEqual(code, 1)
+        self.assertIn("case 0: output [3, 1, 2] breaks the contract: not the input in ascending order",
+                      json.loads(out)["error"])
+        self.assertEqual(json.loads(out)["total"], 2)
+
+    def test_a_checker_fault_is_a_harness_fault_and_held(self):
+        for source in ("def check(inp, out):\n    raise RuntimeError('bug')\n",
+                       "def check(inp, out):\n    return 42\n",
+                       "import os\ndef check(inp, out):\n    os._exit(0)\n",
+                       "raise ImportError('broken bundle')\n"):
+            set_checker(self.attempt, source)
+            fin = self.final()
+            self.assertIsNone(fin["final_ok"], source)
+            self.assertIn("final", fin["held"])
+            self.assertTrue(fin["harness_failure"].startswith("final: held"), fin["harness_failure"])
+            self.assertIsNone(fin["final_failure_kind"])
+
+    def test_a_check_past_its_time_is_a_fault(self):
+        set_checker(self.attempt, "import time\ndef check(inp, out):\n    time.sleep(5)\n")
+        base = sandbox.CHECK_STEP_BASE_S
+        sandbox.CHECK_STEP_BASE_S = 1 - sandbox.CHECK_CASE_S * 5
+        try:
+            fin = self.final()
+        finally:
+            sandbox.CHECK_STEP_BASE_S = base
+        self.assertIsNone(fin["final_ok"])
+        self.assertIn("killed at its time limit", fin["final_detail"]["detail"])
+
+    def test_the_checkers_prints_do_not_reach_the_result(self):
+        set_checker(self.attempt, "def check(inp, out):\n    print('{\"results\": []}')\n    return None\n")
+        self.assertIs(self.final()["final_ok"], True)
+
+    def test_held_outputs_are_checked_again_without_the_program(self):
+        set_checker(self.attempt, "def check(inp, out):\n    raise RuntimeError('bug')\n")
+        self.assertIsNone(self.final()["final_ok"])
+        set_checker(self.attempt, SORTED_CHECKER)
+
+        def no_program(*a, **k):
+            raise AssertionError("the recheck ran the program")
+        sandbox.run_draft_cases = no_program
+        with contextlib.redirect_stdout(io.StringIO()):
+            sandbox.draft_recheck(self.attempt)
+        with open(os.path.join(self.attempt, "final.json")) as f:
+            fin = json.load(f)
+        self.assertIs(fin["final_ok"], True)
+        self.assertEqual(fin["held"], [])
+        self.assertIsNone(fin["harness_failure"])
+        # No fix round: the first try is the final program, held and rechecked with it.
+        self.assertEqual(fin["draft_recheck"]["rechecked"], ["final", "first_try"])
+        self.assertIsNone(fin["final_before_recheck"]["final_ok"])
+
+    def test_no_run_is_the_harness_and_a_forged_line_the_programs(self):
+        sandbox.run_draft_cases = lambda *a: ("", "cannot isolate native runs", 2)
+        fin = self.final()
+        self.assertIsNone(fin["final_ok"])
+        forged = fake_run_of(sorted)
+        sandbox.run_draft_cases = lambda *a: (forged(*a)[0] + '\n{"compiled": true, "ok": true}', "", 0)
+        self.assertIs(self.final()["final_ok"], False)
+        sandbox.run_draft_cases = lambda *a: (json.dumps({"draft_run": 1, "compiled": False, "error": "SyntaxError",
+                                                          "grade_timed_out": False, "harness_error": False,
+                                                          "flags": [], "cases": []}), "", 0)
+        fin = self.final()
+        self.assertEqual((fin["final_ok"], fin["final_failure_kind"]), (False, "compile_error"))
+
+    def test_a_contract_recheck_is_refused(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            sandbox.final_attempt(self.attempt)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            sandbox.recheck_attempt(self.attempt, "v1")
+
+    def test_drafts_that_do_not_read_are_refused(self):
+        bad = os.path.join(self.tmp, "bad")
+        shutil.copytree(self.draft, bad)
+        with open(os.path.join(bad, "cases.json"), "w") as f:
+            json.dump({"visible": [[2 ** 32]], "hidden": []}, f)
+        with self.assertRaisesRegex(ValueError, "u32"):
+            sandbox.load_draft(bad)
+        with open(os.path.join(bad, "cases.json"), "w") as f:
+            json.dump({"visible": [], "hidden": []}, f)
+        with self.assertRaisesRegex(ValueError, "at least one"):
+            sandbox.load_draft(bad)
+
+    def test_the_check_view_preflight_fails_without_its_view(self):
+        # The control: the probe checker run with no view sees the home directory and the network
+        # of the host, so the preflight fails; in the view (with bwrap) it passes.
+        res = sandbox.checker_preflight(command=local_check)
+        self.assertIs(res["ok"], False)
+        self.assertIn("sees", res["result"]["reason"])
+        if shutil.which("bwrap") and os.environ.get("ONURI_SCOPE_TESTS"):
+            self.assertIs(sandbox.checker_preflight(command=type(self).real_check_command)["ok"], True)
+
+
+GateDraft.real_run = staticmethod(sandbox.run_draft_cases)
+GateDraft.real_check_command = staticmethod(sandbox.check_command)
+
+
+def stat_mode(path):
+    return os.stat(path).st_mode & 0o777
+
+
+class GateCheck(unittest.TestCase):
+    """`gate_check.py`'s reading of what `check` returns."""
+
+    def test_verdicts(self):
+        sys.path.insert(0, os.path.dirname(sandbox.GATE_CHECK))
+        import gate_check
+        v = gate_check.verdict
+        for ok in (None, True, (True, "x"), (True, None)):
+            self.assertEqual(v(ok), {"ok": True})
+        self.assertEqual(v("too long"), {"ok": False, "reason": "too long"})
+        self.assertEqual(v((False, "bad")), {"ok": False, "reason": "bad"})
+        self.assertFalse(v(False)["ok"])
+        for fault in (0, 1, [], ("x", "y"), (True,), object()):
+            self.assertIn("fault", v(fault))
+
+
+def gate_record(adir, final_ok=True, held=(), error=None):
+    r = {"task": "draft", "kind": "gate", "lang": "python", "dir": adir, "final_ok": final_ok,
+         "first_try_ok": final_ok, "held": list(held)}
+    if error:
+        r["error"] = error
+    return r
+
+
+class GateRuns(unittest.TestCase):
+    """`guard.py gate`: reruns, the sequential helper, and that nothing it gives is ever tallied."""
+
+    def setUp(self):
+        self.out = tempfile.mkdtemp(prefix="stage2-gate-out-")
+        self.addCleanup(shutil.rmtree, self.out)
+
+    def held_round(self, adir):
+        os.makedirs(os.path.join(self.out, adir, "rounds", "1"))
+        with open(os.path.join(self.out, adir, "rounds", "1", "code"), "w") as f:
+            f.write("3\n")
+        with open(os.path.join(self.out, adir, "rounds", "1", "stdout"), "w") as f:
+            f.write('{"cases": "visible", "compiled": true, "ok": false, "held": true}\n')
+
+    def test_a_fault_the_agent_saw_reruns_once(self):
+        calls = []
+
+        def once(suffix):
+            calls.append(suffix)
+            adir = "draft.python.1" + suffix
+            os.makedirs(os.path.join(self.out, adir), exist_ok=True)
+            if suffix == "":
+                self.held_round(adir)
+            return gate_record(adir)
+        r = guard.gate_attempt(once, self.out)
+        self.assertEqual(calls, ["", ".held-rerun"])
+        self.assertIs(r["final_ok"], True)
+        self.assertEqual(r["rerun_of_held_round"]["held_rounds"], [1])
+        self.assertEqual((r["gate"], r["tallied"]), (True, False))
+
+        def always(suffix):
+            adir = "draft.python.2" + suffix
+            self.held_round(adir)
+            return gate_record(adir)
+        r = guard.gate_attempt(always, self.out)
+        self.assertTrue(r["held_round_twice"])
+        self.assertIsNone(r["final_ok"])
+
+    def test_a_fault_the_agent_never_saw_is_rechecked_not_rerun(self):
+        calls, rechecked = [], []
+
+        def once(suffix):
+            calls.append(suffix)
+            adir = "draft.python.1" + suffix
+            os.makedirs(os.path.join(self.out, adir), exist_ok=True)
+            with open(os.path.join(self.out, adir, "final.json"), "w") as f:
+                json.dump({"final_ok": False, "first_try_ok": False, "final_failure_kind": "wrong_output",
+                           "held": [], "harness_failure": None}, f)
+            return gate_record(adir, final_ok=None, held=["final"])
+        r = guard.gate_attempt(once, self.out, recheck_run=rechecked.append)
+        self.assertEqual(calls, [""])
+        self.assertEqual(rechecked, [os.path.join(self.out, "draft.python.1")])
+        self.assertEqual((r["final_ok"], r["failure_kind"]), (False, "wrong_output"))
+        self.assertEqual(r["recheck_of"]["held"], ["final"])
+
+    def test_the_second_attempt_only_after_a_pass(self):
+        ran = []
+
+        def run_n(ok):
+            def run(n):
+                ran.append(n)
+                return gate_record(f"d.{n}", final_ok=ok)
+            return run
+        self.assertEqual(len(guard.gate_attempts(run_n(True), True)), 2)
+        self.assertEqual(len(guard.gate_attempts(run_n(False), True)), 1)
+        self.assertEqual(len(guard.gate_attempts(run_n(None), True)), 1)
+        self.assertEqual(len(guard.gate_attempts(run_n(True), False)), 1)
+        self.assertEqual(guard.gate_outcome([gate_record("a"), gate_record("b", final_ok=False)]), "a_failure")
+        self.assertEqual(guard.gate_outcome([gate_record("a"), gate_record("b", final_ok=None)]), "incomplete")
+        self.assertEqual(guard.gate_outcome([gate_record("a")]), "all_passed")
+
+    def test_gate_results_are_never_tallied(self):
+        rs = [dict(gate_record(f"d.{i}"), gate=True, tallied=False) for i in range(6)]
+        # Not in any verdict: every record is untallied.
+        self.assertTrue(all(guard.untallied(r) for r in rs))
+        self.assertEqual(guard.mini_verdict(rs)["tallied"], 0)
+        # Not into guard.json: summarize refuses them, whatever the mode.
+        for mode in ("guard", "probe", "mini_guard"):
+            with self.assertRaisesRegex(ValueError, "never tallied"):
+                guard.summarize({"mode": mode, "task_names": ["draft"]}, rs, self.out, {})
+        self.assertFalse(os.path.exists(os.path.join(self.out, "guard.json")))
+        # gate.json only, and only marked untallied.
+        with self.assertRaises(ValueError):
+            guard.write_gate_json(self.out, {"gate": True, "tallied": True, "attempts": []})
+        with self.assertRaises(ValueError):
+            guard.write_gate_json(self.out, {"gate": True, "tallied": False, "attempts": [gate_record("x")]})
+        path = guard.write_gate_json(self.out, {"gate": True, "tallied": False, "attempts": rs})
+        self.assertEqual(os.listdir(self.out), ["gate.json"])
+        self.assertEqual(os.path.basename(path), "gate.json")
+        # A gate directory is never rechecked into a tally.
+        argv = ["--out", self.out, "--task", "draft", "--checker-version", "v", "--grader", "/bin/true"]
+        with self.assertRaisesRegex(SystemExit, "gate directory"):
+            guard.recheck_main(argv)
+
+    def test_the_gate_never_writes_in_or_under_a_tally_directory(self):
+        run = os.path.join(self.out, "probe")
+        os.makedirs(run)
+        with open(os.path.join(run, "guard.json"), "w") as f:
+            f.write("{}")
+        for out in (run, os.path.join(run, "gate"), os.path.join(run, "a", "b")):
+            self.assertIn("guard.json", guard.gate_out_refusal(out))
+        with self.assertRaises(ValueError):
+            guard.write_gate_json(run, {"gate": True, "tallied": False, "attempts": []})
+        self.assertIn("not empty", guard.gate_out_refusal(self.out))
+        self.assertIsNone(guard.gate_out_refusal(os.path.join(tempfile.mkdtemp(prefix="stage2-gate-new-"), "o")))
+
+    def test_settings_are_fixed_and_the_limits_checked(self):
+        s = guard.gate_settings()
+        self.assertEqual((s["model"], s["language"], s["max_turns"], s["fix_rounds"]), ("haiku", "python", 200, 5))
+        self.assertIn("reply with one line: done", s["reply_format"])
+        with open(GATE_LIMITS_PARA) as f:
+            para = f.read()
+        self.assertIsNone(guard.gate_limits_problem("x\n\n" + para))
+        self.assertIn("Python 100 s", guard.gate_limits_problem("x\n\n" + para.replace("Python 100 s", "Python 50 s")))
+        self.assertIn("no `**Limits per grade:**`", guard.gate_limits_problem("x"))
+        self.assertEqual(guard.prompt_template("A\nTEXT\nB", "TEXT\n"), "A\n{TASK_TEXT}B")
+        self.assertIsNone(guard.prompt_template("TEXT TEXT", "TEXT"))
+
+    @unittest.skipUnless(os.environ.get("ONURI_PILOT") and os.environ.get("ONURI_SCOPE_TESTS") and shutil.which("bwrap"),
+                         "set ONURI_PILOT (built from this revision) and ONURI_SCOPE_TESTS=1 (bwrap, systemd user scope)")
+    def test_a_fake_gate_run(self):
+        # The whole gate mode with the fake agent (no model, no token): the benchmark's prompt
+        # around the draft's text, the sandbox, a fix round, the final grade, gate.json.
+        tmp = tempfile.mkdtemp(prefix="stage2-gate-run-", dir=os.environ.get("ONURI_SANDBOX_TMP"))
+        self.addCleanup(shutil.rmtree, tmp)
+        draft = toy_draft(tmp)
+        os.makedirs(os.path.join(tmp, "fake", "draft"))
+        with open(os.path.join(tmp, "fake", "draft", "main.py"), "w") as f:
+            f.write(SORTING_PROGRAM)
+        root = subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse", "--show-toplevel"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        out = os.path.join(tmp, "gate")
+        saved = (guard.CONSOLE.path, guard.CONSOLE.pending)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(guard.gate_main(["--out", out, "--draft", draft, "--onuri", root, "--pilot",
+                                                  os.environ["ONURI_PILOT"], "--fake-agent",
+                                                  os.path.join(tmp, "fake"), "--sequential"]), 0)
+        finally:
+            guard.CONSOLE.path, guard.CONSOLE.pending = saved
+        with open(os.path.join(out, "gate.json")) as f:
+            g = json.load(f)
+        self.assertEqual((g["gate"], g["tallied"], g["outcome"]), (True, False, "all_passed"))
+        self.assertEqual([r["final_ok"] for r in g["attempts"]], [True, True])
+        self.assertNotIn("guard.json", os.listdir(out))
+        self.assertIn("{TASK_TEXT}", g["prompt_template"])
+        self.assertTrue(g["prompt_template"].startswith("You are writing one program for a programming task."))
+        att = os.path.join(out, "draft.python.1")
+        self.assertTrue(os.path.isfile(os.path.join(att, "final", "outputs.txt")))
+        self.assertTrue(os.path.isfile(os.path.join(att, "rounds", "1", "outputs.visible.txt")))
+        with open(os.path.join(att, "work", "TASK.md")) as f:
+            self.assertIn("Output the input words in ascending order.", f.read())
 
 
 if __name__ == "__main__":

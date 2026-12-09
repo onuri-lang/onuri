@@ -27,6 +27,13 @@ them (`held`), make it `incomplete` (`verdict_if_complete` says when the others 
 and flagged passes can make it `flag_sensitive`, as in the probe. No `--reuse`: every attempt is
 new.
 
+**The gate mode** (`guard.py gate`, ADR-0056 amendment 4 item 1): one attempt (two with
+`--sequential`, the second only if the first passed) on a draft task that has no registered task,
+with the benchmark's prompt, sandbox, proxy, token handling and fix rounds, graded by the draft's
+prototype Python checker in a view of its own (README.md, "The gate mode"). Its settings are fixed
+(`gate_settings`); its results go to DIR/gate.json only, marked `gate: true, tallied: false`, and
+never into a verdict, a probe or a ceiling.
+
 Usage:
 
   guard.py --out DIR --model MODEL --onuri ONURI_CHECKOUT --pilot PILOT_BIN
@@ -36,6 +43,8 @@ Usage:
            [--reuse EARLIER_DIR [--reuse-onuri-rev REV] [--reuse-harness-rev REV]]
            [--token-file FILE | --fake-agent DIR] TASK...
   guard.py recheck --out DIR --task TASK --checker-version V --grader FIXED_GRADER_BIN
+  guard.py gate --out DIR --draft DRAFT_DIR --onuri ONURI_CHECKOUT --pilot PILOT_BIN
+           [--built-from-onuri REV] [--token-file FILE | --fake-agent DIR] [--sequential]
 
 `recheck` (ADR-0056 decision 6 rule 1): after a contract checker is fixed, every attempt of TASK
 in DIR, in every language, is checked again from its saved outputs under the fixed checker (no
@@ -170,7 +179,8 @@ def untallied(r):
     """Whether attempt record `r` is not a result: the runner broke, or the harness could not
     finish its final grade (`final_ok` null), or the final grade is held (a contract checker
     faulted on a case, ADR-0056 decision 6: `final_ok` null too)."""
-    return "error" in r or r.get("final_ok") is None
+    # A gate attempt (ADR-0056 amendment 4 item 1) is never tallied, whatever it gave.
+    return "error" in r or r.get("final_ok") is None or bool(r.get("gate"))
 
 
 def held(r):
@@ -852,9 +862,10 @@ def run_with_rerun(run_once):
     return second
 
 
-def run_attempt(a, kind, name, lang, grader, prompt, maintenance, roots, grading, suffix="", n=None):
+def run_attempt(a, kind, name, lang, grader, prompt, maintenance, roots, grading, suffix="", n=None, draft=None):
     """One new attempt: lay out, run the agent (or the fake), grade. The attempt record. `n`:
-    the attempt's number when a task has several in one language (the mini guard)."""
+    the attempt's number when a task has several in one language (the mini guard). `draft`: a
+    draft's directory (the gate mode, `gate_main`)."""
     glang = LANGS[lang][0]
     adir = f"{name}.{lang}" + (f".{n}" if n else "") + suffix
     attempt = os.path.join(os.path.abspath(a.out), adir)
@@ -874,6 +885,8 @@ def run_attempt(a, kind, name, lang, grader, prompt, maintenance, roots, grading
             new += ["--files", starting_dir(kind, name, lang, roots)]
         if a.oir:
             new += ["--tool", a.oir]
+        if draft:
+            new += ["--draft", draft]
         sandbox(*new)
         os.unlink(prompt_file)
         start = time.time()
@@ -1560,6 +1573,8 @@ def recheck_main(argv):
     ap.add_argument("--grader", required=True, help="the grader built at the fixed checker")
     a = ap.parse_args(argv)
     out = os.path.realpath(a.out)
+    if os.path.exists(os.path.join(out, GATE_JSON)):
+        sys.exit(f"{out} is a gate directory: gate results are never tallied or rechecked into a tally")
     try:
         with open(os.path.join(out, "guard.json")) as f:
             summary = json.load(f)
@@ -1575,6 +1590,8 @@ def recheck_main(argv):
 def main():
     if sys.argv[1:2] == ["recheck"]:
         return recheck_main(sys.argv[2:])
+    if sys.argv[1:2] == ["gate"]:
+        return gate_main(sys.argv[2:])
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("tasks", nargs="+")
     ap.add_argument("--out", required=True, help="outside the onuri checkout; copy it into the harness after")
@@ -1776,6 +1793,317 @@ def main():
     return 0
 
 
+# ---------------------------------------------------------------- the gate mode
+#
+# ADR-0056 amendment 4 item 1: the gate's Haiku side runs through the benchmark's own runner. One
+# attempt (two with `--sequential`: the second only if the first passed, amendment 3 item 2) on a
+# draft task that has no registered task: the benchmark's prompt (`pilot draft prompt`), the
+# benchmark's sandbox, proxy, token handling and fix rounds (`run_attempt`, unchanged), graded in
+# two steps that never meet (`sandbox.draft_grade`): the cases in the grading view, then the
+# draft's prototype checker on the saved outputs in a view of its own, with no program.
+#
+# Every setting is fixed here, the same for every draft, and recorded in gate.json (the judge of
+# #277, requirement 4). Gate results are never tallied: they go to `<out>/gate.json` only, marked
+# `gate: true, tallied: false`; the gate never writes guard.json, never runs in or under a guard
+# directory, and `summarize`, `untallied` and `recheck` refuse or set aside its records.
+
+GATE_JSON = "gate.json"
+GATE_MODEL = "haiku"
+GATE_LANG = "python"
+GATE_MAX_TURNS = 200
+GATE_TASK = "draft"
+# The per-case CPU limits every draft's text states (ADR-0054's shared paragraph,
+# `bench::limits_paragraph`): Rust, Python, TypeScript seconds. `pilot` checks the paragraph
+# word for word.
+GATE_LIMITS_SECS = {"rust": 5, "python": 100, "ts": 200}
+GATE_LIMITS = re.compile(r"Rust (\d+) s, Python (\d+) s and TypeScript (\d+) s of CPU time")
+# The task text's place in the prompt template.
+GATE_TEXT_SLOT = "{TASK_TEXT}"
+# Files the gate refuses to run in or under: a directory with one of these is a guard's, a
+# probe's or another gate's.
+TALLY_FILES = ("guard.json", GATE_JSON)
+
+
+def gate_settings():
+    """The gate's fixed settings (recorded in gate.json `settings`)."""
+    return {
+        "model": GATE_MODEL,
+        "language": GATE_LANG,
+        "max_turns": GATE_MAX_TURNS,
+        "fix_rounds": sbx.ROUNDS,
+        "attempts": "1; with --sequential a second only if the first passed (amendment 3 item 2)",
+        "reply_format": sbx.AGENT_NOTE.format(rounds=sbx.ROUNDS),
+        "reply_format_sha256": hashlib.sha256(sbx.AGENT_NOTE.format(rounds=sbx.ROUNDS).encode()).hexdigest(),
+        "limits": {
+            "per_case_cpu_s": GATE_LIMITS_SECS,
+            "stated_by": "the draft's text, ADR-0054's shared paragraph (bench::limits_paragraph), checked by pilot",
+            "grade_wall_net_s": 2700,
+            "native_memory": "2 GiB (RLIMIT_DATA), 8 MiB stack",
+            "grade_scope": f"{sbx.SCOPE_MEMORY >> 30} GiB, {sbx.SCOPE_TASKS} tasks, /tmp {sbx.TMP_SIZE}, /home {sbx.HOME_SIZE}",
+            "checker_per_case_s": sbx.CHECK_CASE_S,
+            "checker_step_s": f"{sbx.CHECK_STEP_BASE_S} + {sbx.CHECK_CASE_S} per case",
+            "checker_view": "python3 -I gate_check.py; no network, / read-only, the grade's scope and sized "
+                            "mounts, no program",
+        },
+        "checker_fault": "the held grade's saved outputs are checked again (draft-recheck), no program run; the "
+                         "attempt is run again once only if a fault reached a visible round the agent saw",
+    }
+
+
+def gate_out_refusal(out):
+    """Why the gate may not write to `out`, or None: it must be a new or empty directory, and
+    neither it nor any directory above it may hold a guard's, a probe's or a gate's record."""
+    p = out
+    while True:
+        for name in TALLY_FILES:
+            if os.path.exists(os.path.join(p, name)):
+                return f"{p} holds {name}: a gate never runs in or under a guard, probe or gate directory"
+        parent = os.path.dirname(p)
+        if parent == p:
+            break
+        p = parent
+    if os.path.exists(out) and (not os.path.isdir(out) or os.listdir(out)):
+        return f"{out} exists and is not empty: give a new directory"
+    return None
+
+
+def write_gate_json(out, record):
+    """The only file the gate's summary goes to: `<out>/gate.json`, marked untallied."""
+    if record.get("gate") is not True or record.get("tallied") is not False:
+        raise ValueError("a gate record is marked gate: true, tallied: false")
+    if any(r.get("gate") is not True or r.get("tallied") is not False for r in record.get("attempts", [])):
+        raise ValueError("every gate attempt is marked gate: true, tallied: false")
+    for name in TALLY_FILES[:-1]:
+        if os.path.exists(os.path.join(out, name)):
+            raise ValueError(f"{out} holds {name}: the gate does not write there")
+    path = os.path.join(out, GATE_JSON)
+    with open(path + ".tmp", "w") as f:
+        json.dump(record, f, indent=1)
+    os.replace(path + ".tmp", path)
+    return path
+
+
+def gate_limits_problem(text):
+    """Why the draft's text does not state the gate's limits, or None."""
+    if "**Time limit per case:**" in text:
+        return "the text states per-case limits; a draft states ADR-0054's shared paragraph"
+    at = text.find("**Limits per grade:**")
+    if at < 0:
+        return "the text has no `**Limits per grade:**` paragraph (ADR-0054's, with the gate's limits)"
+    m = GATE_LIMITS.search(" ".join(text[at:].split("\n\n")[0].split()))
+    want = (GATE_LIMITS_SECS["rust"], GATE_LIMITS_SECS["python"], GATE_LIMITS_SECS["ts"])
+    if not m or tuple(int(x) for x in m.groups()) != want:
+        return f"the limits paragraph must state Rust {want[0]} s, Python {want[1]} s and TypeScript {want[2]} s"
+    return None
+
+
+def prompt_template(prompt, text):
+    """The prompt with the task text replaced by GATE_TEXT_SLOT, or None if the text is not in it
+    exactly once."""
+    if prompt.count(text) != 1:
+        return None
+    return prompt.replace(text, GATE_TEXT_SLOT, 1)
+
+
+def held_rounds(attempt):
+    """The fix rounds whose reply was a held grade: a checker fault the agent saw."""
+    rdir = os.path.join(attempt, "rounds")
+    out = []
+    for n in sorted(int(x) for x in os.listdir(rdir) if x.isdigit()) if os.path.isdir(rdir) else []:
+        try:
+            with open(os.path.join(rdir, str(n), "code")) as f:
+                code = f.read().strip()
+            with open(os.path.join(rdir, str(n), "stdout")) as f:
+                g = sbx.parse_grade(f.read().strip())
+        except OSError:
+            continue
+        if code == "3" and isinstance(g, dict) and g.get("held") is True:
+            out.append(n)
+    return out
+
+
+def gate_recheck(r, adir, run=None):
+    """A held final or first-try grade: its saved outputs checked again (`sandbox.py
+    draft-recheck`), no program run. The record with the new grades (`recheck_of`: before)."""
+    before = {k: r.get(k) for k in RECHECKED}
+    try:
+        (run or (lambda d: sandbox("draft-recheck", d)))(adir)
+        with open(os.path.join(adir, "final.json")) as f:
+            fin = json.load(f)
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - a recheck that fails leaves it held
+        return dict(r, recheck_error=f"{type(e).__name__}: {e}"[:500])
+    r = dict(r, final_ok=fin["final_ok"], first_try_ok=fin["first_try_ok"],
+             failure_kind=fin.get("final_failure_kind"), first_try_failure_kind=fin.get("first_try_failure_kind"),
+             harness_failure=fin.get("harness_failure"), held=fin.get("held") or [], recheck_of=before)
+    return r
+
+
+def gate_attempt(run_once, out, recheck_run=None):
+    """One gate attempt: `run_once(suffix)` makes it and gives its record (`run_attempt`).
+    - a runner error is run again once (`run_with_rerun`, as in every guard);
+    - a fix round whose reply was a held grade (a checker fault the agent saw): the attempt is run
+      again once; if it happens again, the attempt is untallied (`held_round_twice`);
+    - a held final or first-try grade (a fault the agent never saw): its saved outputs are checked
+      again, no program run (`gate_recheck`); still held, it stays untallied.
+    The record is marked `gate: true, tallied: false`."""
+    def rounds_of(r):
+        return held_rounds(os.path.join(out, r["dir"])) if r.get("dir") else []
+    r = run_with_rerun(run_once)
+    r["held_rounds"] = rounds_of(r)
+    if r["held_rounds"]:
+        first = r
+        r = run_with_rerun(lambda s: run_once(".held-rerun" + s))
+        r["held_rounds"] = rounds_of(r)
+        r["rerun_of_held_round"] = first
+        if r["held_rounds"]:
+            r.update(held_round_twice=True, final_ok=None, first_try_ok=None,
+                     untallied_why="a checker fault reached a visible round twice")
+    if "error" not in r and not r.get("held_round_twice") and set(r.get("held") or []) & {"final", "first_try"}:
+        r = gate_recheck(r, os.path.join(out, r["dir"]), recheck_run)
+    r.update(gate=True, tallied=False)
+    return r
+
+
+def gate_attempts(run_n, sequential):
+    """Attempt 1; with `sequential`, attempt 2 only if attempt 1 passed (amendment 3 item 2)."""
+    rs = [run_n(1)]
+    if sequential and rs[0].get("final_ok") is True and "error" not in rs[0]:
+        rs.append(run_n(2))
+    return rs
+
+
+def gate_outcome(results):
+    """What the attempts say, for the decision agent (never a tally): `incomplete` if one has no
+    result; else `a_failure` if one failed (amendment 4 item 2: the draft passes the gate's Haiku
+    side); else `all_passed`."""
+    if any("error" in r or r.get("final_ok") is None for r in results):
+        return "incomplete"
+    if any(r.get("final_ok") is False for r in results):
+        return "a_failure"
+    return "all_passed"
+
+
+GATE_OUTCOME_TEXT = {
+    "incomplete": "an attempt has no result (untallied: a runner error, an unfinished grade or a held grade)",
+    "a_failure": "a runner attempt failed: under amendment 4 item 2 the draft passes the gate's Haiku side",
+    "all_passed": "every runner attempt passed",
+}
+
+
+def gate_main(argv):
+    """`guard.py gate --out DIR --draft DRAFT --onuri ONURI --pilot PILOT [--built-from-onuri REV]
+    [--token-file F | --fake-agent DIR] [--sequential]`."""
+    ap = argparse.ArgumentParser(prog="guard.py gate", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--out", required=True, help="a new directory outside the onuri checkout and any guard directory")
+    ap.add_argument("--draft", required=True, help="the draft's directory: TASK.md, cases.json, checker.pyz")
+    ap.add_argument("--onuri", required=True, help="the onuri checkout `pilot` was built from")
+    ap.add_argument("--pilot", required=True)
+    ap.add_argument("--built-from-onuri")
+    ap.add_argument("--sequential", action="store_true",
+                    help="a second attempt, only if the first passed (amendment 3 item 2)")
+    ap.add_argument("--mem-wait", type=int, default=3600)
+    ap.add_argument("--idle-wait", type=int, default=3 * 3600)
+    ap.add_argument("--fake-agent")
+    ap.add_argument("--token-file")
+    a = ap.parse_args(argv)
+    a.model, a.max_turns, a.oir = GATE_MODEL, GATE_MAX_TURNS, None
+    root = os.path.abspath(a.onuri)
+    pilot = os.path.realpath(a.pilot)
+    out = os.path.realpath(a.out)
+    own = git(HERE, "rev-parse", "--show-toplevel").strip()
+    why = public_work_tree(out, [root, own], root_commits(own) | root_commits(root)) or gate_out_refusal(out)
+    if why:
+        sys.exit(f"--out {out}: {why}")
+    os.makedirs(out, exist_ok=True)
+    CONSOLE.path = os.path.join(out, "gate.log")
+    CONSOLE.log(f"guard.py gate {' '.join(argv)}")
+    # 1. The token, before anything else.
+    if not a.fake_agent:
+        tok = (open(a.token_file).read() if a.token_file else os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")).strip()
+        if not tok:
+            sys.exit("no token: paste the `claude setup-token` token into --token-file (or use --fake-agent)")
+        del tok
+    # 2. The grader's revision, and the language material it reads, clean.
+    revs = current_revs({"onuri": root}, {"public"})
+    if a.built_from_onuri:
+        if git(root, "rev-parse", f"{a.built_from_onuri}^{{commit}}").strip() != revs["onuri"]:
+            sys.exit(f"pilot was built from onuri {a.built_from_onuri}, but --onuri is at {revs['onuri']}")
+    elif not a.fake_agent:
+        sys.exit("give --built-from-onuri: the revision pilot was built from")
+    material = ["pilot/python/README.md", PRELUDE["python"]]
+    if git(root, "status", "--porcelain", "--", *material).strip():
+        sys.exit(f"the language material differs from the checkout's HEAD: {', '.join(material)}")
+    # 3. The draft and its prompt: the benchmark's, around the draft's text.
+    draft = os.path.realpath(a.draft)
+    try:
+        d = sbx.load_draft(draft)
+    except ValueError as e:
+        sys.exit(f"draft {draft}: {e}")
+    if any(line.strip() == MAINTENANCE_MARK for line in d["text"].splitlines()):
+        sys.exit("the gate runs build drafts only")
+    why = gate_limits_problem(d["text"])
+    if why:
+        sys.exit(f"draft {draft}: {why}")
+    p = subprocess.run([pilot, "draft", "prompt", os.path.join(draft, "TASK.md"), GATE_LANG, "--agentic"], cwd=root,
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        sys.exit(f"draft: no prompt: {p.stderr.strip()}")
+    prompt = p.stdout
+    template = prompt_template(prompt, d["text"])
+    if template is None:
+        sys.exit("draft: the task text is not in the prompt exactly once")
+    # 4. The preflights: the grader in the grading view (Python), and the check view.
+    preflights = run_preflights({(pilot, "router"): [GATE_LANG]})
+    chk = sbx.checker_preflight()
+    if not chk["ok"]:
+        say(json.dumps(chk, indent=1))
+        sys.exit("the check view is not isolated: nothing started")
+    # 5. The attempts.
+    grading = {"onuri_rev": revs["onuri"], "grader_sha256": sha256_file(pilot), "draft": draft}
+    need = sbx.SCOPE_MEMORY + (0 if a.fake_agent else sbx.AGENT_MEMORY)
+
+    def run_n(n):
+        def once(suffix):
+            waited = wait_for_memory(need, a.mem_wait)
+            r = run_attempt(a, "gate", GATE_TASK, GATE_LANG, pilot, prompt, False, {"onuri": root}, grading,
+                            suffix, n, draft=draft)
+            r["memory_wait_s"] = waited
+            return r
+        r = gate_attempt(once, out)
+        CONSOLE.say(json.dumps({k: r.get(k) for k in ("task", "attempt", "final_ok", "failure_kind", "harness_failure",
+                                                      "held", "error", "cost_usd")}))
+        return r
+    results = gate_attempts(run_n, a.sequential)
+    outcome = gate_outcome(results)
+    record = {
+        "gate": True,
+        "tallied": False,
+        "mode": "gate",
+        "adr": "ADR-0056 amendment 4 item 1",
+        "settings": gate_settings(),
+        "prompt_template": template,
+        "prompt_template_sha256": hashlib.sha256(template.encode()).hexdigest(),
+        "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+        "draft": {"path": draft, "text_sha256": hashlib.sha256(d["text"].encode()).hexdigest(),
+                  "checker_sha256": hashlib.sha256(d["checker"]).hexdigest(),
+                  "visible": len(d["visible"]), "hidden": len(d["hidden"])},
+        "sequential": a.sequential,
+        "fake_agent": bool(a.fake_agent),
+        "revisions": revs,
+        "grader": {"path": pilot, "sha256": sha256_file(pilot), "built_from": a.built_from_onuri},
+        "preflight": preflights,
+        "checker_preflight": chk,
+        "outcome": outcome,
+        "outcome_text": GATE_OUTCOME_TEXT[outcome],
+        "cost_usd": round(sum(r.get("cost_usd") or 0 for r in results), 4),
+        "attempts": results,
+    }
+    write_gate_json(out, record)
+    CONSOLE.say(json.dumps({k: record[k] for k in ("gate", "tallied", "outcome", "cost_usd")}))
+    return 0
+
+
 def checker_versions(results):
     """{task: sorted checker versions} over the attempts of contract-graded tasks (ADR-0056
     decision 6 rule 1: one version per task in a tally)."""
@@ -1801,6 +2129,9 @@ def summarize(summary, results, out, ref_steps):
     """The verdict and the record of `results` into `summary`, written to `<out>/guard.json`.
     Flags are recorded (`flagged_attempts`, per-language counts) and never change a result; the
     probe's verdict is `flag_sensitive` when flagged passes could change it (ADR-0054 Amendment 4)."""
+    if any(r.get("gate") or r.get("tallied") is False for r in results):
+        # ADR-0056 amendment 4 item 1: gate results never go into a tally or toward a ceiling.
+        raise ValueError("gate attempts are never tallied: they go to gate.json only")
     names = summary["task_names"]
     flagged = flagged_attempts(results)
     summary["flagged_attempts"] = flagged

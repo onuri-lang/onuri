@@ -3020,11 +3020,36 @@ pub fn grade_python(task: &str, src: &str, hidden: bool) -> Grade {
 /// the others (`import lexer`, `from store import Table`) from the program's directory.
 pub fn grade_python_files(task: &str, sub: &[(String, String)], hidden: bool) -> Grade {
     let cs = cases(task, hidden);
+    let files = match python_built(sub, cs.len()) {
+        Ok(f) => f,
+        Err(g) => return *g,
+    };
+    let g = run_cases(
+        task,
+        &cs,
+        &files,
+        true,
+        native_case(task, Lang::Python),
+        python_case,
+    );
+    flag(g, &flagged_words(task, Lang::Python, sub))
+}
+
+/// The files a case of the Python program `sub` runs with (the program and `pilot_rt.py`),
+/// after its layout and syntax are checked; or the grade of a program that does not compile
+/// (`total` cases).
+fn python_built(
+    sub: &[(String, String)],
+    total: usize,
+) -> Result<Vec<(&str, Vec<u8>)>, Box<Grade>> {
     if entry(sub, "main.py").is_none() {
-        return not_compiled(cs.len(), "the program has no `main.py`".into());
+        return Err(Box::new(not_compiled(
+            total,
+            "the program has no `main.py`".into(),
+        )));
     }
     if let Some(e) = bad_layout(sub, Lang::Python) {
-        return not_compiled(cs.len(), e);
+        return Err(Box::new(not_compiled(total, e)));
     }
     let mut files: Vec<(&str, Vec<u8>)> = sub
         .iter()
@@ -3034,24 +3059,18 @@ pub fn grade_python_files(task: &str, sub: &[(String, String)], hidden: bool) ->
     let check = "import pathlib\nfor p in sorted(pathlib.Path('.').rglob('*.py')):\n    \
                  compile(p.read_bytes(), str(p), 'exec')";
     match check_step(&files, "python3", &[&["-I", "-c", check]]) {
-        Compiled::Yes => {}
-        Compiled::No(e) => return not_compiled(cs.len(), e),
-        Compiled::OverTime => return over_time(false, 0, cs.len()),
-        Compiled::Harness(why) => return harness_fault(false, 0, cs.len(), &why),
+        Compiled::Yes => Ok(files),
+        Compiled::No(e) => Err(Box::new(not_compiled(total, e))),
+        Compiled::OverTime => Err(Box::new(over_time(false, 0, total))),
+        Compiled::Harness(why) => Err(Box::new(harness_fault(false, 0, total, &why))),
     }
-    let g = run_cases(
-        task,
-        &cs,
-        &files,
-        true,
-        native_case(task, Lang::Python),
-        |_| {
-            let mut c = std::process::Command::new("python3");
-            c.args(["-I", "pilot_rt.py"]);
-            c
-        },
-    );
-    flag(g, &flagged_words(task, Lang::Python, sub))
+}
+
+/// The command of one case of a Python program, run in the case's directory.
+fn python_case(_: &std::path::Path) -> std::process::Command {
+    let mut c = std::process::Command::new("python3");
+    c.args(["-I", "pilot_rt.py"]);
+    c
 }
 
 /// Grade a TypeScript submission (an ES module run by `node`, v22.18 or later, which strips the
@@ -3394,35 +3413,52 @@ fn run_cases(
     limits: NativeCase,
     cmd: impl Fn(&std::path::Path) -> std::process::Command,
 ) -> Grade {
-    // The programs the case runs must exist, or the shell's `exec: … not found` would read as
-    // the program's failure (review of #232, B4).
+    if let Some(why) = missing_programs(&cmd) {
+        return harness_fault(true, 0, cs.len(), &why);
+    }
+    tally(task, cs, |_, input| {
+        run_native_case(files, keyed, limits, &cmd, input)
+    })
+}
+
+/// Why the programs a native case runs cannot be found, or `None`. They must exist, or the
+/// shell's `exec: … not found` would read as the program's failure (review of #232, B4).
+fn missing_programs(cmd: &impl Fn(&std::path::Path) -> std::process::Command) -> Option<String> {
     let probe = cmd(std::path::Path::new("."));
     let mut needed = vec![probe.get_program().to_os_string()];
     if NATIVE_PIDNS.get().is_some() {
         needed.push("unshare".into());
         needed.push("setsid".into());
     }
-    if let Some(p) = needed.iter().find(|p| !on_path(p)) {
-        let why = format!("`{}` is not installed (not on PATH)", p.to_string_lossy());
-        return harness_fault(true, 0, cs.len(), &why);
+    needed
+        .iter()
+        .find(|p| !on_path(p))
+        .map(|p| format!("`{}` is not installed (not on PATH)", p.to_string_lossy()))
+}
+
+/// One case of a built native submission, as [`run_cases`] runs each.
+fn run_native_case(
+    files: &[(&str, Vec<u8>)],
+    keyed: bool,
+    limits: NativeCase,
+    cmd: &impl Fn(&std::path::Path) -> std::process::Command,
+    input: &[u32],
+) -> Result<Run, String> {
+    // The same files were written for the check or the compile, so a failure here is a
+    // file system filled or changed since, which the program's earlier cases can do (the
+    // temp dir is shared): the case's error, as a result file the case cannot create
+    // ([`run_case`]), never a panic of the grader (#223 item 3).
+    let dir = temp_dir_with(files).map_err(|e| format!("the case could not be set up: {e}"))?;
+    let key = keyed.then(key);
+    let mut c = limited(own_pidns(cmd(&dir)), limits.limits);
+    // `unshare` and the program in a process group of their own, as `own_pidns` gives.
+    #[cfg(unix)]
+    if NATIVE_PIDNS.get().is_some() {
+        std::os::unix::process::CommandExt::process_group(&mut c, 0);
     }
-    tally(task, cs, |_, input| {
-        // The same files were written for the check or the compile, so a failure here is a
-        // file system filled or changed since, which the program's earlier cases can do (the
-        // temp dir is shared): the case's error, as a result file the case cannot create
-        // ([`run_case`]), never a panic of the grader (#223 item 3).
-        let dir = temp_dir_with(files).map_err(|e| format!("the case could not be set up: {e}"))?;
-        let key = keyed.then(key);
-        let mut c = limited(own_pidns(cmd(&dir)), limits.limits);
-        // `unshare` and the program in a process group of their own, as `own_pidns` gives.
-        #[cfg(unix)]
-        if NATIVE_PIDNS.get().is_some() {
-            std::os::unix::process::CommandExt::process_group(&mut c, 0);
-        }
-        let r = run_case(&dir, input, key.as_deref(), limits, c);
-        let _ = std::fs::remove_dir_all(&dir);
-        r
-    })
+    let r = run_case(&dir, input, key.as_deref(), limits, c);
+    let _ = std::fs::remove_dir_all(&dir);
+    r
 }
 
 fn run_case(
@@ -3715,6 +3751,199 @@ pub fn regrade_outcome(
     let saved = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let (g, hidden) = regrade_outputs(task, &saved, version)?;
     Ok(report(&g, !hidden, true))
+}
+
+// ---------------------------------------------------------------- drafts (the gate mode)
+//
+// ADR-0056 amendment 4 item 1: the gate runs a draft task, which has no registered task of its
+// own, through the benchmark's runner. The grader gives it the benchmark's prompt and runs its
+// cases exactly as it runs a registered Python task's (`python_built`, `run_native_case`, the
+// limits its text states); it never checks an output. The draft's prototype checker checks the
+// outputs afterwards, in a view of its own without the program (`bench/stage2/sandbox.py`).
+
+/// The name a draft is registered under, for the time of one `pilot draft` command.
+pub const DRAFT_TASK: &str = "draft";
+
+/// The first line of a draft's cases file: then one case per line, its input words in decimal,
+/// separated by single spaces (an empty line is an empty input).
+pub const DRAFT_CASES_MAGIC: &str = "onuri-draft-cases 1";
+
+/// Register the draft whose task text is `text` as [`DRAFT_TASK`], so its prompt and its limits
+/// are a registered task's. `Err` if its limits paragraph does not read.
+pub fn register_draft(text: String) -> Result<(), String> {
+    if crate::bench::find(DRAFT_TASK).is_some() {
+        return Err(format!("a task named `{DRAFT_TASK}` is already registered"));
+    }
+    let t: &'static crate::bench::Task = Box::leak(Box::new(crate::bench::Task {
+        name: DRAFT_TASK,
+        text: Box::leak(text.into_boxed_str()),
+        // Never graded through `tally`: `run_draft` takes its cases from the cases file.
+        cases: |_| Vec::new(),
+        expected: |_| Vec::new(),
+        trace: None,
+        no_heap: false,
+        contract: None,
+    }));
+    crate::bench::register(t);
+    check_limits(DRAFT_TASK)
+}
+
+/// The cases of a draft's cases file ([`DRAFT_CASES_MAGIC`]).
+pub fn parse_draft_cases(text: &str) -> Result<Vec<Vec<u32>>, String> {
+    let body = text
+        .strip_prefix(DRAFT_CASES_MAGIC)
+        .and_then(|b| b.strip_prefix('\n'))
+        .ok_or_else(|| format!("the cases file does not start with `{DRAFT_CASES_MAGIC}`"))?;
+    if !body.is_empty() && !body.ends_with('\n') {
+        return Err("the cases file does not end with a newline".into());
+    }
+    body.lines()
+        .enumerate()
+        .map(|(k, line)| {
+            if line.is_empty() {
+                return Ok(Vec::new());
+            }
+            line.split(' ')
+                .map(|w| w.parse::<u32>())
+                .collect::<Result<Vec<u32>, _>>()
+                .map_err(|_| format!("case {k}: not a list of u32 words"))
+        })
+        .collect()
+}
+
+/// One case of a draft run.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DraftCase {
+    /// The program ended normally with this output (checked later, by the draft's checker).
+    Output(Vec<u32>),
+    /// The program failed on the case: its error, as a grade records it, and its kind.
+    Failed(String, Failure),
+}
+
+/// What [`run_draft`] gives.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DraftRun {
+    pub compiled: bool,
+    /// The compile error, or why the run is no result (`over_time`, `harness_error`).
+    pub error: Option<String>,
+    /// The run passed the grade's deadline: a failure of the grader, not of the program.
+    pub over_time: bool,
+    /// The grader met a fault of its own.
+    pub harness_error: bool,
+    /// One per case run, in order; a run that is no result may stop early.
+    pub cases: Vec<DraftCase>,
+    /// The flagged words in the program (record-only, ADR-0054 amendment 4).
+    pub flags: Vec<&'static str>,
+}
+
+/// Run the Python program `sub` on the draft's cases `cs` under the draft's limits (its text,
+/// [`register_draft`]), as a grade of a registered Python task runs them, with the grade's
+/// deadline and wall-clock net; no output is checked.
+pub fn run_draft(
+    lang: Lang,
+    sub: &[(String, String)],
+    cs: &[Vec<u32>],
+) -> Result<DraftRun, String> {
+    if lang != Lang::Python {
+        return Err("a draft runs in Python only (ADR-0056 amendment 4 item 1)".into());
+    }
+    if crate::bench::find(DRAFT_TASK).is_none() {
+        return Err("no draft is registered".into());
+    }
+    check_limits(DRAFT_TASK)?;
+    Ok(with_grade_deadline(|| run_draft_python(sub, cs)))
+}
+
+fn run_draft_python(sub: &[(String, String)], cs: &[Vec<u32>]) -> DraftRun {
+    let flags = flagged_words(DRAFT_TASK, Lang::Python, sub);
+    let no_run = |g: Grade| DraftRun {
+        compiled: g.compiled,
+        error: g.error,
+        over_time: g.over_time,
+        harness_error: g.harness_error,
+        cases: Vec::new(),
+        flags: flags.clone(),
+    };
+    let files = match python_built(sub, cs.len()) {
+        Ok(f) => f,
+        Err(g) => return no_run(*g),
+    };
+    if let Some(why) = missing_programs(&python_case) {
+        return no_run(harness_fault(true, 0, cs.len(), &why));
+    }
+    let limits = native_case(DRAFT_TASK, Lang::Python);
+    let mut run = DraftRun {
+        compiled: true,
+        error: None,
+        over_time: false,
+        harness_error: false,
+        cases: Vec::new(),
+        flags: flags.clone(),
+    };
+    let _net = NetClock::start();
+    for input in cs {
+        if past_grade_deadline() {
+            run.over_time = true;
+            break;
+        }
+        let r = if past_grade_net() {
+            Err(format!(
+                "{WALL_NET}not run: the cases of this grade passed their shared {} s of wall-clock time",
+                grade_net().as_secs_f64()
+            ))
+        } else {
+            run_native_case(&files, true, limits, &python_case, input)
+        };
+        // A case cut short by the grade's deadline is not the program's failure.
+        if r.is_err() && past_grade_deadline() {
+            run.over_time = true;
+            break;
+        }
+        match r {
+            Err(e) if e.starts_with(HARNESS) => {
+                run.harness_error = true;
+                run.error = Some(format!("the grader failed: {}", &e[HARNESS.len()..]));
+                break;
+            }
+            Err(e) => {
+                let kind = Failure::of_error(&e);
+                run.cases.push(DraftCase::Failed(e, kind));
+            }
+            Ok(r) => run.cases.push(DraftCase::Output(r.output)),
+        }
+    }
+    if run.over_time {
+        run.error = over_time(true, 0, cs.len()).error;
+    }
+    run
+}
+
+/// The one line `pilot draft run` prints: a JSON object for `bench/stage2/sandbox.py`, never
+/// shown to the agent.
+pub fn draft_report(r: &DraftRun) -> String {
+    let words = |o: &[u32]| o.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+    let cases: Vec<String> = r
+        .cases
+        .iter()
+        .map(|c| match c {
+            DraftCase::Output(o) => format!("{{\"output\": [{}]}}", words(o)),
+            DraftCase::Failed(e, k) => format!(
+                "{{\"error\": {}, \"failure\": \"{}\"}}",
+                json_str(e),
+                k.as_str()
+            ),
+        })
+        .collect();
+    let flags: Vec<String> = r.flags.iter().map(|w| json_str(w)).collect();
+    format!(
+        "{{\"draft_run\": 1, \"compiled\": {}, \"error\": {}, \"grade_timed_out\": {}, \"harness_error\": {}, \"flags\": [{}], \"cases\": [{}]}}",
+        r.compiled,
+        r.error.as_deref().map_or("null".into(), json_str),
+        r.over_time,
+        r.harness_error,
+        flags.join(", "),
+        cases.join(", ")
+    )
 }
 
 /// The two lines of grade `g` ([`Report`]).
