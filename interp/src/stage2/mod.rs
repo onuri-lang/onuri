@@ -74,9 +74,17 @@ pub const SHAPE_A: [&str; 1] = ["fairshare"];
 
 /// Shape-B tasks (ADR-0056): contract-graded tasks of [`NAMES`], each a `bench::Task` whose
 /// `contract` is a checker of the `bench-check` crate. Their Onuri and Rust references need at
-/// least 500 code lines and 6 files (ADR-0056 decision 6, "Size").
+/// least 500 code lines and 6 files (ADR-0056 decision 6, "Size"), except the tasks of
+/// [`NO_SIZE_MINIMUM`] (ADR-0056 amendment 6 item 1).
 /// - `nandkv`: the public shape-B candidate (ADR-0056 amendment 2), until its mini guard.
 pub const SHAPE_B: [&str; 1] = [nandkv::NAME];
+
+/// Shape-B tasks under ADR-0056 amendment 5's direction (a compact polynomial insight): no line
+/// minimum, and ADR-0010's package rule of at least 4 files instead of ADR-0020's 6 (ADR-0056
+/// amendment 6 item 1). Padding stays banned; reviewers check that the references are written
+/// naturally. **Public tasks only:** hidden tasks of the class are exempted in the harness's own
+/// test (ADR-0008 decision 2). None yet.
+pub const NO_SIZE_MINIMUM: [&str; 0] = [];
 
 /// Whether case `c` of task `name` is heavy (seconds per reference run in the interpreter):
 /// `interp/tests/stage2.rs` runs those only with `STAGE2_HEAVY=1` (the `stage2-heavy` job);
