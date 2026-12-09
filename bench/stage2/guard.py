@@ -1824,8 +1824,23 @@ GATE_TEXT_SLOT = "{TASK_TEXT}"
 TALLY_FILES = ("guard.json", GATE_JSON)
 
 
-def gate_settings():
-    """The gate's fixed settings (recorded in gate.json `settings`)."""
+def rust_const(root, path, name):
+    """The value of `pub const NAME: … = N;` in `path` of the onuri checkout `root` at HEAD (the
+    revision `pilot` was built from: `gate_main` checks it), as an int."""
+    src = git(root, "show", f"HEAD:{path}")
+    m = re.findall(rf"^pub const {re.escape(name)}: \w+ = ([0-9_]+);$", src, re.M)
+    if len(m) != 1:
+        raise RuntimeError(f"{path}: `pub const {name}` is not defined once as a number")
+    return int(m[0].replace("_", ""))
+
+
+def gate_settings(root):
+    """The gate's fixed settings (recorded in gate.json `settings`). The grade's net and the
+    output cap are read from `pilot`'s own constants in `root` (security review of #278, L4)."""
+    net = rust_const(root, "interp/src/bench.rs", "GRADE_NET_SECS")
+    cap = rust_const(root, "interp/src/pilot.rs", "DRAFT_OUTPUT_MAX")
+    if cap != sbx.DRAFT_OUTPUT_MAX:
+        raise RuntimeError(f"pilot's DRAFT_OUTPUT_MAX is {cap}, sandbox.py's {sbx.DRAFT_OUTPUT_MAX}")
     return {
         "model": GATE_MODEL,
         "language": GATE_LANG,
@@ -1837,7 +1852,10 @@ def gate_settings():
         "limits": {
             "per_case_cpu_s": GATE_LIMITS_SECS,
             "stated_by": "the draft's text, ADR-0054's shared paragraph (bench::limits_paragraph), checked by pilot",
-            "grade_wall_net_s": 2700,
+            "grade_wall_net_s": net,
+            "output_words_per_case": cap,
+            "output_past_the_cap": "the program's wrong_output, decided inside pilot; only its length leaves it",
+            "reply_output_words": sbx.REPLY_WORDS,
             "native_memory": "2 GiB (RLIMIT_DATA), 8 MiB stack",
             "grade_scope": f"{sbx.SCOPE_MEMORY >> 30} GiB, {sbx.SCOPE_TASKS} tasks, /tmp {sbx.TMP_SIZE}, /home {sbx.HOME_SIZE}",
             "checker_per_case_s": sbx.CHECK_CASE_S,
@@ -1964,6 +1982,24 @@ def gate_attempt(run_once, out, recheck_run=None):
     return r
 
 
+def draft_digests(d):
+    """The SHA-256s of a loaded draft (`sandbox.load_draft`) as `sandbox.draft_new` records them."""
+    return {"text_sha256": hashlib.sha256(d["text"].encode()).hexdigest(),
+            "cases_sha256": hashlib.sha256(json.dumps({"visible": d["visible"], "hidden": d["hidden"]}).encode()).hexdigest(),
+            "checker_sha256": hashlib.sha256(d["checker"]).hexdigest()}
+
+
+def draft_changed(out, r, digests):
+    """Why attempt `r`'s copy of the draft (its meta.json) is not the draft the gate read, or None."""
+    try:
+        with open(os.path.join(out, r["dir"], "meta.json")) as f:
+            got = json.load(f)["draft"]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return f"the attempt's draft record cannot be read: {type(e).__name__}"
+    bad = [k for k, v in digests.items() if got.get(k) != v]
+    return f"the draft changed between the gate's reads ({', '.join(bad)})" if bad else None
+
+
 def gate_attempts(run_n, sequential):
     """Attempt 1; with `sequential`, attempt 2 only if attempt 1 passed (amendment 3 item 2)."""
     rs = [run_n(1)]
@@ -2018,11 +2054,14 @@ def gate_main(argv):
     os.makedirs(out, exist_ok=True)
     CONSOLE.path = os.path.join(out, "gate.log")
     CONSOLE.log(f"guard.py gate {' '.join(argv)}")
-    # 1. The token, before anything else.
+    # 1. The token, before anything else: from --token-file only, never from the environment
+    # (security review of #278, L2). The variable is dropped, so no sandbox call can fall back on it.
+    os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
     if not a.fake_agent:
-        tok = (open(a.token_file).read() if a.token_file else os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")).strip()
+        tok = open(a.token_file).read().strip() if a.token_file else ""
         if not tok:
-            sys.exit("no token: paste the `claude setup-token` token into --token-file (or use --fake-agent)")
+            sys.exit("no token: paste the `claude setup-token` token into --token-file (the gate reads no "
+                     "environment variable for it), or use --fake-agent")
         del tok
     # 2. The grader's revision, and the language material it reads, clean.
     revs = current_revs({"onuri": root}, {"public"})
@@ -2053,13 +2092,16 @@ def gate_main(argv):
     template = prompt_template(prompt, d["text"])
     if template is None:
         sys.exit("draft: the task text is not in the prompt exactly once")
+    settings = gate_settings(root)
     # 4. The preflights: the grader in the grading view (Python), and the check view.
     preflights = run_preflights({(pilot, "router"): [GATE_LANG]})
     chk = sbx.checker_preflight()
     if not chk["ok"]:
         say(json.dumps(chk, indent=1))
         sys.exit("the check view is not isolated: nothing started")
-    # 5. The attempts.
+    # 5. The attempts. The draft as read for the prompt (security review of #278, L3): every
+    # attempt's copy, and the draft at the end, must have the same digests.
+    digests = draft_digests(d)
     grading = {"onuri_rev": revs["onuri"], "grader_sha256": sha256_file(pilot), "draft": draft}
     need = sbx.SCOPE_MEMORY + (0 if a.fake_agent else sbx.AGENT_MEMORY)
 
@@ -2071,23 +2113,31 @@ def gate_main(argv):
             r["memory_wait_s"] = waited
             return r
         r = gate_attempt(once, out)
+        changed = draft_changed(out, r, digests)
+        if changed:
+            r.update(final_ok=None, error=changed)
         CONSOLE.say(json.dumps({k: r.get(k) for k in ("task", "attempt", "final_ok", "failure_kind", "harness_failure",
                                                       "held", "error", "cost_usd")}))
         return r
     results = gate_attempts(run_n, a.sequential)
+    try:
+        after = draft_digests(sbx.load_draft(draft))
+    except ValueError as e:
+        after = {"unreadable": str(e)}
+    if after != digests:
+        for r in results:
+            r.update(final_ok=None, error=f"the draft changed during the gate run: {after} != {digests}")
     outcome = gate_outcome(results)
     record = {
         "gate": True,
         "tallied": False,
         "mode": "gate",
         "adr": "ADR-0056 amendment 4 item 1",
-        "settings": gate_settings(),
+        "settings": settings,
         "prompt_template": template,
         "prompt_template_sha256": hashlib.sha256(template.encode()).hexdigest(),
         "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
-        "draft": {"path": draft, "text_sha256": hashlib.sha256(d["text"].encode()).hexdigest(),
-                  "checker_sha256": hashlib.sha256(d["checker"]).hexdigest(),
-                  "visible": len(d["visible"]), "hidden": len(d["hidden"])},
+        "draft": dict(digests, path=draft, visible=len(d["visible"]), hidden=len(d["hidden"])),
         "sequential": a.sequential,
         "fake_agent": bool(a.fake_agent),
         "revisions": revs,

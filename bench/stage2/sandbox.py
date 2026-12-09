@@ -1833,6 +1833,12 @@ DRAFT_OUTPUTS_MAGIC = "onuri-draft-outputs 1"
 GATE_CHECK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gate_check.py")
 # The runtimes' limit on input words (the agent note's 256).
 DRAFT_INPUT_MAX = 256
+# `pilot::DRAFT_OUTPUT_MAX`: the most words a draft's case may output. `pilot draft run` decides
+# a longer output inside the grader (the program's `wrong_output`; only its length leaves), so a
+# run line with a longer output is not the grader's (security review of #278, S1).
+DRAFT_OUTPUT_MAX = 256
+# Words of an output a fix round's reply shows; the rest is named by its length.
+REPLY_WORDS = 64
 # Seconds the whole check step may take: this plus `gate_check.CASE_LIMIT_S` per case.
 CHECK_STEP_BASE_S = 120
 CHECK_CASE_S = 10
@@ -2059,8 +2065,11 @@ def draft_grade(attempt, sub, visible_only, run=None, check=None):
     visible, hidden = draft_cases(attempt)
     n = len(visible) + (0 if visible_only else len(hidden))
     runs = g.get("cases")
-    if not isinstance(runs, list) or len(runs) != n or not all(
-            isinstance(r, dict) and (isinstance(r.get("output"), list) or isinstance(r.get("error"), str)) for r in runs):
+    # Bounded by `pilot draft run` (S1): a run line past this, or an output past the cap, is not
+    # the grader's.
+    if len(out) > 4096 + n * (DRAFT_OUTPUT_MAX * 12 + 8192) or not isinstance(runs, list) or len(runs) != n or not all(
+            isinstance(r, dict) and ((isinstance(r.get("output"), list) and len(r["output"]) <= DRAFT_OUTPUT_MAX)
+                                     or isinstance(r.get("error"), str)) for r in runs):
         why = f"the draft run gave {len(runs) if isinstance(runs, list) else 'no'} case results for {n} cases"
         line = dict(head, compiled=True, ok=False, error=f"the grader failed: {why}", harness_error=True)
         return json.dumps(line), json.dumps({"detail": why, "harness_error": True}), 3
@@ -2085,7 +2094,9 @@ def draft_lines(attempt, runs, visible_only, flags, check=None):
             if "fault" in v:
                 held.append(k)
                 if held_first is None:
-                    held_first = ((f"case {k}: the grader's checker failed on this case ({v['fault']}); a fault of the "
+                    # A fixed phrase: the fault's own text (the check step's stderr, host paths) stays
+                    # in the runner's records (security review of #278, L1).
+                    held_first = ((f"case {k}: the grader's checker failed on this case; a fault of the "
                                    "harness, not a result of the program: the grade is held for a regrade") if k < nvis else
                                   "a hidden test case could not be checked (a fault of the harness, not a result of the "
                                   "program): the grade is held for a regrade", f"checker fault: case {k}: {v['fault']}")
@@ -2094,9 +2105,10 @@ def draft_lines(attempt, runs, visible_only, flags, check=None):
                 passed += 1
                 continue
             reason = v.get("reason") or "rejected"
-            problem, kind, runtime = f"case {k}: output {r['output']} breaks the contract: {reason}", "wrong_output", False
+            problem, kind, runtime = f"case {k}: output {shown_output(r['output'])} breaks the contract: {reason}", "wrong_output", False
         else:
-            problem, kind, runtime = r["error"], r.get("failure") or "crashed", True
+            kind = r.get("failure") or "crashed"
+            problem, runtime = f"case {k}: {r['error']}", kind != "wrong_output"
         wall |= kind == "wall_net"
         if first is None:
             shown = problem if k < nvis else f"a hidden test case failed ({'runtime error' if runtime else 'wrong result'})"
@@ -2122,6 +2134,13 @@ def draft_lines(attempt, runs, visible_only, flags, check=None):
     detail["outputs"] = json.dumps({"magic": DRAFT_OUTPUTS_MAGIC, "visible_only": visible_only, "flags": flags,
                                     "cases": draft_records(runs, verdicts, nvis)})
     return json.dumps(line), json.dumps(detail), 3 if held else 0 if ok else 1
+
+
+def shown_output(words):
+    """An output as a reply shows it: at most REPLY_WORDS words, then its length (S1)."""
+    if len(words) <= REPLY_WORDS:
+        return str(words)
+    return f"[{', '.join(map(str, words[:REPLY_WORDS]))}, ...] ({len(words)} words)"
 
 
 def draft_records(runs, verdicts, nvis):

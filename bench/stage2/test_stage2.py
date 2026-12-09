@@ -2531,6 +2531,35 @@ class GateDraft(unittest.TestCase):
                       json.loads(out)["error"])
         self.assertEqual(json.loads(out)["total"], 2)
 
+    def test_outputs_are_bounded_and_replies_short(self):
+        # Security review of #278, S1: a reply shows at most REPLY_WORDS words of an output; a run
+        # line with an output past the cap is not the grader's (pilot decides those itself).
+        long = list(range(200))
+        out, err, code = sandbox.draft_grade(self.attempt, "/x", True, run=fake_run_of(lambda i: long))
+        err_text = json.loads(out)["error"]
+        self.assertIn("..., 63, ...] (200 words)".replace("..., ", ""), err_text)
+        self.assertLess(len(out), 1000)
+        out, err, code = sandbox.draft_grade(self.attempt, "/x", True,
+                                             run=fake_run_of(lambda i: [1] * (sandbox.DRAFT_OUTPUT_MAX + 1)))
+        g, why = sandbox.classify(out, err, code)
+        self.assertIsNotNone(why)
+        # Pilot's own verdict on a longer output: the program's wrong_output, shown by its length.
+        cap = ("output of 5000000 words is longer than the 256 words a case may output")
+        sandbox.run_draft_cases = lambda *a: (json.dumps({
+            "draft_run": 1, "compiled": True, "error": None, "grade_timed_out": False, "harness_error": False,
+            "flags": [], "cases": [{"error": cap, "failure": "wrong_output"}] * 5}), "", 0)
+        fin = self.final()
+        self.assertEqual((fin["final_ok"], fin["final_failure_kind"]), (False, "wrong_output"))
+        self.assertEqual(fin["first_try"]["error"], f"case 0: {cap}")
+        self.assertEqual(fin["final"]["error"], f"case 0: {cap}")
+
+    def test_a_held_visible_reply_names_no_fault_text(self):
+        set_checker(self.attempt, "def check(inp, out):\n    raise RuntimeError('/home/operator/secret path')\n")
+        out, err, code = sandbox.draft_grade(self.attempt, "/x", True, run=fake_run_of(sorted))
+        self.assertEqual(code, 3)
+        self.assertNotIn("secret path", out)
+        self.assertIn("secret path", err)
+
     def test_a_checker_fault_is_a_harness_fault_and_held(self):
         for source in ("def check(inp, out):\n    raise RuntimeError('bug')\n",
                        "def check(inp, out):\n    return 42\n",
@@ -2705,6 +2734,36 @@ class GateRuns(unittest.TestCase):
         self.assertEqual((r["final_ok"], r["failure_kind"]), (False, "wrong_output"))
         self.assertEqual(r["recheck_of"]["held"], ["final"])
 
+    def test_a_draft_changed_between_reads_is_caught(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-gate-l3-")
+        self.addCleanup(shutil.rmtree, tmp)
+        draft = toy_draft(tmp)
+        digests = guard.draft_digests(sandbox.load_draft(draft))
+        new_draft_attempt(self.out, draft, name="draft.python.1")
+        r = gate_record("draft.python.1")
+        self.assertIsNone(guard.draft_changed(self.out, r, digests))
+        with open(os.path.join(draft, "cases.json"), "w") as f:
+            json.dump({"visible": [[1]], "hidden": []}, f)
+        new_draft_attempt(self.out, draft, name="draft.python.2")
+        self.assertIn("cases_sha256", guard.draft_changed(self.out, gate_record("draft.python.2"), digests))
+
+    def test_the_token_comes_from_the_token_file_only(self):
+        # L2: with the variable set and no --token-file, the gate refuses before anything else.
+        out = os.path.join(self.out, "o")
+        saved = (os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"), guard.CONSOLE.path, guard.CONSOLE.pending)
+        os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = "not-a-real-token"
+        try:
+            with self.assertRaisesRegex(SystemExit, "reads no environment variable"):
+                guard.gate_main(["--out", out, "--draft", out, "--onuri", tempfile.mkdtemp(prefix="stage2-gate-root-"),
+                                 "--pilot", "/bin/true"])
+            self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", os.environ)
+        finally:
+            if saved[0] is None:
+                os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+            else:
+                os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = saved[0]
+            guard.CONSOLE.path, guard.CONSOLE.pending = saved[1], saved[2]
+
     def test_the_second_attempt_only_after_a_pass(self):
         ran = []
 
@@ -2757,8 +2816,13 @@ class GateRuns(unittest.TestCase):
         self.assertIsNone(guard.gate_out_refusal(os.path.join(tempfile.mkdtemp(prefix="stage2-gate-new-"), "o")))
 
     def test_settings_are_fixed_and_the_limits_checked(self):
-        s = guard.gate_settings()
+        root = subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse", "--show-toplevel"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        s = guard.gate_settings(root)
         self.assertEqual((s["model"], s["language"], s["max_turns"], s["fix_rounds"]), ("haiku", "python", 200, 5))
+        # L4: the grade's net and the output cap are pilot's own constants.
+        self.assertEqual(s["limits"]["grade_wall_net_s"], guard.rust_const(root, "interp/src/bench.rs", "GRADE_NET_SECS"))
+        self.assertEqual(s["limits"]["output_words_per_case"], sandbox.DRAFT_OUTPUT_MAX)
         self.assertIn("reply with one line: done", s["reply_format"])
         with open(GATE_LIMITS_PARA) as f:
             para = f.read()

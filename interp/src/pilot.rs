@@ -3768,6 +3768,12 @@ pub const DRAFT_TASK: &str = "draft";
 /// separated by single spaces (an empty line is an empty input).
 pub const DRAFT_CASES_MAGIC: &str = "onuri-draft-cases 1";
 
+/// The most words one case of a draft may output (the runtimes' I/O limit, ADR-0056 decision 1).
+/// A longer output is the program's `wrong_output`, decided here: only its length leaves the
+/// grader, never its words, so no program can send an unbounded output to the host runner, the
+/// check step or the agent's reply (security review of #278, S1).
+pub const DRAFT_OUTPUT_MAX: usize = 256;
+
 /// Register the draft whose task text is `text` as [`DRAFT_TASK`], so its prompt and its limits
 /// are a registered task's. `Err` if its limits paragraph does not read.
 pub fn register_draft(text: String) -> Result<(), String> {
@@ -3909,6 +3915,13 @@ fn run_draft_python(sub: &[(String, String)], cs: &[Vec<u32>]) -> DraftRun {
                 let kind = Failure::of_error(&e);
                 run.cases.push(DraftCase::Failed(e, kind));
             }
+            Ok(r) if r.output.len() > DRAFT_OUTPUT_MAX => run.cases.push(DraftCase::Failed(
+                format!(
+                    "output of {} words is longer than the {DRAFT_OUTPUT_MAX} words a case may output",
+                    r.output.len()
+                ),
+                Failure::WrongOutput,
+            )),
             Ok(r) => run.cases.push(DraftCase::Output(r.output)),
         }
     }

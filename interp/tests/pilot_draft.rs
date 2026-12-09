@@ -2,7 +2,7 @@
 //! prompt is exactly the prompt a registered task with the same text gets, and its cases run as a
 //! Python grade runs them, with no output checked.
 
-use onuri_interp::pilot::{DRAFT_CASES_MAGIC, parse_draft_cases};
+use onuri_interp::pilot::{DRAFT_CASES_MAGIC, DRAFT_OUTPUT_MAX, parse_draft_cases};
 
 const PILOT: &str = env!("CARGO_BIN_EXE_pilot");
 
@@ -144,5 +144,55 @@ fn a_drafts_cases_run_and_nothing_is_checked() {
         stdout.contains("\"compiled\": false") && stdout.contains("\"cases\": []"),
         "{stdout}"
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Security review of #278, S1: an output past the cap is the program's `wrong_output`, decided
+/// in the grader; only its length leaves it, so the line stays small whatever the program prints.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_output_past_the_cap_is_wrong_and_never_leaves_the_grader() {
+    let d = tmp("cap");
+    std::fs::write(d.join("TASK.md"), "Print.\n").unwrap();
+    std::fs::write(d.join("cases.txt"), format!("{DRAFT_CASES_MAGIC}\n1\n2\n")).unwrap();
+    std::fs::write(
+        d.join("main.py"),
+        format!(
+            "import host\nn = 5_000_000 if host.input(0) == 1 else {DRAFT_OUTPUT_MAX}\nfor i in range(n):\n    host.output(4000000000 + i % 1000)\n"
+        ),
+    )
+    .unwrap();
+    let out = std::process::Command::new(PILOT)
+        .args(["draft", "run"])
+        .arg(d.join("TASK.md"))
+        .arg("python")
+        .arg(d.join("main.py"))
+        .arg(d.join("cases.txt"))
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    if out.status.code() == Some(2) && stderr.contains("cannot isolate native runs") {
+        eprintln!("skipped: {stderr}");
+        let _ = std::fs::remove_dir_all(&d);
+        return;
+    }
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "{{\"error\": \"output of 5000000 words is longer than the {DRAFT_OUTPUT_MAX} words a case may output\", \"failure\": \"wrong_output\"}}"
+        )),
+        "{}",
+        &stdout[..stdout.len().min(500)]
+    );
+    // The second case, exactly at the cap, is an output; the whole line stays small.
+    assert!(
+        stdout.contains("{\"output\": [4000000000, "),
+        "{}",
+        &stdout[..stdout.len().min(500)]
+    );
+    assert!(stdout.len() < 16 << 10, "{} bytes", stdout.len());
     let _ = std::fs::remove_dir_all(&d);
 }
