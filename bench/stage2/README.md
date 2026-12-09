@@ -914,6 +914,14 @@ judgement).
 variant in order meeting the Opus side is v1 (Opus 2/2). Next step: amendment 7 (PR #290, under
 judgement).
 
+**Registration.** The registry and its hashes were fixed at 20:20:18 (KST, 2026-12-09), before the
+first gate run at 21:06:58 for `singleline` and 21:10:27 for `clearing`; the drafts' hashes still
+match (every hash row of both registries equals the file's current SHA-256: 57 of 57 each). The
+times are file modification times: the `singleline` draft files were written between 19:59:02 and
+20:19:54, the `clearing` ones between 19:58:26 and 20:05:29; the registries were not committed
+before the runs. The v2 and v3 gate runs started later still (singleline 22:52:01 and 23:18:56,
+clearing 23:20:04 and 23:28:30).
+
 The full private record, with every attempt's files, is in `onuri-lang/harness`
 (`bench-hidden/stage2/shape-b/screen-w1/`).
 
