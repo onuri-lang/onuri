@@ -270,3 +270,69 @@ Decided by: the decision agent (for Lumina), on the coordinator's brief, from th
 - **Items 3 and 4:** authoring follows the first gate's result, with no re-gate, and a later Haiku pass counts under amendment 1 as written.
 - **Item 5:** the references' design is left to the authors, and the 500-line rule is checked at review.
 - **Item 6:** the wording points stay as the review left them.
+
+## Amendment 3 (2026-12-09): the mini guard stands; the six further tasks, a sequential two-solve gate, the 4b outlook and the cost
+
+Decided by: the decision agent (for Lumina), on the coordinator's brief.
+- Revised once after the judge's refutation (`debates/decisions/ADR-0056/amendment-3/judge-1.md`). The first version's PR (#273) was closed.
+- The public candidate is `nandkv`. Everything about the hidden candidate is in the harness (ADR-0008 decision 2).
+
+### The mini guard
+
+- **The run:** 2026-12-09, about 10:30–14:10, the smaller model, Python, 3 attempts on each of the two candidates (`onuri@f158b4f`, `harness@f1979d6`).
+  - Cost: USD 2.09. Attempts ran about an hour each, with many rounds.
+- **Verdict: the shape stands.**
+- **The public candidate:** `nandkv` passed 2 of 3.
+
+### Decision
+
+1. **The six further shape-B tasks**, so that the set is 4 maintenance + 8 shape-B, 5 public and 3 hidden. Four more public tasks and two more hidden ones are needed.
+   - **The pipeline, as proven on the first two, unchanged except for item 2:**
+     - a design draft;
+     - the gate: a cold Opus solve must pass; the Haiku solves follow item 2;
+     - authoring under decisions 2 and 6: two designs, the checker rules, an independent checker written from the text alone, the fuzz, mutations, a 6.6 security review of each checker, and the middle forms measured by faithful Onuri ports of the gate programs at least 10× under the pool;
+     - independent review.
+   - **No mini guard for a slot that passes the gate.** The new set's probe decides (decision 5).
+   - **A slot whose redesigns run out because Haiku passed** keeps the earlier path (amendment 1): it is authored in full, and its own mini guard runs (3 attempts, about USD 1). Decision 4's fifth ceiling can still arise from it.
+   - **A ceiling in the new set's probe** counts as the fifth ceiling. Decision 4's path follows: a new ADR on 4b, with an idea round.
+   - **Parallelism:** at most three tasks at once, in two waves, so that reviews and the 6.6 reviewer keep up. Each of the first two took about one day of agent work with several review rounds, so the six take about two to four days.
+   - Builders on Opus or the smaller tier; no Fable.
+2. **The gate's Haiku side, sequential** (this changes decision 2).
+   - **A draft passes the Haiku side** if one Haiku solve fails. If the first passes, a second independent solve runs, and the draft passes if that one fails. It is rejected as too easy only if both pass.
+   - **Why.**
+     - One solve is a noisy forecast. The public example: `nandkv`'s gate Haiku failed, and then 2 of its 3 mini-guard attempts passed. A forecast that noisy can as easily reject a task that would separate.
+     - The two errors cost very different amounts:
+       - A false accept costs a full authoring (about one day, 3–5 builder sessions). It is found only at the set's probe, and it never ends a shape by itself.
+       - A false reject is silent. It costs a redesign, and it can throw away a task in the useful range: one the primary model beats the smaller one on, even if the smaller one sometimes passes (item 3).
+     - The second solve runs only when the first passes, so the added cost is at most one cold run per draft.
+3. **The 4b outlook, as an illustration.**
+   - **Its assumptions:**
+     - the 4 maintenance tasks show no difference;
+     - every shape-B task has the same rate for each model;
+     - attempts are independent;
+     - 12 attempts per model per task (4 languages × 3 runs).
+   - **The rates** are a grid. They are not taken from any run.
+   - **The table:** the probability that ADR-0010's exact two-sided sign-flip test gives p < 0.05. Each cell is 4,000 simulated sets, so the standard error is under 1 point (`debates/decisions/ADR-0056/amendment-3/sim-4b.py`, seed 1).
+
+     | The smaller model's rate \ the primary model's rate | 0.6 | 0.7 | 0.8 | 0.9 | 0.95 |
+     |---|---|---|---|---|---|
+     | 0.3 | 91% | 99% | 100% | 100% | 100% |
+     | 0.5 | 16% | 58% | 95% | 100% | 100% |
+     | 0.7 | — | — | 20% | 79% | 97% |
+
+   - **What it shows.** 4b does not need every shape-B task to favour the primary model. The statistic sums the rate differences, so ties and small reversals can pass. The probability depends on the gap between the models' rates. With the smaller model at 0.5, 4b is better than even near a primary rate of 0.7, and likely above 0.8.
+   - **The lower bound.** "All 8 shape-B tasks favour the primary model" is only a lower bound on these probabilities.
+   - **Real tasks differ** in their rates, and a large reversal on any task (maintenance included) can fail the test.
+   - Nothing changes in the criterion. This is a forecast under stated assumptions.
+4. **The cost line.**
+   - **Mini guards:** about USD 1 for one candidate, about USD 2 for two.
+   - **The new set's probe:** 48 smaller-model attempts, about USD 15. This replaces decision 6's estimate of about USD 3.
+   - **The pilot:** 16 attempts, 8 of them with the primary model, whose cost per attempt is unmeasured and much higher.
+   - **The full run:** 288 attempts. Its cost in Max usage is extrapolated from the pilot under ADR-0010's 25%-of-a-week rule, with 2 runs per cell if it does not fit.
+   - The USD figures are the API-equivalent cost the harness reports. The plan's real budget is Max usage (ADR-0007 principle 5).
+
+### To revert
+
+- **Item 2:** one Haiku solve at the gate, rejected on a single pass (decision 2 as written).
+- **Item 1:** no parallelism cap; a probe ceiling goes to the decision agent without counting as the fifth ceiling (decision 6 as written). The exhausted-slot path is unchanged either way.
+- **Items 3 and 4:** they record only, and need no revert. Decision 6's USD 3 estimate returns.
