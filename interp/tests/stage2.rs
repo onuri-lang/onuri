@@ -50,7 +50,8 @@ fn code_lines(files: &[(String, String)], comment: &str) -> usize {
 /// The size rule of ADR-0010 decision 5, for the Onuri and Rust references of build tasks.
 const MIN_LINES: usize = 600;
 /// ADR-0055 amendment 1: shape-A tasks (`stage2::SHAPE_A`) need at least 500 code lines; so do
-/// shape-B tasks (`stage2::SHAPE_B`, ADR-0056 decision 6).
+/// shape-B tasks (`stage2::SHAPE_B`, ADR-0056 decision 6), except `stage2::NO_SIZE_MINIMUM`
+/// (ADR-0056 amendment 6 item 1).
 const MIN_LINES_SHAPE_A: usize = 500;
 const MIN_FILES: usize = 4;
 /// ADR-0020: the harder set (`stage2::HARDER`) needs at least 6 files.
@@ -170,7 +171,10 @@ fn references_are_packages_and_long_enough() {
     for task in STAGE2 {
         for (key, _) in stage2::LANG_DIRS {
             let files = reference(task, key);
-            let min = if stage2::HARDER.contains(&task) {
+            // ADR-0056 amendment 6 item 1: amendment-5 tasks follow ADR-0010's 4-file rule and
+            // have no line minimum.
+            let exempt = stage2::NO_SIZE_MINIMUM.contains(&task);
+            let min = if stage2::HARDER.contains(&task) && !exempt {
                 MIN_FILES_HARDER
             } else {
                 MIN_FILES
@@ -179,7 +183,7 @@ fn references_are_packages_and_long_enough() {
             let comment = if key == "python" { "#" } else { "//" };
             let n = code_lines(&files, comment);
             // Build tasks only: a maintenance task's size rule is on its starting program.
-            if (key == "A" || key == "rust") && !is_maintenance(task) {
+            if (key == "A" || key == "rust") && !is_maintenance(task) && !exempt {
                 let min = if stage2::SHAPE_A.contains(&task) || stage2::SHAPE_B.contains(&task) {
                     MIN_LINES_SHAPE_A
                 } else {
