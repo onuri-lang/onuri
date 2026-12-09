@@ -877,6 +877,39 @@ USD 0.1 to 0.4 expected (contract tasks take many more tokens than shape A's).
 Next step per ADR-0056: author the remaining shape-B tasks (pending the decision agent's
 decision).
 
+### Wave-1 last-redesign screen (ADR-0056 amendment 5)
+
+Run on 2026-12-09 for the two public slots, `singleline` and `clearing`, each with 3 registered
+variants in a fixed order (registries: `singleline/REGISTRY.md` and `clearing/REGISTRY.md` of the
+redesign, hashes of every file). A variant is screened by: a blind naive reference (a fresh agent,
+the brief only: depth-first search with a failed-state memo and obvious prunes) run natively under
+the gate's limits in Python, TypeScript and Rust, which must fail at least 30% of the 36 hidden
+cases in each language, counted by limit only (CPU time, or memory: V8 `Set maximum size exceeded`
+and heap aborts count as memory, per #288) and be correct on every case it finishes; then single
+runner attempts of the smaller model (`haiku`, Python, 5 rounds) and Opus solves graded under the
+gate's fixed limits. A variant passes if the smaller model fails at least 2 of 3 attempts and Opus
+passes at least 2 of 3 solves. Graders built from onuri `bbbab939662cb1edea5e98e2dc5e6e0954b8f0d7`;
+every graded attempt ran 39 cases (3 visible, 36 hidden).
+
+| slot | variant | contract (one line) | blind naive bar, hidden cases failed by limit (python / ts / rust) | smaller-model attempts | Opus solves | verdict |
+|---|---|---|---|---|---|---|
+| singleline | v1 `sidings` | push each arriving car into one of two dead-end sidings so that cars leave in number order, or prove it impossible | 66.7% / 66.7% / 66.7% (bar met) | 2 of 2 passed, 39/39 | 1 of 1 passed, 39/39 | fails the screen: the smaller model solves it |
+| singleline | v2 `couplers` | pick wagons and their order behind the locomotive within each coupler's pull, revenue at least a target | 66.7% / 69.4% / 77.8% (bar met) | 2 of 2 passed, 39/39 | not run | fails the screen: the smaller model solves it |
+| singleline | v3 `twinning` | couple wagons on one dead-end track into twin units, revenue at least a target | 66.7% / 66.7% / 69.4% (bar met) | 2 of 2 passed, 39/39 | not run | fails the screen: the smaller model solves it |
+| clearing | v1 `liquidity` | settle payment bundles through one account in an order of the program's choice so that at least K settle | 63.9% / 63.9% / 63.9% (bar met) | 2 of 2 passed, 39/39 | 1 of 1 passed, 39/39 | fails the screen: the smaller model solves it |
+| clearing | v2 `batches` | group payments into settlement batches (set-up plus longest member), total completion time at most T | 63.9% / 63.9% / 75.0% (bar met) | 2 of 2 passed, 39/39 | not run | fails the screen: the smaller model solves it |
+| clearing | v3 `hierarchy` | open a parent-closed set of accounts within a budget, value at least V | 33.3% / 50.0% / 69.4% (bar met) | not run | not run | pending (not yet gate-run) |
+
+The `sidings`/`liquidity` Opus solves came from the fixed Opus scaffold and were graded by the
+gate with the runner's agent step replaced (cost 0 in `gate.json`). A second `sidings` Opus solve
+was written but not graded, so it is not counted. Every attempt passed on the first grade (1 round).
+
+**Cost, public variants only:** USD 0.0763 for the 10 smaller-model attempts (singleline USD
+0.0508 over 6, clearing USD 0.0255 over 4). The Opus solves are not metered by the runner.
+
+The full private record, with every attempt's files, is in `onuri-lang/harness`
+(`bench-hidden/stage2/shape-b/screen-w1/`).
+
 ### Authoring a task (from the `minidb` template)
 
 1. The text: `pilot/tasks/<task>.md`. It requires the package (at least 4 files; 6 for the
