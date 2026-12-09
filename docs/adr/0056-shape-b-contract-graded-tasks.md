@@ -550,32 +550,42 @@ Decided by: the decision agent (for Lumina), on the coordinator's brief. Revised
 - **Item 3:** amendment 1's approach-report rule applies to wave-2 first redesigns again.
 - **Item 4:** only wrong outputs and timeouts of the naive reference count.
 
-## Amendment 7 (2026-12-10): the screen's smaller-model attempts count toward an exhausted slot's guard; a retired public slot moves to wave 2
+## Amendment 7 (2026-12-10): an exhausted slot is guarded before authoring; a retired public slot moves to wave 2
 
-Decided by: the decision agent (for Lumina), on the coordinator's brief.
+Decided by: the decision agent (for Lumina), on the coordinator's brief. Revised once after the judge's refutation (`debates/decisions/ADR-0056/amendment-7/judge.md@cacc890`).
 
 ### Why
 
-**The public slot `singleline` has used up its last redesign under amendment 5's screen.**
-- In every variant, the runner's smaller model passed both of its attempts.
-- Each variant had first met its blind naive bar.
+**The public slot `singleline` has used up its last redesign under amendment 5's screen.** Its screen record is summarised below. It is committed as the public screen record amendment 5 item 3 requires, and cited there as `document-id@commit` once committed.
 
-**The trouble with the rule as written.** Under amendment 3 item 1 (third version), the first variant in order that meets the Opus side is now authored in full, about a day of work plus a 6.6 review. Only then does it get its own guard of 3 attempts, where 3 of 3 passes retires it. With two passes already recorded under the same runner and model, that guard will very likely retire it after the authoring is spent.
+| Variant | Blind naive bar (limit failures, every language) | Smaller model (runner) | Opus |
+|---|---|---|---|
+| v1 | met (64–78% across variants) | passed 2 of 2 | passed 1 of 1; a second solve is running |
+| v2 | met | passed 2 of 2 | not run |
+| v3 | met | passed 2 of 2 | not run |
+
+**The trouble with the rule as written.** Under amendment 3 item 1 (third version), the first variant in order that meets the Opus side is authored in full, about a day of work plus a 6.6 review. Only then does it get its own guard of 3 attempts, where 3 of 3 passes retires it. If the guard runs after authoring, the authoring is spent whatever the guard decides.
 
 ### Decision
 
-1. **The screen's attempts count toward the exhausted slot's guard.**
-   - **What counts:** the attempts the screen already made on that variant. Each is a smaller-model attempt under the benchmark's runner (`guard.py` gate mode, amendment 4's fixed settings).
-   - **Before any authoring,** one more attempt runs, so that the guard has 3 attempts.
+1. **The exhausted slot's guard runs before authoring, with fresh attempts.**
+   - **Which variant:** the first in registered order that meets the Opus side. Opus solves run in that order until one variant does: v1's second solve first, then v2's and v3's if needed. That happens before any guard.
+   - **Three new attempts** on the chosen variant run through `guard.py`'s gate mode, with amendment 4's fixed settings. The screen's earlier attempts are not counted. Counting them would let one attempt decide, and would undo amendment 3's noise argument.
      - **3 of 3 pass:** the slot is retired to the candidates without authoring.
-     - **2 or fewer pass:** the variant is authored in full and stays in the set, as amendment 3 item 1 says.
-   - **The checker.** The screen grades with the draft's prototype checker, not an authored Rust checker. A lenient prototype could then retire a slot that would separate. That error costs one replacement slot. It never ends the shape, because only a probe ceiling is the fifth ceiling (amendment 3 item 1).
+     - **2 or fewer pass:** the variant is authored in full and stays in the set.
+   - **The time limit.** The guard runs under the Python limit the authored task would have: amendment 6 of ADR-0054's rule (3.44 × the largest recorded `S + 1000 × (C − S)`, on the grid), computed from the variant's intended Python reference (ADR-0054 decision 2), and stated in the text the guard's attempts see. That reference already exists in the variant's directory, and the gate's own 100 s is not used. If the limit cannot be computed, the guard runs under the gate's 100 s, and the record says that this looser limit biases toward retiring.
+   - **The checker.** The guard grades with the draft's prototype checker, not an authored Rust checker. A lenient prototype could retire a slot that would separate. That error costs one replacement slot and never ends the shape: only a probe ceiling is the fifth ceiling (amendment 3 item 1).
    - **This changes** amendment 3 item 1's exhausted-slot path, which authored first and guarded after.
-2. **A retired public slot moves to wave 2.** Wave 2 then gets one more public slot, a fresh one with two redesigns under amendment 5's direction and screen. The set's split stays 5 public and 3 hidden.
+   - **Cost:** 3 runner attempts, about USD 0.1–0.3.
+2. **A retired public slot is replaced in wave 2, once.**
+   - Each original public slot gets at most one automatic replacement: a fresh public slot in wave 2, with two redesigns under amendment 5's direction and screen. If the replacement is retired too, the case comes to the decision agent.
+   - **The cap of three slots at once** (amendment 3 item 1) counts the replacement as one of wave 2's slots. If wave 2 is full, the replacement waits for a free place.
+   - The set's split stays 5 public and 3 hidden.
+   - **Cost:** one more slot's drafting, screen and authoring, about one to two days of agent work.
 
-**Why this option.** It saves a day of authoring and a review on a task its own evidence already points to retiring, and the guard still decides on 3 attempts. It is one rule, easy to revert.
+**Why this option.** It spends a day of authoring only on a variant that a fresh 3-attempt guard does not retire, and the guard keeps its 3-attempt threshold. It is one rule, easy to revert.
 
 ### To revert
 
 - An exhausted slot is authored first and guarded after, as amendment 3 item 1 says.
-- Wave 2 keeps its planned size.
+- **In flight:** a slot already retired under this amendment stays retired, and its replacement, if already being drafted, finishes as a wave-2 slot. Wave 2 otherwise keeps its planned size.
