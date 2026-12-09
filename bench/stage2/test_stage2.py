@@ -2347,6 +2347,8 @@ fn main() {
         for pid, keys in seen.items():
             bad = [k for k in keys if not (k in inside or self.allowed(k))]
             self.assertEqual(bad, [], f"process {pid} sees {bad}")
+
+
 # ---------------------------------------------------------------- the gate mode (ADR-0056 amendment 4 item 1)
 
 GATE_LIMITS_PARA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shape-b", "design", "gate", "limits-para.md")
@@ -2552,6 +2554,26 @@ class GateDraft(unittest.TestCase):
         self.assertEqual((fin["final_ok"], fin["final_failure_kind"]), (False, "wrong_output"))
         self.assertEqual(fin["first_try"]["error"], f"case 0: {cap}")
         self.assertEqual(fin["final"]["error"], f"case 0: {cap}")
+
+    def test_a_long_crash_message_is_the_programs_crash(self):
+        # R1: an error at pilot's cap, of the worst characters to escape, is still a grade (the
+        # program's `crashed`, with feedback in a fix round), not a fault of the grader.
+        worst = "program: " + "\x01" * (sandbox.DRAFT_ERROR_MAX - 9)
+        run = fake_run_of(lambda i: worst)
+        out, err, code = sandbox.draft_grade(self.attempt, "/x", True, run=run)
+        g, why = sandbox.classify(out, err, code)
+        self.assertIsNone(why)
+        self.assertEqual((g["ok"], code), (False, 1))
+        self.assertEqual(sandbox.failure_kind(g, sandbox.parse_detail(err)), "crashed")
+        sandbox.run_draft_cases = run
+        fin = self.final()
+        self.assertEqual((fin["final_ok"], fin["final_failure_kind"]), (False, "crashed"))
+        # The backstop: a line past what the caps allow (a grader built without them) names why.
+        big = fake_run_of(lambda i: "program: " + "x" * 50000)
+        out, err, code = sandbox.draft_grade(self.attempt, "/x", True, run=big)
+        self.assertEqual(code, 3)
+        self.assertIn("past the", json.loads(out)["error"])
+        self.assertIn("its caps allow", json.loads(out)["error"])
 
     def test_a_held_visible_reply_names_no_fault_text(self):
         set_checker(self.attempt, "def check(inp, out):\n    raise RuntimeError('/home/operator/secret path')\n")

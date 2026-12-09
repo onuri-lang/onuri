@@ -1839,6 +1839,16 @@ DRAFT_INPUT_MAX = 256
 DRAFT_OUTPUT_MAX = 256
 # Words of an output a fix round's reply shows; the rest is named by its length.
 REPLY_WORDS = 64
+# `pilot::DRAFT_ERROR_MAX`: the most bytes of a case's error text a run line carries.
+DRAFT_ERROR_MAX = 1024
+
+
+def draft_run_bound(n):
+    """The most bytes a `pilot draft run` line of `n` cases can take: each case at most
+    DRAFT_OUTPUT_MAX words or a DRAFT_ERROR_MAX-byte error (and its length note), JSON-escaped
+    (6 bytes a byte at most). A backstop: pilot cuts both, so a longer line is not the grader's."""
+    per_case = max(DRAFT_OUTPUT_MAX * 12, 6 * (DRAFT_ERROR_MAX + 64)) + 128
+    return 4096 + n * per_case
 # Seconds the whole check step may take: this plus `gate_check.CASE_LIMIT_S` per case.
 CHECK_STEP_BASE_S = 120
 CHECK_CASE_S = 10
@@ -2065,12 +2075,20 @@ def draft_grade(attempt, sub, visible_only, run=None, check=None):
     visible, hidden = draft_cases(attempt)
     n = len(visible) + (0 if visible_only else len(hidden))
     runs = g.get("cases")
-    # Bounded by `pilot draft run` (S1): a run line past this, or an output past the cap, is not
-    # the grader's.
-    if len(out) > 4096 + n * (DRAFT_OUTPUT_MAX * 12 + 8192) or not isinstance(runs, list) or len(runs) != n or not all(
-            isinstance(r, dict) and ((isinstance(r.get("output"), list) and len(r["output"]) <= DRAFT_OUTPUT_MAX)
-                                     or isinstance(r.get("error"), str)) for r in runs):
+    # Bounded by `pilot draft run` (S1, R1): a run line past `draft_run_bound`, or a case past the
+    # caps, is not the grader's (a grader built without them).
+    if len(out) > draft_run_bound(n):
+        why = f"the draft run's line is {len(out)} bytes, past the {draft_run_bound(n)} its caps allow"
+    elif not isinstance(runs, list) or len(runs) != n:
         why = f"the draft run gave {len(runs) if isinstance(runs, list) else 'no'} case results for {n} cases"
+    elif not all(isinstance(r, dict) and ((isinstance(r.get("output"), list) and len(r["output"]) <= DRAFT_OUTPUT_MAX)
+                                          or (isinstance(r.get("error"), str) and len(r["error"]) <= DRAFT_ERROR_MAX + 64))
+                 for r in runs):
+        why = (f"a case result of the draft run is malformed or past the caps ({DRAFT_OUTPUT_MAX} output words, "
+               f"{DRAFT_ERROR_MAX} error bytes)")
+    else:
+        why = None
+    if why:
         line = dict(head, compiled=True, ok=False, error=f"the grader failed: {why}", harness_error=True)
         return json.dumps(line), json.dumps({"detail": why, "harness_error": True}), 3
     return draft_lines(attempt, runs, visible_only, g.get("flags") or [], check)

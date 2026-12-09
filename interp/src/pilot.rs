@@ -3774,6 +3774,11 @@ pub const DRAFT_CASES_MAGIC: &str = "onuri-draft-cases 1";
 /// check step or the agent's reply (security review of #278, S1).
 pub const DRAFT_OUTPUT_MAX: usize = 256;
 
+/// The most bytes of a draft case's error text that leave the grader (the program's own stderr
+/// tail can be 1 MiB). Cut here, so the run line's size never depends on the program and a long
+/// message stays the program's failure (security re-review of #278, R1).
+pub const DRAFT_ERROR_MAX: usize = 1024;
+
 /// Register the draft whose task text is `text` as [`DRAFT_TASK`], so its prompt and its limits
 /// are a registered task's. `Err` if its limits paragraph does not read.
 pub fn register_draft(text: String) -> Result<(), String> {
@@ -3912,7 +3917,17 @@ fn run_draft_python(sub: &[(String, String)], cs: &[Vec<u32>]) -> DraftRun {
                 break;
             }
             Err(e) => {
+                // The kind is read from the whole text, then the text is cut.
                 let kind = Failure::of_error(&e);
+                let e = if e.len() > DRAFT_ERROR_MAX {
+                    format!(
+                        "{} ... ({} bytes)",
+                        &e[..e.floor_char_boundary(DRAFT_ERROR_MAX)],
+                        e.len()
+                    )
+                } else {
+                    e
+                };
                 run.cases.push(DraftCase::Failed(e, kind));
             }
             Ok(r) if r.output.len() > DRAFT_OUTPUT_MAX => run.cases.push(DraftCase::Failed(

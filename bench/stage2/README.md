@@ -515,7 +515,7 @@ directory of exactly three files:
 | File | What it is |
 |---|---|
 | `TASK.md` | the task text only. `pilot draft prompt` puts the benchmark's prompt around it exactly as for a registered task: the language notes, the text between rules, and the agentic ending. The text states ADR-0054's shared limits paragraph with the gate's limits, Rust 5 s, Python 100 s and TypeScript 200 s (`shape-b/design/gate/limits-para.md`); `pilot` checks it word for word |
-| `cases.json` | `{"visible": [[u32, ...], ...], "hidden": [...]}`, each input at most 256 words |
+| `cases.json` | `{"visible": [[u32, ...], ...], "hidden": [...]}`, each input at most 256 words. A case's **output is limited to 256 words** (`pilot::DRAFT_OUTPUT_MAX`): a longer one is the program's `wrong_output`, decided inside `pilot`, and only its length leaves the grader. A case's error text is cut to 1,024 bytes there too (`DRAFT_ERROR_MAX`) |
 | `checker.pyz` | the prototype checker: a zip with a top-level module `checker` (`checker.py` or `checker.pyc`) defining `check(case_input, output)`. Both arguments are lists of u32 words. It returns `None`, `True` or `(True, _)` for a valid output, and a reason `str`, `False` or `(False, reason)` for an invalid one. Anything else it returns, any exception, and a check past 10 s are **checker faults** (`gate_check.py`) |
 
 **Fixed settings, the same for every draft** (`guard.gate_settings`, recorded in `gate.json`

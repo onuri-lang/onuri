@@ -2,7 +2,9 @@
 //! prompt is exactly the prompt a registered task with the same text gets, and its cases run as a
 //! Python grade runs them, with no output checked.
 
-use onuri_interp::pilot::{DRAFT_CASES_MAGIC, DRAFT_OUTPUT_MAX, parse_draft_cases};
+use onuri_interp::pilot::{
+    DRAFT_CASES_MAGIC, DRAFT_ERROR_MAX, DRAFT_OUTPUT_MAX, parse_draft_cases,
+};
 
 const PILOT: &str = env!("CARGO_BIN_EXE_pilot");
 
@@ -194,5 +196,56 @@ fn an_output_past_the_cap_is_wrong_and_never_leaves_the_grader() {
         &stdout[..stdout.len().min(500)]
     );
     assert!(stdout.len() < 16 << 10, "{} bytes", stdout.len());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Security re-review of #278, R1: a crash with a long message stays the program's `crashed`;
+/// its text is cut in the grader, so the line's size never depends on the program.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_long_error_is_cut_and_stays_the_programs() {
+    let d = tmp("longerr");
+    std::fs::write(d.join("TASK.md"), "Crash.\n").unwrap();
+    std::fs::write(d.join("cases.txt"), format!("{DRAFT_CASES_MAGIC}\n1\n2\n")).unwrap();
+    std::fs::write(
+        d.join("main.py"),
+        "import host\nraise RuntimeError('\"\\\\' * 50000)\n",
+    )
+    .unwrap();
+    let out = std::process::Command::new(PILOT)
+        .args(["draft", "run"])
+        .arg(d.join("TASK.md"))
+        .arg("python")
+        .arg(d.join("main.py"))
+        .arg(d.join("cases.txt"))
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    if out.status.code() == Some(2) && stderr.contains("cannot isolate native runs") {
+        eprintln!("skipped: {stderr}");
+        let _ = std::fs::remove_dir_all(&d);
+        return;
+    }
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        stdout.matches("\"failure\": \"crashed\"").count(),
+        2,
+        "{}",
+        &stdout[..stdout.len().min(300)]
+    );
+    assert!(
+        stdout.contains(" bytes)\""),
+        "{}",
+        &stdout[..stdout.len().min(300)]
+    );
+    // Two cases, each at most DRAFT_ERROR_MAX bytes of error, escaped.
+    assert!(
+        stdout.len() < 2 * 6 * (DRAFT_ERROR_MAX + 64) + 4096,
+        "{} bytes",
+        stdout.len()
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
