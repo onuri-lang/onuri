@@ -2108,5 +2108,99 @@ class HostNets(unittest.TestCase):
             self.assertIsInstance(scope["load_before"], float)
 
 
+# A probe run in the agent's view: every variable it can see, its own and every process's
+# (`/proc/*/environ`, PID 1 is bwrap) whose environment it can read.
+ENV_PROBE = r"""
+import json, os
+seen = {"self": sorted(os.environ)}
+for pid in os.listdir("/proc"):
+    if pid.isdigit():
+        try:
+            data = open(f"/proc/{pid}/environ", "rb").read()
+        except OSError:
+            continue
+        seen[pid] = sorted({e.split(b"=", 1)[0].decode(errors="replace") for e in data.split(b"\0") if e})
+print(json.dumps(seen))
+"""
+
+
+class AgentEnvironment(unittest.TestCase):
+    """Security review of #278, S3: nothing of the runner's environment outside `HOST_ENV_ALLOW`
+    reaches a sandbox, not even bwrap's own (`/proc/1/environ`)."""
+
+    CANARIES = {"GH_TOKEN": "canary-gh", "ANTHROPIC_API_KEY": "canary-api", "CLAUDE_CODE_OAUTH_TOKEN": "canary-tok",
+                "SOME_SESSION_TOKEN": "canary-session", "HOME": os.environ.get("HOME", "/home/x")}
+
+    def setUp(self):
+        self.saved = {k: os.environ.get(k) for k in self.CANARIES}
+        os.environ.update(self.CANARIES)
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def allowed(self, k):
+        return k in sandbox.HOST_ENV_ALLOW or k.startswith(sandbox.HOST_ENV_ALLOW_PREFIX)
+
+    def test_host_env_is_an_allowlist(self):
+        env = sandbox.host_env()
+        for k in self.CANARIES:
+            self.assertNotIn(k, env)
+        self.assertTrue(all(self.allowed(k) for k in env), sorted(env))
+        self.assertIn("PATH", env)
+
+    @unittest.skipUnless(shutil.which("bwrap") and os.environ.get("ONURI_SANDBOX_TESTS"),
+                         "set ONURI_SANDBOX_TESTS=1 (needs bwrap; with ONURI_SCOPE_TESTS=1 also through systemd-run)")
+    def test_the_agent_view_sees_no_variable_outside_the_allowlist(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-env-", dir=os.environ.get("ONURI_SANDBOX_TMP"))
+        self.addCleanup(shutil.rmtree, tmp)
+        attempt = os.path.join(tmp, "att")
+        for d in ("work/solution", "work/.grade", "tools", "replies"):
+            os.makedirs(os.path.join(attempt, d))
+        # The sandbox's own variables (`base_args`, bwrap's PWD), and the allowlist for bwrap's.
+        inside = {"PATH", "HOME", "LANG", "TMPDIR", "PWD"}  # PWD: bwrap's --chdir
+        runs = [sandbox.agent_view(attempt) + ["/usr/bin/python3", "-I", "-c", ENV_PROBE]]
+        if os.environ.get("ONURI_SCOPE_TESTS"):
+            # As `agent` runs it: in the agent's cgroup scope (systemd-run, the scope's wrapper).
+            runs.append(sandbox.scoped(runs[0], os.path.join(tmp, "scope.json"), sandbox.AGENT_MEMORY,
+                                       sandbox.AGENT_TASKS))
+        for cmd in runs:
+            p = subprocess.run(cmd, capture_output=True, text=True, env=sandbox.host_env())
+            self.assertEqual(p.returncode, 0, p.stderr)
+            seen = json.loads(p.stdout.strip().splitlines()[-1])
+            self.assertIn("1", seen, "bwrap's /proc/1/environ was read")
+            for pid, keys in seen.items():
+                bad = [k for k in keys if not (k in inside or self.allowed(k))]
+                self.assertEqual(bad, [], f"process {pid} sees {bad}")
+            self.assertEqual(seen["self"], sorted(inside))
+            # The control: the same probe given the runner's whole environment sees the canaries,
+            # so the probe reads what it should.
+            p = subprocess.run(sandbox.agent_view(attempt) + ["/usr/bin/python3", "-I", "-c", ENV_PROBE],
+                               capture_output=True, text=True, env=dict(os.environ))
+            self.assertIn("GH_TOKEN", json.loads(p.stdout.strip().splitlines()[-1])["1"])
+
+    @unittest.skipUnless(shutil.which("bwrap") and os.environ.get("ONURI_SCOPE_TESTS"),
+                         "set ONURI_SCOPE_TESTS=1 (bwrap, systemd user scope)")
+    def test_the_grading_view_sees_no_variable_outside_the_allowlist(self):
+        # Where the grader and every case run: under the grade's host nets, as `run_grader_as`.
+        tmp = tempfile.mkdtemp(prefix="stage2-env-g-", dir=sandbox.short_tmp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        sub = os.path.join(tmp, "sub")
+        os.makedirs(sub)
+        work = os.path.join(tmp, "w")
+        os.makedirs(work)
+        cmd = sandbox.grading_command("/bin/true", sub, ["/usr/bin/python3", "-I", "-c", ENV_PROBE], work)
+        p = subprocess.run(cmd, capture_output=True, text=True, env=sandbox.host_env())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        seen = json.loads(p.stdout.strip().splitlines()[-1])
+        inside = {"PATH", "HOME", "LANG", "TMPDIR", "PWD"}
+        for pid, keys in seen.items():
+            bad = [k for k in keys if not (k in inside or self.allowed(k))]
+            self.assertEqual(bad, [], f"process {pid} sees {bad}")
+
+
 if __name__ == "__main__":
     unittest.main()

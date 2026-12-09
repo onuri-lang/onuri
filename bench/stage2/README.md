@@ -120,6 +120,19 @@ sub-agents, no slash commands).
   `CLAUDE_CODE_OAUTH_TOKEN` or `--token-file`, never from or into a command line: it reaches
   the sandbox through a pipe as the read-only file `/opt/secret/token`, is removed from the
   environment bwrap itself gets, and the launcher puts it in the environment of `claude` alone.
+- **The runner's environment stays outside (security review of #278, S3).** Every view starts
+  with `--clearenv` and sets its own `PATH`, `HOME`, `LANG` and `TMPDIR`. But bwrap itself is the
+  sandbox's PID 1, and the agent can read its `/proc/1/environ`; so can `systemd-run`'s scope
+  wrapper around it.
+  - So bwrap, `systemd-run` and `unshare` get only an allowlist (`sandbox.HOST_ENV_ALLOW`):
+    `PATH`, `LANG`, `LANGUAGE`, `LC_*`, `TERM`, and the `XDG_RUNTIME_DIR` and
+    `DBUS_SESSION_BUS_ADDRESS` that `systemd-run --user` needs.
+  - The scope wrapper also drops systemd's own unit variables.
+  - Before this, only the token was removed: an API key, `GH_TOKEN` or a session token in the
+    operator's shell was readable from the agent view.
+  - `test_stage2.AgentEnvironment` checks this. A probe in the agent view, through the agent's
+    scope too, and in the grading view reads every `/proc/*/environ` it can and finds no variable
+    outside the allowlist. Its control finds the canaries when bwrap gets the whole environment.
   `agent.json` is written with the token replaced by `<token>` wherever it appears.
   **The agent can still read its own token** (the file, or its process's environment): the
   isolation keeps it from sending it anywhere but the API, but a run's token must be treated as

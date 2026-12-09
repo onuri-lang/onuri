@@ -210,10 +210,23 @@ def short_tmp():
     return "/tmp"
 
 
+# The only variables of the runner's environment that reach a sandbox's own processes. Inside,
+# every view starts with `--clearenv` and gets PATH, HOME, LANG and TMPDIR of its own; but bwrap
+# itself (the sandbox's PID 1, whose `/proc/1/environ` the agent can read) and `systemd-run` /
+# `unshare` around it are started with this. An allowlist, not a denylist: the operator's shell
+# may hold other tokens (an API key, `GH_TOKEN`, a session's own), which the agent, running Bash
+# under `bypassPermissions` with a proxy to `api.anthropic.com`, must never see (security review
+# of #278, S3). `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` are what `systemd-run --user`
+# needs to reach the user manager.
+HOST_ENV_ALLOW = ("PATH", "LANG", "LANGUAGE", "TERM", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+HOST_ENV_ALLOW_PREFIX = ("LC_",)
+
+
 def host_env():
-    """The environment for bwrap itself: without the token (the sandbox's PID 1 is a bwrap
-    process, whose environment the sandbox could read)."""
-    return {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_OAUTH_TOKEN"}
+    """The environment for bwrap and the commands around it (`HOST_ENV_ALLOW`): never the token,
+    nor anything else of the runner's environment."""
+    return {k: v for k, v in os.environ.items()
+            if k in HOST_ENV_ALLOW or k.startswith(HOST_ENV_ALLOW_PREFIX)}
 
 
 # ---------------------------------------------------------------- bubblewrap command lines
@@ -342,7 +355,10 @@ start = {"cgroup": cg, "keeper": keeper.pid,
          "limits": {k: read(k) for k in ("memory.max", "memory.swap.max", "pids.max")}}
 with open(report + ".start", "w") as f:
     json.dump(start, f)
-code = subprocess.run(cmd, close_fds=False).returncode
+# systemd's own variables of the scope unit stay out of the command (`host_env`'s allowlist).
+env = {k: v for k, v in os.environ.items()
+       if k not in ("INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_EXEC_PID", "MANAGERPID", "NOTIFY_SOCKET")}
+code = subprocess.run(cmd, close_fds=False, env=env).returncode
 events = dict(l.split() for l in read("memory.events").splitlines() if len(l.split()) == 2)
 with open(report, "w") as f:
     json.dump(dict(start, code=code, memory_events=events, peak=read("memory.peak")), f)
