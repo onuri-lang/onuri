@@ -497,38 +497,52 @@ Decided by: the decision agent (for Lumina), on the coordinator's brief.
 - **Item 4:** wave 2 as amendment 3 planned it.
 - **Item 5:** it records only.
 
-## Amendment 6 (2026-12-10): references of amendment-5 tasks have no line minimum; three readings
+## Amendment 6 (2026-12-10): reference size, designs, textbook methods and naive failures for tasks under amendment 5's direction
 
-Decided by: the decision agent (for Lumina), on the coordinator's brief, from questions raised while authoring under amendment 5. Task-specific records are kept with each task: in the harness for hidden tasks (ADR-0008 decision 2).
+Decided by: the decision agent (for Lumina), on the coordinator's brief. Revised once after the judge's refutation (`debates/decisions/ADR-0056/amendment-6/judge.md@9ffebef`). These are rules for the class from now on.
 
 ### Why
 
-**The rule.** Decision 6 extended ADR-0055 amendment 1's rule to shape B: references of at least 500 code lines, at least 6 files, and no padding (`interp/tests/stage2.rs`, `MIN_LINES_SHAPE_A`). The rule's purpose was comparable load.
+**The rule.** Decision 6 extended ADR-0055 amendment 1's rule to shape B: references of at least 500 code lines, at least 6 files, and no padding (`interp/tests/stage2.rs`, `MIN_LINES_SHAPE_A`).
 
-**The conflict.** Amendment 5 asks for a compact polynomial insight, so its references are short by design. A line minimum then invites padding, which decision 6 forbids. ADR-0053 already found that size was not load.
+**Its purposes** (ADR-0020, ADR-0055 amendment 1):
+- comparable load across the set;
+- through that, a fair 4c. Tasks of very different volume weigh languages differently.
+
+**The conflict.** Amendment 5 asks for a compact polynomial insight, so its references are short by design. A line minimum then invites the padding that decision 6 forbids. ADR-0053 found that size alone was not load.
 
 ### Decision
 
-1. **Tasks authored under amendment 5's direction have no line minimum.**
-   - They keep the 6-file rule and the ban on padding.
-   - Reviewers check that the references are written naturally.
-   - The test gets a list of such tasks, exempt from the line count.
-   - Other tasks keep their minimum: 600 lines, or 500 for shape A and for shape B tasks not under amendment 5.
-   - **Why this option.** It is one rule for one class, so it is the most revertible choice that removes the conflict for every slot. A per-task exception would repeat for each slot. A lower floor would be tuned to whatever sizes were seen.
-2. **"Materially different designs" (decision 6), read by its purpose.** The purpose is that the checker is not tuned to one design's outputs.
-   - Two references that share an insight meet it if their outputs differ on at least 10% of the hidden cases that have more than one valid output.
-   - If they do not, a further reference is added that chooses differently among valid outputs (another tie-break or order), and the checker must accept it.
+1. **The class has no line minimum, and the cost of that is recorded** (option (a) of the judge's cure).
+   - **Its size:** up to 6 of the 8 shape-B build tasks.
+   - **The direction of the risk:** shorter tasks carry less volume, the load on which a new language is most likely to lose. So the risk runs in Onuri's favour for 4c.
+   - **The costs, recorded:**
+     - an entry on ADR-0054's published bias list: "amendment-5 tasks are exempt from the reference size rule; the risk is in Onuri's favour";
+     - the run's record gives each public task's reference sizes, and an aggregate (the median and the range) for the hidden ones;
+     - a secondary 4c figure, fixed now: 4c computed over the tasks whose references meet the size rule they would otherwise have (500 code lines). It gates nothing and is reported beside 4c.
+   - **Files:** the class follows ADR-0010's package rule (at least 4 files), not ADR-0020's 6. No further file count applies.
+   - **What stays:** the ban on padding. Reviewers check that the references are written naturally.
+   - **The tests:**
+     - `interp/tests/stage2.rs` gets an exemption list that names **public** tasks only;
+     - hidden tasks are exempted in the harness's own test.
+   - **Why (a) and not (b), a floor from an independent benchmark.** No such benchmark exists for this class, and any floor chosen now would be tuned to sizes already seen. (a) is the most revertible: one rule, plus records that cost nothing to keep.
+2. **Designs: a direct check of the checker against valid alternatives.** This replaces the reading of "materially different designs".
+   - **Before authoring is accepted,** the task's record states a perturbation procedure: the changes to a valid output that the contract allows, such as another tie-break, another order among equal items, or a symmetry of the instance.
+   - **For every hidden case where the procedure yields a different output,** it is applied to a reference output. Each alternative is confirmed valid by the independent checker or the brute force, and the authored checker must accept every confirmed one.
+   - **A case where it yields none** needs no alternative.
    - The independent checker's cross-check and the corrupted-output fuzz stay required.
-3. **A solver's approach report that names a textbook method, after the screen has passed.**
-   - Amendment 1's rule that a draft counts as new only if neither solver names one applied to the first redesign's direction. Amendment 5 replaced the acceptance test for the last redesign with the screen.
-   - When the screen has passed, the measured result governs, not the method's name.
-   - The task's record notes whether the direction's "no textbook method" aim was met. The set's probe measures the task as it is.
-4. **A naive reference that crashes on a stated limit counts as a failure.** A memoised naive search that exhausts the memory, heap or stack limit the texts state counts as failing that case. That is the same rule amendment 5 sets for counted failures. The bar asks whether naive search is feasible under the stated limits.
-   - A crash for any other reason (a bug, a harness fault) does not count.
+3. **A named textbook method no longer uses up a redesign.** For every slot gated by amendment 5's screen, wave-2 first redesigns included, the screen's result alone decides acceptance. Amendment 1's rule (a draft counts as new only if neither solver names a textbook method) does not apply to such slots. The task's record notes whether the direction's "no textbook method" aim was met. The set's probe measures the task as it is.
+4. **The naive reference's counted failures.**
+   - **What counts:** a timeout, or a failure on a stated memory, heap or stack limit, under the gate's native limits.
+   - **What does not count:** any other crash.
+   - **The reference must be correct** on every case it finishes. A wrong output means the reference is defective and must be fixed before it counts.
+   - **Stack failures:**
+     - the stated stack limit is the 8 MiB main-thread stack for Rust and Python, and Node.js's own limit for TypeScript (amendment 2 of ADR-0054);
+     - a Python naive reference raises its recursion limit (for example `sys.setrecursionlimit(10**6)`) or is iterative, because Python's default recursion limit is not a stated limit, and a `RecursionError` at the default does not count.
 
 ### To revert
 
-- **Item 1:** amendment-5 tasks need 500 code lines again.
-- **Item 2:** a second design must differ in method, as decision 6's wording stands.
-- **Item 3:** a named textbook method sends the slot to the decision agent.
+- **Item 1:** the class needs 500 code lines and 6 files again. The bias-list entry and the secondary 4c figure may stay, as records.
+- **Item 2:** the earlier rule of two materially different designs.
+- **Item 3:** amendment 1's approach-report rule applies to wave-2 first redesigns again.
 - **Item 4:** only wrong outputs and timeouts of the naive reference count.
