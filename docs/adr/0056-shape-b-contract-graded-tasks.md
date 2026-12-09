@@ -423,3 +423,62 @@ On `nandkv`, the gate's Haiku failed where the benchmark's passed 2 of 3, which 
 - **Item 3:** amendment 1's redesign direction applies at once.
 - **Item 4:** wave 2 proceeds without waiting.
 - **Item 5:** it records only, and needs no revert.
+
+## Amendment 5 (2026-12-10): the runner re-gate, the direction of the last redesigns, and a pre-registered screen
+
+Decided by: the decision agent (for Lumina), on the coordinator's brief. The idea round of amendment 4 item 3 was held: three fresh `opus` agents, each given the same brief without the others' answers. The idea agents advised; the decision agent decides (ADR-0044 decision 3). The public drafts are `singleline` and `clearing`. Everything about the hidden slot is in the harness (ADR-0008 decision 2).
+
+### The runner re-gate
+
+- **The run:** `main@bbbab93`, `guard.py gate --sequential`, with the fixed settings (the smaller model, Python, 5 rounds).
+- **`singleline` and `clearing`:** both runner attempts passed every hidden case, each in minutes, for a few cents.
+- **The hidden slot:** its record and its Opus-floor solve are in the harness.
+- **Reading.** H1, the instrument, did not hold for these drafts. H2 did: under the benchmark's own runner the smaller model solves them quickly, by exhaustive search over cases small enough to make that correct. Under the same runner, the two authored tasks of the mini guard took long attempts and produced failures (amendment 3).
+
+### Decision
+
+1. **The direction of each slot's last redesign: large state spaces, a non-textbook polynomial insight, greedy traps.** All three idea agents converged on it.
+   - **Size by the search space, not by the solution's cost.**
+     - Each hidden case's state space is at least 2^40, so exhaustive search cannot finish in any language.
+     - The intended solution is polynomial of low degree (at most about O(n^3) with small constants).
+     - It, and every plausible correct design, stays at most 1.6·10^8 Onuri steps per grade (decision 5's 10× rule).
+     - The gap between naive and intended is super-polynomial, so the naive form fails in every language, not only in Onuri.
+   - **Hidden cases where search and greedy fail:**
+     - instances built so that an early greedy choice is a trap;
+     - where the contract asks for an optimum, a certificate the checker verifies;
+     - where an instance can be infeasible, a compact certificate of impossibility in the task's own terms.
+   - **The insight comes from the problem's own structure.** No scale or wording points at a textbook method or a known dual: the earlier ceilings show the smaller model recalls those.
+   - **Why it should separate.** The only failures the smaller model has shown under the benchmark's runner are exactly these: a greedy planner that is wrong on some cases, and a rule no visible case checked, on tasks too large for naive search. Every draft without those features fell to search.
+   - **It is still a bet on thin evidence:** 6 attempts on 2 tasks. The gate below measures it per draft.
+2. **Mechanical checks before any gate run,** in a committed script per draft:
+   - the state space of every hidden case;
+   - a reference naive search, run natively under a timeout, fails on at least 30% of the hidden cases in every native language;
+   - the intended solution and one plain, untuned correct design, ported to Onuri, each fit 1.6·10^8 steps for the whole grade.
+3. **A pre-registered screen of variants per slot.**
+   - **Registered before any gate run** (in the harness for the hidden slot, in the public record for the others): K = 3 variant drafts per slot, in a fixed order.
+   - **Frozen settings:**
+     - the gate settings are amendment 4's fixed ones;
+     - each variant's text, checker and hidden cases are hashed before its first gate run;
+     - any edit after a gate run makes a new variant within K.
+   - **Both sides gated per variant:**
+     - the runner's smaller model, up to 3 attempts, must fail at least 2;
+     - Opus, 3 solves, must pass at least 2;
+     - the smaller model's failures count only if the checker rejected a wrong answer, not a spec ambiguity, a checker fault or a spent step pool.
+   - **Selection.** The first variant in the registered order that passes is taken, not the one with the largest gap. It is then gated again with 3 fresh attempts per model, under the same rule, before it is accepted. That corrects for having picked it from several.
+   - **What counts as the slot's last redesign:** the accepted variant. If none of the K variants passes, the redesign is spent, and the slot follows amendment 3's exhausted-slot path.
+   - **Records.** Every variant screened, with its result, is logged, including the discarded ones: public slots in the public record, the hidden slot in the harness.
+   - **Why it stays honest.** The count and order are fixed before results, and the settings and cases are frozen. The pick is by order, not by outcome, and a confirmation run on fresh attempts decides. Amendment 4's bound on gate settings still applies.
+4. **Wave 2 starts once the three slots have their accepted variants or have gone the exhausted way.** It uses the same direction and screen from its first draft. Wave 2's drafts are first drafts, so each wave-2 slot keeps two redesigns, each a screen of K = 3.
+5. **The 4b outlook is unchanged** (amendment 3's table). The risk that shape B yields fewer than eight tasks remains, under decision 4 as amended.
+
+**Cost:**
+- Each variant's gate is a few cents for the smaller model and three Opus solves.
+- A screen of 3 variants plus a confirmation is about USD 1–3 per slot, before authoring.
+- The main cost is drafting: three drafts per slot instead of one.
+
+### To revert
+
+- **Item 1:** amendment 1's direction.
+- **Items 2 and 3:** one draft per redesign, gated by amendment 4's rule (one or two smaller-model attempts, the Opus floor), with no mechanical checks.
+- **Item 4:** wave 2 as amendment 3 planned it.
+- **Item 5:** it records only.
