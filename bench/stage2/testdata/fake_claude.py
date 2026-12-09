@@ -7,7 +7,10 @@ events like `claude -p --output-format stream-json`, then does what the task's `
 - spoof: a tool call, then "the agent's command" writes a result with an API error status into
   Claude Code's own stdout and kills it (review round 3 of PR #224);
 - noisy: invalid UTF-8, a line longer than the runner keeps, and the token on stderr, then a
-  normal result (review round 4 of PR #224)."""
+  normal result (review round 4 of PR #224);
+- environ: writes /work/environ.json, every variable name of every process it can read
+  (`/proc/*/environ`, PID 1 is bwrap), and whether a `canary-` value is anywhere among them, then
+  a normal result (#281, N1)."""
 import json
 import os
 import signal
@@ -35,6 +38,19 @@ if mode == "noisy":
     tok = open("/opt/secret/token").read().strip()
     sys.stderr.write(f"line one\nthe token is {tok}\n")
     sys.stderr.flush()
+if mode == "environ":
+    seen, canary = {"self": sorted(os.environ)}, []
+    for pid in os.listdir("/proc"):
+        if pid.isdigit():
+            try:
+                data = open(f"/proc/{pid}/environ", "rb").read()
+            except OSError:
+                continue
+            seen[pid] = sorted({e.split(b"=", 1)[0].decode(errors="replace") for e in data.split(b"\0") if e})
+            if b"canary-" in data:
+                canary.append(pid)
+    with open("/work/environ.json", "w") as f:
+        json.dump({"seen": seen, "canary": canary}, f)
 if mode == "spoof":
     with open(f"/proc/{os.getpid()}/fd/1", "w") as f:
         f.write(json.dumps({"type": "result", "subtype": "success", "is_error": True, "api_error_status": 429}) + "\n")

@@ -218,15 +218,25 @@ def short_tmp():
 # under `bypassPermissions` with a proxy to `api.anthropic.com`, must never see (security review
 # of #278, S3). `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` are what `systemd-run --user`
 # needs to reach the user manager.
-HOST_ENV_ALLOW = ("PATH", "LANG", "LANGUAGE", "TERM", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
-HOST_ENV_ALLOW_PREFIX = ("LC_",)
+#
+# Exact names only, no prefix (#281, N2): none of these tools needs a locale or a terminal (the
+# views set LANG themselves).
+HOST_ENV_ALLOW = ("PATH", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+ENV = "/usr/bin/env"
 
 
 def host_env():
     """The environment for bwrap and the commands around it (`HOST_ENV_ALLOW`): never the token,
     nor anything else of the runner's environment."""
-    return {k: v for k, v in os.environ.items()
-            if k in HOST_ENV_ALLOW or k.startswith(HOST_ENV_ALLOW_PREFIX)}
+    return {k: v for k, v in os.environ.items() if k in HOST_ENV_ALLOW}
+
+
+def launch_prefix():
+    """`env -i` and the allowlist (`host_env`): the start of every command line that starts a
+    sandbox or the scope around one (`base_args`, `scoped`). The allowlist does not depend on
+    each caller passing `env=host_env()` (#281, N1): whatever environment the runner starts the
+    line with, bwrap (the sandbox's PID 1), `systemd-run` and `unshare` get only this."""
+    return [ENV, "-i"] + [f"{k}={v}" for k, v in sorted(host_env().items())]
 
 
 # ---------------------------------------------------------------- bubblewrap command lines
@@ -238,7 +248,7 @@ def base_args(share_net=False, grading=None):
     place of unsized tmpfs mounts, and `/dev` read-only (ADR-0054 decision 2, net 3)."""
     if not shutil.which("bwrap"):
         die("bubblewrap (`bwrap`) is not installed; see ADR-0010's fallback without isolation")
-    a = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv"]
+    a = launch_prefix() + ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv"]
     if share_net:
         # Only `selftest` asks for this, to show that the check catches it.
         a.append("--share-net")
@@ -388,7 +398,7 @@ AGENT_SCOPE_FILE = "agent.scope.json"
 def scoped(cmd, report, memory, tasks):
     """`cmd` in a cgroup scope of its own (`systemd-run --user --scope`), its counters to `report`
     (`SCOPE_WRAPPER`)."""
-    scope = ["systemd-run", "--user", "--scope", "-q", "--collect",
+    scope = launch_prefix() + ["systemd-run", "--user", "--scope", "-q", "--collect",
              "-p", f"MemoryMax={memory}", "-p", "MemorySwapMax=0", "-p", f"TasksMax={tasks}"]
     return scope + ["--", "/usr/bin/python3", "-I", "-c", SCOPE_WRAPPER, report] + list(cmd)
 
@@ -406,7 +416,8 @@ def grading_command(grader, sub, args, workdir, extra=()):
     uid, gid = str(os.getuid()), str(os.getgid())
     view = grading_view(exec_only(grader, workdir), sub, (tmpd, homed), shim)
     # bwrap runs as root of the mount namespace below: give the sandbox the user's ids again.
-    view[1:1] = ["--uid", uid, "--gid", gid]
+    at = view.index("bwrap") + 1
+    view[at:at] = ["--uid", uid, "--gid", gid]
     inner = ["unshare", "--user", "--map-root-user", "--mount", "/bin/sh", "-c", SIZED_MOUNTS, tmpd, homed]
     inner += view + list(extra) + list(args)
     return scoped(inner, os.path.join(workdir, "scope.json"), SCOPE_MEMORY, SCOPE_TASKS)
