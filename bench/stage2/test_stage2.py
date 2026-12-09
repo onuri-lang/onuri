@@ -8,6 +8,7 @@ deadline: `grade_timed_out`) is never a failure of the language (ADR-0042 decisi
 import contextlib
 import io
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -1693,27 +1694,154 @@ class MiniGuard(unittest.TestCase):
         self.assertEqual(guard.parse_langs(None, False), ["python"])
         self.assertEqual(guard.parse_langs(None, True), ["onuri", "rust", "python", "ts"])
 
-    def test_only_shape_a_candidates(self):
+    def test_only_candidates_of_one_shape(self):
         tmp = tempfile.mkdtemp(prefix="stage2-reg-")
         try:
-            os.makedirs(os.path.join(tmp, "interp/src/stage2"))
+            os.makedirs(os.path.join(tmp, "interp/src/stage2/bnew"))
             with open(os.path.join(tmp, "interp/src/stage2/mod.rs"), "w") as f:
-                f.write('pub const NAMES: [&str; 3] = ["a", "old", "new"];\n'
-                        'pub const CANDIDATES: [&str; 2] = ["old", "new"];\n'
-                        'pub const SHAPE_A: [&str; 1] = [\n    "new", // "old",\n];\n')
+                f.write('pub mod bnew;\n'
+                        'pub const NAMES: [&str; 5] = ["a", "old", "new", "bnew", "b2"];\n'
+                        'pub const CANDIDATES: [&str; 4] = ["old", "new", "bnew", "b2"];\n'
+                        'pub const SHAPE_A: [&str; 1] = [\n    "new", // "old",\n];\n'
+                        'pub const SHAPE_B: [&str; 2] = [bnew::NAME, "b2"];\n')
+            with open(os.path.join(tmp, "interp/src/stage2/bnew/mod.rs"), "w") as f:
+                f.write('pub const NAME: &str = "bnew";\n')
             subprocess.run(["git", "init", "-q", tmp], check=True)
             git(tmp, "add", ".")
             rev = git(tmp, "commit", "-qm", "r")
             roots, revs = {"onuri": tmp}, {"onuri": rev}
-            self.assertEqual(guard.not_shape_a_candidates([("public", "new")], roots, revs), [])
-            # An active task, and a candidate of an earlier shape, are refused.
+            self.assertEqual(guard.mini_candidates([("public", "new")], roots, revs), ([], "A"))
+            # Shape B, an entry written as `<module>::NAME` included.
+            self.assertEqual(guard.registry_list(tmp, rev, "interp/src/stage2/mod.rs", "SHAPE_B"), ["bnew", "b2"])
+            self.assertEqual(guard.mini_candidates([("public", "bnew"), ("public", "b2")], roots, revs), ([], "B"))
+            # An active task, and a candidate of no shape, are refused.
             for n in ("a", "old"):
-                self.assertIn(f"public:{n} is not a shape-A candidate",
-                              guard.not_shape_a_candidates([("public", n)], roots, revs)[0])
+                problems, shape = guard.mini_candidates([("public", n)], roots, revs)
+                self.assertIn(f"public:{n} is not a shape-A or shape-B candidate", problems[0])
+                self.assertIsNone(shape)
+            # No mix of shapes.
+            problems, shape = guard.mini_candidates([("public", "new"), ("public", "bnew")], roots, revs)
+            self.assertIn("different shapes", problems[0])
+            self.assertIsNone(shape)
             self.assertTrue(any("hidden registry" in p for p in
-                                guard.not_shape_a_candidates([("hidden", "x")], roots, revs)))
+                                guard.mini_candidates([("hidden", "x")], roots, revs)[0]))
         finally:
             shutil.rmtree(tmp)
+
+    def test_a_registry_entry_it_cannot_read_stops_it(self):
+        tmp = tempfile.mkdtemp(prefix="stage2-reg-")
+        try:
+            os.makedirs(os.path.join(tmp, "interp/src/stage2"))
+            with open(os.path.join(tmp, "interp/src/stage2/mod.rs"), "w") as f:
+                f.write('pub const CANDIDATES: [&str; 1] = ["x"];\n'
+                        'pub const SHAPE_B: [&str; 2] = [gone::NAME, "x"];\n'
+                        'pub const SHAPE_A: [&str; 1] = [concat!("x", "y")];\n')
+            subprocess.run(["git", "init", "-q", tmp], check=True)
+            git(tmp, "add", ".")
+            rev = git(tmp, "commit", "-qm", "r")
+            # Never read as a shorter list: a module with no NAME, and any other expression, stop.
+            with self.assertRaisesRegex(RuntimeError, "gone::NAME"):
+                guard.registry_list(tmp, rev, "interp/src/stage2/mod.rs", "SHAPE_B")
+            with self.assertRaisesRegex(RuntimeError, "cannot read"):
+                guard.registry_list(tmp, rev, "interp/src/stage2/mod.rs", "SHAPE_A")
+        finally:
+            shutil.rmtree(tmp)
+
+    def registry_repo(self, files):
+        """A git repo with `files` {path under interp/src/stage2: text}; (root, rev)."""
+        tmp = tempfile.mkdtemp(prefix="stage2-reg-")
+        self.addCleanup(shutil.rmtree, tmp)
+        for rel, text in files.items():
+            path = os.path.join(tmp, "interp/src/stage2", rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+        subprocess.run(["git", "init", "-q", tmp], check=True)
+        git(tmp, "add", ".")
+        return tmp, git(tmp, "commit", "-qm", "r")
+
+    def cands(self, files, *names):
+        root, rev = self.registry_repo(files)
+        return guard.mini_candidates([("public", n) for n in names], {"onuri": root}, {"onuri": rev})
+
+    MOD = "interp/src/stage2/mod.rs"
+
+    def test_only_the_sole_top_level_definition_is_read(self):
+        """Security review of #272: the guard reads a list or a NAME only where it is the file's
+        sole, top-level, unconditional definition, so it cannot read a decoy the compiler drops."""
+        good = ('pub const CANDIDATES: [&str; 1] = ["nandkv"];\n'
+                'pub const SHAPE_B: [&str; 1] = [nandkv::NAME];\n')
+        name = {"nandkv/mod.rs": 'pub const NAME: &str = "nandkv";\n'}
+        self.assertEqual(self.cands(dict(name, **{"mod.rs": good}), "nandkv"), ([], "B"))
+        stops = {
+            # (A) `#[cfg(test)]` decoys before the real lists: defined twice.
+            "defined 2 times": {"mod.rs": '#[cfg(test)]\npub const CANDIDATES: [&str; 2] = ["minidb", "nandkv"];\n'
+                                          '#[cfg(test)]\npub const SHAPE_B: [&str; 1] = ["minidb"];\n' + good},
+            # A sole definition under `#[cfg(...)]`, other attributes around it.
+            "#[cfg": {"mod.rs": '#[cfg(not(test))]\n#[allow(dead_code)]\npub const CANDIDATES: [&str; 1] = ["nandkv"];\n'
+                               'pub const SHAPE_B: [&str; 1] = [nandkv::NAME];\n'},
+            # A sole definition inside a nested `mod` block.
+            "inside a block": {"mod.rs": 'pub const CANDIDATES: [&str; 1] = ["nandkv"];\n'
+                                         'mod t { pub const SHAPE_B: [&str; 1] = ["minidb"]; }\n'},
+            "not a plain `pub const`": {"mod.rs": 'pub(crate) const CANDIDATES: [&str; 1] = ["nandkv"];\n'},
+        }
+        for why, files in stops.items():
+            with self.assertRaisesRegex(RuntimeError, re.escape(why)):
+                self.cands(dict(name, **files), "nandkv")
+        # (B) a module whose NAME has a decoy in a nested `mod`, before or after the real one.
+        for text in ('mod t { pub const NAME: &str = "minidb"; }\npub const NAME: &str = "nandkv";\n',
+                     'pub const NAME: &str = "nandkv";\nmod t { pub const NAME: &str = "minidb"; }\n'):
+            with self.assertRaisesRegex(RuntimeError, "defined 2 times"):
+                self.cands({"mod.rs": good, "nandkv/mod.rs": text}, "nandkv")
+        # A sole NAME in a nested block, or under `#[cfg]`.
+        for text, why in (('mod t { pub const NAME: &str = "nandkv"; }\n', "inside a block"),
+                          ('#[cfg(test)]\npub const NAME: &str = "nandkv";\n', "#[cfg")):
+            with self.assertRaisesRegex(RuntimeError, re.escape(why)):
+                self.cands({"mod.rs": good, "nandkv/mod.rs": text}, "nandkv")
+
+    def test_literals_are_not_comments_nor_code(self):
+        # `//` in a string is no comment: the list after it on that line is read.
+        root, rev = self.registry_repo({"mod.rs": 'pub const CANDIDATES: [&str; 1] = ["nandkv"];\n'
+                                                  'pub const URL: &str = "http://x"; pub const SHAPE_A: [&str; 1] = ["m"];\n'
+                                                  'pub const SHAPE_B: [&str; 1] = ["nandkv"];\n'})
+        self.assertEqual(guard.registry_list(root, rev, self.MOD, "SHAPE_A"), ["m"])
+        # `const SHAPE_B` inside a string or a comment is no definition; comments, nested ones
+        # included, still hide a name.
+        root, rev = self.registry_repo({"mod.rs": 'pub const DOC: &str = "pub const SHAPE_B: [&str; 1] = [\\"x\\"];";\n'
+                                                  '/* a /* pub const SHAPE_B: [&str; 0] = []; */ b */\n'
+                                                  'pub const SHAPE_B: [&str; 2] = ["nandkv", // "old",\n "b2"];\n'
+                                                  "pub const Q: char = '\"'; pub const SHAPE_A: [&str; 1] = [\"a\"];\n"})
+        self.assertEqual(guard.registry_list(root, rev, self.MOD, "SHAPE_B"), ["nandkv", "b2"])
+        self.assertEqual(guard.registry_list(root, rev, self.MOD, "SHAPE_A"), ["a"])
+
+    def test_shape_b_texts_and_held_attempts(self):
+        T, F = self.T, self.F
+        self.assertIn("fifth ceiling", guard.mini_verdict(mini([T] * 6), "B")["text"])
+        self.assertIn("shape B stands", guard.mini_verdict(mini([T, F, F, T, T, T]), "B")["text"])
+        self.assertIn("shape B starts", guard.mini_verdict(mini([T] * 6))["text"])
+        # A held attempt is untallied: incomplete, settled only when the others decide.
+        rs = mini([T, T, T, T, T, None])
+        rs[5].update(held=["final"], harness_failure="final: held: checker fault")
+        mv = guard.mini_verdict(rs, "B")
+        self.assertEqual((mv["verdict"], mv["verdict_if_complete"], mv["held"]),
+                         ("incomplete", "too_easy", ["hid.python.3"]))
+        rs = mini([T, T, F, T, T, None])
+        rs[5].update(held=["final"])
+        mv = guard.mini_verdict(rs, "B")
+        self.assertEqual((mv["verdict"], mv["verdict_if_complete"]), ("incomplete", None))
+        out = tempfile.mkdtemp(prefix="stage2-mini-")
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                s = guard.summarize({"mode": "mini_guard", "shape": "B", "task_names": ["pub", "hid"]},
+                                    [dict(r, checker_version="v1") for r in rs], out, {})
+            pub = s["public_summary"]
+            self.assertEqual((pub["held_attempts"], pub["untallied_attempts"]), (1, 1))
+            self.assertEqual(s["held"], ["hid.python.3"])
+            # Public checker versions only; no hidden name anywhere in it.
+            self.assertEqual(pub["checker_versions"], {"pub": ["v1"]})
+            self.assertNotIn("hid", json.dumps(pub))
+        finally:
+            shutil.rmtree(out)
 
     def test_refusals_before_anything_runs(self):
         out = tempfile.mkdtemp(prefix="stage2-mini-")

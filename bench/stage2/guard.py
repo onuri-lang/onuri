@@ -16,13 +16,16 @@ its attempts fails final success. Then:
 and kept as ADR-0053 "To revert" says): the 8 build tasks in Python; 8/8 ceiling, 0/8 floor,
 otherwise proceed.
 
-**The shape-A mini guard** (`--mini-guard`, ADR-0055 decision 2 item 3). The smaller model makes
-3 attempts per task, with fix rounds, in Python, on the 2 shape-A candidates (one public, one
-hidden): each task must be in its registry's `CANDIDATES` and `SHAPE_A` at the graders'
-revisions. Attempts go to DIR/<task>.python.<n>/ (n = 1..3). **too_easy** at 5 or 6 passes of
-6 (shape B follows, ADR-0053 decision 3); otherwise the shape **stands** (the remaining shape-A
-tasks are written). Untallied attempts make it `incomplete` and flagged passes can make it
-`flag_sensitive`, as in the probe. No `--reuse`: every attempt is new.
+**The mini guard** (`--mini-guard`, ADR-0055 decision 2 item 3 for shape A, ADR-0056 decision 2
+item 4 for shape B). The smaller model makes 3 attempts per task, with fix rounds, in Python, on
+the 2 candidates of one shape (one public, one hidden): each task must be in its registry's
+`CANDIDATES` and in its `SHAPE_A` or `SHAPE_B` at the graders' revisions, all of one shape
+(recorded as `shape`). Attempts go to DIR/<task>.python.<n>/ (n = 1..3). **too_easy** at 5 or 6
+passes of 6 (after shape A, shape B follows; after shape B, the fifth ceiling: a new ADR
+revisits 4b); otherwise the shape **stands**. Untallied attempts, a held contract grade among
+them (`held`), make it `incomplete` (`verdict_if_complete` says when the others already decide)
+and flagged passes can make it `flag_sensitive`, as in the probe. No `--reuse`: every attempt is
+new.
 
 Usage:
 
@@ -382,7 +385,7 @@ def public_by_language(results):
             for k, v in by_language(results).items()}
 
 
-# ---------------------------------------------------------------- the shape-A mini guard
+# ---------------------------------------------------------------- the mini guard (shapes A and B)
 
 
 def attempt_label(r):
@@ -398,23 +401,34 @@ def mini_verdict_word(passed):
 
 
 MINI_TEXT = {
-    "too_easy": "too_easy: 5 or 6 of the 6 attempts pass; shape A is too easy, shape B starts "
-                "(ADR-0055 decision 2 item 3, ADR-0053 decision 3)",
-    "stands": "stands: fewer than 5 of the 6 attempts pass; shape A stands and the remaining "
-              "shape-A tasks are written (ADR-0055 decisions 2 and 3)",
+    "A": {
+        "too_easy": "too_easy: 5 or 6 of the 6 attempts pass; shape A is too easy, shape B starts "
+                    "(ADR-0055 decision 2 item 3, ADR-0053 decision 3)",
+        "stands": "stands: fewer than 5 of the 6 attempts pass; shape A stands and the remaining "
+                  "shape-A tasks are written (ADR-0055 decisions 2 and 3)",
+    },
+    "B": {
+        "too_easy": "too_easy: 5 or 6 of the 6 attempts pass; shape B is too easy: the fifth ceiling, a new "
+                    "ADR revisits criterion 4b (ADR-0056 decisions 2 item 4 and 4)",
+        "stands": "stands: fewer than 5 of the 6 attempts pass; shape B stands and six more shape-B tasks "
+                  "go through the gate (ADR-0056 decisions 3 and 5)",
+    },
 }
 
 
-def mini_verdict(results):
-    """The mini guard's verdict (ADR-0055 decision 2 item 3) on its attempt records. Returns a
-    dict: `verdict` (`invalid`, `incomplete`, `too_easy`, `stands` or `flag_sensitive`), `text`,
-    `passed`, `tallied`, `untallied` (attempt labels), `verdict_if_complete` (for an incomplete
+def mini_verdict(results, shape="A"):
+    """The mini guard's verdict (ADR-0055 decision 2 item 3, ADR-0056 decision 2 item 4) on its
+    attempt records, for the candidates of `shape` (`A` or `B`). Returns a dict: `verdict`
+    (`invalid`, `incomplete`, `too_easy`, `stands` or `flag_sensitive`), `text`, `passed`,
+    `tallied`, `untallied` (attempt labels), `held` (the untallied attempts whose final grade a
+    contract checker's fault holds, ADR-0056 decision 6), `verdict_if_complete` (for an incomplete
     run, the verdict however the untallied attempts end, both as the rule says and with flagged
     passes failed; else null), `verdict_ordinary`, `verdict_if_flagged_fail`."""
     tallied = [r for r in results if not untallied(r)]
     passed = sum(r["final_ok"] is True for r in tallied)
     bad = [attempt_label(r) for r in results if untallied(r)]
-    out = {"passed": passed, "tallied": len(tallied), "untallied": bad, "verdict_if_complete": None,
+    out = {"passed": passed, "tallied": len(tallied), "untallied": bad,
+           "held": [attempt_label(r) for r in results if held(r)], "verdict_if_complete": None,
            "verdict_ordinary": None, "verdict_if_flagged_fail": None}
     if any(r.get("isolated") is False for r in results):
         out.update(verdict="invalid", text="invalid: an attempt was not isolated")
@@ -439,7 +453,7 @@ def mini_verdict(results):
                          + (f"; the others already decide: {settled}" if settled else "")))
         return out
     word, flagged = words(results)
-    out.update(verdict=word, text=MINI_TEXT[word], verdict_ordinary=word, verdict_if_flagged_fail=flagged)
+    out.update(verdict=word, text=MINI_TEXT[shape][word], verdict_ordinary=word, verdict_if_flagged_fail=flagged)
     if flagged != word:
         out.update(verdict="flag_sensitive",
                    text=(f"flag_sensitive: {word} as the rule says, {flagged} with every flagged pass counted "
@@ -465,6 +479,7 @@ def mini_public_summary(mv, results):
         "verdict_if_complete": mv["verdict_if_complete"],
         "passed": f"{mv['passed']}/{mv['tallied']}",
         "untallied_attempts": len(mv["untallied"]),
+        "held_attempts": len(mv["held"]),
         "by_language": public_by_language(results),
     }
 
@@ -1193,13 +1208,136 @@ def material_mismatches(prompts):
 # ---------------------------------------------------------------- the active tasks
 
 
+RAW_STRING = re.compile(r'b?r(#*)"')
+CHAR_LITERAL = re.compile(r"b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|.)|[^\\'\n])'")
+
+
+def rust_lex(src):
+    """(code, mask) of Rust source `src`, both of its length: `code` has every comment (`//`, and
+    `/* */` nested) blanked, string and char literals kept whole, so `//` in `"http://"` is no
+    comment; `mask` also blanks the literals' contents, so nothing inside a literal reads as code."""
+    code, mask, i, n = list(src), list(src), 0, len(src)
+
+    def blank(buf, j, k, keep_ends=False):
+        for x in range(j + (1 if keep_ends else 0), k - (1 if keep_ends else 0)):
+            if buf[x] != "\n":
+                buf[x] = " "
+    while i < n:
+        ident_before = i > 0 and (src[i - 1].isalnum() or src[i - 1] == "_")
+        if src.startswith("//", i):
+            j = src.find("\n", i)
+            j = n if j < 0 else j
+            blank(code, i, j), blank(mask, i, j)
+            i = j
+        elif src.startswith("/*", i):
+            j, depth = i + 2, 1
+            while j < n and depth:
+                if src.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif src.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            blank(code, i, j), blank(mask, i, j)
+            i = j
+        elif not ident_before and RAW_STRING.match(src, i):
+            m = RAW_STRING.match(src, i)
+            end = src.find('"' + m.group(1), m.end())
+            j = n if end < 0 else end + 1 + len(m.group(1))
+            blank(mask, m.end(), max(m.end(), j - 1 - len(m.group(1))))
+            i = j
+        elif src[i] == '"' or (src.startswith('b"', i) and not ident_before):
+            j = i + (2 if src[i] == "b" else 1)
+            while j < n and src[j] != '"':
+                j += 2 if src[j] == "\\" else 1
+            blank(mask, i, min(j + 1, n), keep_ends=True)
+            i = j + 1
+        elif not ident_before and CHAR_LITERAL.match(src, i):
+            m = CHAR_LITERAL.match(src, i)
+            blank(mask, i, m.end(), keep_ends=True)
+            i = m.end()
+        else:
+            i += 1
+    return "".join(code), "".join(mask)
+
+
+def rust_source(root, rev, path):
+    """`rust_lex` of the Rust file `path` at `rev`: a name commented out of a list is not in it."""
+    return rust_lex(git(root, "show", f"{rev}:{path}"))
+
+
+def sole_definition(lexed, path, rev, name):
+    """Where `const <name>` is defined in `lexed` (`rust_lex`), or None if nowhere. It must be the
+    only definition of that name in the file, `pub`, at the file's top level (not in a `mod`, `fn`
+    or `impl` block), and under no `#[cfg...]` attribute: else the guard stops, because the
+    compiled registry might be another definition than the one read here (security review of
+    #272)."""
+    code, mask = lexed
+    hits = list(re.finditer(rf"\bconst\s+{name}\b", mask))
+    if not hits:
+        return None
+    where = f"{path} at {rev}: `{name}`"
+    if len(hits) > 1:
+        raise RuntimeError(f"{where} is defined {len(hits)} times; the guard reads only a sole definition")
+    at = hits[0].start()
+    if mask[:at].count("{") != mask[:at].count("}"):
+        raise RuntimeError(f"{where} is defined inside a block (a nested `mod`, `fn` or `impl`), not at the top level")
+    rest = mask[:at].rstrip()
+    if not re.search(r"(?<![A-Za-z0-9_])pub$", rest):
+        raise RuntimeError(f"{where} is not a plain `pub const`")
+    rest = rest[:-3].rstrip()
+    while rest.endswith("]"):
+        k = rest.rfind("#[")
+        if k < 0:
+            break
+        if re.match(r"#\[\s*cfg", rest[k:]):
+            raise RuntimeError(f"{where} is under a `#[cfg...]` attribute")
+        rest = rest[:k].rstrip()
+    return at
+
+
+def module_name(root, rev, path, module):
+    """`<module>::NAME` of the registry `path` at `rev`: the sole `pub const NAME: &str` of its
+    module (`<dir>/<module>/mod.rs`, else `<dir>/<module>.rs`)."""
+    d = os.path.dirname(path)
+    for p in (f"{d}/{module}/mod.rs", f"{d}/{module}.rs"):
+        try:
+            lexed = rust_source(root, rev, p)
+        except RuntimeError:
+            continue
+        at = sole_definition(lexed, p, rev, "NAME")
+        m = at is not None and re.match(r'const NAME\s*:\s*&(?:\'static\s+)?str\s*=\s*"([^"]+)"\s*;', lexed[0][at:])
+        if m:
+            return m.group(1)
+        break
+    raise RuntimeError(f"{path} at {rev}: `{module}::NAME` names no `pub const NAME` of a module")
+
+
 def registry_list(root, rev, path, name):
-    """The names of the list `pub const <name>` of a registry at `rev`, or None if it has none."""
-    # Comments out: a name commented out of a list is not in it.
-    src = re.sub(r"/\*.*?\*/", "", git(root, "show", f"{rev}:{path}"), flags=re.S)
-    src = re.sub(r"//[^\n]*", "", src)
-    m = re.search(rf"pub const {name}\b[^=]*=\s*&?\[(.*?)\];", src, re.S)
-    return re.findall(r'"([^"]+)"', m.group(1)) if m else None
+    """The names of the list `pub const <name>` of a registry at `rev`, or None if it has none.
+    An entry is a string literal or `<module>::NAME`; any other entry, and a list that is not the
+    file's sole top-level definition of that name (`sole_definition`), stops the guard (a list it
+    cannot read is never read as shorter, nor another than the compiled one)."""
+    lexed = rust_source(root, rev, path)
+    at = sole_definition(lexed, path, rev, name)
+    if at is None:
+        return None
+    m = re.match(rf"const {name}\b[^=]*=\s*&?\[(.*?)\];", lexed[0][at:], re.S)
+    if not m:
+        raise RuntimeError(f"{path} at {rev}: `{name}` is not a list the guard can read")
+    out = []
+    for item in (x.strip() for x in m.group(1).split(",")):
+        if not item:
+            continue
+        lit = re.fullmatch(r'"([^"]+)"', item)
+        ref = re.fullmatch(r"([a-z_][a-z0-9_]*)::NAME", item)
+        if lit:
+            out.append(lit.group(1))
+        elif ref:
+            out.append(module_name(root, rev, path, ref.group(1)))
+        else:
+            raise RuntimeError(f"{path} at {rev}: an entry of `{name}` the guard cannot read: {item}")
+    return out
 
 
 def registry(root, rev, path, every=False):
@@ -1236,12 +1374,18 @@ def inactive(tasks, roots, revs, exact):
     return problems
 
 
-def not_shape_a_candidates(tasks, roots, revs):
-    """Problems with `tasks` [(kind, name)] for the mini guard (ADR-0055 decision 2 item 3): a
-    task that is not both a candidate (`CANDIDATES`) and a shape-A task (`SHAPE_A`) of its
-    registry at the revision its grader was built from. So no active task, and no candidate of an
-    earlier shape, stands in for a shape-A candidate."""
-    problems = []
+# The shapes a mini guard can run: the registry list that names each shape's tasks.
+SHAPES = {"A": "SHAPE_A", "B": "SHAPE_B"}
+
+
+def mini_candidates(tasks, roots, revs):
+    """(problems, shape) for the mini guard's `tasks` [(kind, name)] (ADR-0055 decision 2 item 3,
+    ADR-0056 decision 2 item 4): every task must be a candidate (`CANDIDATES`) of its registry,
+    at the revision its grader was built from, and in that registry's list of one shape
+    (`SHAPE_A` or `SHAPE_B`); all tasks must be of the same shape, which is returned (None with
+    problems). So no active task, no candidate of another shape, and no mix of shapes stands in
+    for a shape's candidates."""
+    problems, shapes = [], {}
     for kind in ("public", "hidden"):
         repo, path = REGISTRY[kind]
         given = sorted({n for k, n in tasks if k == kind})
@@ -1251,10 +1395,19 @@ def not_shape_a_candidates(tasks, roots, revs):
             problems.append(f"the {kind} registry needs the {repo} checkout (--{repo})")
             continue
         cands = set(registry_list(roots[repo], revs[repo], path, "CANDIDATES") or [])
-        shape_a = set(registry_list(roots[repo], revs[repo], path, "SHAPE_A") or [])
-        problems += [f"{kind}:{n} is not a shape-A candidate (CANDIDATES and SHAPE_A of {path})"
-                     for n in given if n not in cands or n not in shape_a]
-    return problems
+        lists = {s: set(registry_list(roots[repo], revs[repo], path, c) or []) for s, c in SHAPES.items()}
+        for n in given:
+            of = [s for s, names in lists.items() if n in names]
+            if n not in cands or len(of) != 1:
+                problems.append(f"{kind}:{n} is not a shape-A or shape-B candidate (CANDIDATES and one of "
+                                f"{', '.join(SHAPES.values())} of {path})")
+            else:
+                shapes[f"{kind}:{n}"] = of[0]
+    if not problems and len(set(shapes.values())) > 1:
+        problems.append("the tasks are of different shapes: "
+                        + ", ".join(f"{t} {s}" for t, s in sorted(shapes.items())))
+    shape = next(iter(set(shapes.values()))) if not problems and shapes else None
+    return problems, shape
 
 
 # ---------------------------------------------------------------- the console
@@ -1437,7 +1590,7 @@ def main():
     ap.add_argument("--lang", help="languages, comma-separated: onuri, rust, python, ts")
     ap.add_argument("--probe", action="store_true", help="the 4b feasibility probe (ADR-0053)")
     ap.add_argument("--mini-guard", action="store_true",
-                    help="the shape-A mini guard (ADR-0055 decision 2 item 3): 3 attempts per candidate, Python")
+                    help="the mini guard of shape A or B (ADR-0055, ADR-0056): 3 attempts per candidate, Python")
     ap.add_argument("--reuse", help="an earlier guard directory whose attempts to reuse")
     ap.add_argument("--reuse-onuri-rev", help="onuri revision the reused attempts were graded with")
     ap.add_argument("--reuse-harness-rev", help="harness revision the reused hidden attempts were graded with")
@@ -1510,11 +1663,13 @@ def main():
         if problems:
             sys.exit("the probe runs the active tasks (stage2::active() in onuri and in the harness):\n"
                      + "\n".join(problems))
+    shape = None
     if a.mini_guard:
-        # Even with --allow-partial: the mini guard runs shape-A candidates and nothing else.
-        problems = not_shape_a_candidates(tasks, roots, revs)
+        # Even with --allow-partial: the mini guard runs one shape's candidates and nothing else.
+        problems, shape = mini_candidates(tasks, roots, revs)
         if problems:
-            sys.exit("the mini guard runs the shape-A candidates (ADR-0055 decision 2 item 3):\n" + "\n".join(problems))
+            sys.exit("the mini guard runs the candidates of one shape, A or B (ADR-0055 decision 2 item 3, "
+                     "ADR-0056 decision 2 item 4):\n" + "\n".join(problems))
 
     # 3. Prompts and kinds (no tokens). `bench-hidden` reads its language material from the
     # same onuri checkout as `pilot` (ONURI_ROOT).
@@ -1540,10 +1695,10 @@ def main():
                  "reading another onuri checkout: rebuild `bench-hidden` with ONURI_ROOT support)")
     builds = sum(not maint[n] for _, n in tasks)
     if a.mini_guard:
-        shape = (len(tasks) == MINI_TASKS and builds == MINI_TASKS and langs == MINI_LANGS
-                 and sorted(k for k, _ in tasks) == ["hidden", "public"])
-        if not shape and not a.allow_partial:
-            sys.exit(f"the mini guard runs {MINI_TASKS} shape-A build candidates (one public, one hidden) in "
+        layout = (len(tasks) == MINI_TASKS and builds == MINI_TASKS and langs == MINI_LANGS
+                  and sorted(k for k, _ in tasks) == ["hidden", "public"])
+        if not layout and not a.allow_partial:
+            sys.exit(f"the mini guard runs {MINI_TASKS} shape-{shape} build candidates (one public, one hidden) in "
                      f"{', '.join(MINI_LANGS)}; got {len(tasks)} ({builds} build) in {', '.join(langs)}")
     elif a.probe:
         if (len(tasks) != PROBE_TASKS or builds != PROBE_BUILD or sorted(langs) != sorted(LANGS)) and not a.allow_partial:
@@ -1600,6 +1755,7 @@ def main():
     summary = {
         "mode": "probe" if a.probe else "mini_guard" if a.mini_guard else "guard",
         "attempts_per_task": MINI_ATTEMPTS if a.mini_guard else 1,
+        "shape": shape,
         "model": a.model,
         "max_turns": a.max_turns,
         "rounds": sbx.ROUNDS,
@@ -1680,7 +1836,7 @@ def summarize(summary, results, out, ref_steps):
                                          criterion_4c=summary["criterion_4c"],
                                          flagged_public_attempts=[f for f in flagged if f["kind"] == "public"])
     elif summary["mode"] == "mini_guard":
-        mv = mini_verdict(results)
+        mv = mini_verdict(results, summary.get("shape") or "A")
         summary.update({
             "verdict": mv["verdict"],
             "verdict_text": mv["text"],
@@ -1689,6 +1845,7 @@ def summarize(summary, results, out, ref_steps):
             "verdict_if_complete": mv["verdict_if_complete"],
             "passed": f"{mv['passed']}/{mv['tallied']}",
             "untallied": mv["untallied"],
+            "held": mv["held"],
             "by_task": mini_by_task(results, names),
         })
         summary["public_summary"] = mini_public_summary(mv, results)
